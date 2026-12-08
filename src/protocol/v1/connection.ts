@@ -61,7 +61,7 @@ import { ACP_SUBPROCESS_UNAVAILABLE_MESSAGE } from '../../runtime/process/subpro
 import type { AcpConnectionSpec, AcpProcessExit } from '../../runtime/process/types.ts'
 import { redactSecretText } from '../../contract/redaction.ts'
 import { acpConfigOptionsSnapshot, advertisesIndependentModelControls, isModelConfigOption } from './config-options.ts'
-import { AcpClientError } from './errors.ts'
+import { AcpClientError, AcpDisconnectedError } from './errors.ts'
 import type {
   AcpSessionNotification,
   AcpConnectionOptions,
@@ -522,8 +522,6 @@ function markProbePhase(error: unknown, probePhase: AcpProbePhase): AcpClientErr
   })
 }
 
-const disconnectedMessage = 'The Agent disconnected. Check its connection in ACP settings.'
-
 /**
  * 一条到 ACP agent 子进程的连接：组合 {@link AcpAgentProcess}（进程生命周期）
  * 与 v1 initialize 协商、typed 会话方法及 probe；构造即 spawn（错误经
@@ -654,7 +652,7 @@ export class AcpClientConnection {
     this.connectionFailure = Promise.race([
       this.process.failureArm,
       this.conn.closed.then((): never => {
-        throw new AcpClientError('crash', disconnectedMessage, {
+        throw new AcpDisconnectedError({
           cause: new Error(`ACP agent "${this.command}" connection closed`),
         })
       }),
@@ -1000,9 +998,9 @@ export class AcpClientConnection {
     sessionId: string,
     prompt: acp.ContentBlock[],
     onUpdate?: SessionUpdateListener,
-    options: AcpRpcOptions & { readonly beforeDispatch?: () => void } = {},
+    options: AcpRpcOptions & { readonly beforeDispatch?: () => void; readonly beforeDispatchSignal?: AbortSignal } = {},
   ): Promise<acp.PromptResponse> {
-    await this.drainPromptHostOperations(sessionId)
+    await this.drainPromptHostOperations(sessionId, options.beforeDispatchSignal)
     options.beforeDispatch?.()
     if (onUpdate !== undefined) this.updateListeners.add(onUpdate)
     this.terminalPromptSessionIds.delete(sessionId)
@@ -1051,10 +1049,24 @@ export class AcpClientConnection {
     return result
   }
 
-  private async drainPromptHostOperations(sessionId: string): Promise<void> {
+  private async drainPromptHostOperations(sessionId: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const pending = this.pendingPromptHostOperations.get(sessionId)
     if (pending === undefined) return
-    await Promise.all([...pending])
+    const drained = Promise.all([...pending])
+    if (!signal) {
+      await drained
+      return
+    }
+    // An unsent prompt can leave the wait. Accepted Host operations stay owned by this connection.
+    const cancelled = Promise.withResolvers<never>()
+    const stop = () => cancelled.reject(signal.reason)
+    signal.addEventListener('abort', stop, { once: true })
+    try {
+      await Promise.race([drained, cancelled.promise])
+    } finally {
+      signal.removeEventListener('abort', stop)
+    }
   }
 
   /** An autonomous turn has the same admitted native FS/terminal tail as a wire prompt. */
@@ -1193,7 +1205,8 @@ export class AcpClientConnection {
       let modelConfigOptions: Record<string, readonly acp.SessionConfigOption[]> | undefined
       // Qwen Code and CodeBuddy expose model-specific reasoning choices. Their
       // initialize identity also enables discovery for manually configured profiles.
-      if (probeModelConfigOptions || hasModelSpecificConfiguration(init.agentInfo?.name)) {
+      const probeByLaunch = probeModelConfigOptions === 'if-anonymous' && init.agentInfo == null
+      if (probeModelConfigOptions === true || probeByLaunch || hasModelSpecificConfiguration(init.agentInfo?.name)) {
         const sessionCaps = init.agentCapabilities?.sessionCapabilities
         try {
           modelConfigOptions = await probeModelConfigurations(
@@ -1651,17 +1664,19 @@ export class AcpClientConnection {
     }
     if (closed) {
       const stderrTail = this.process.stderrLines().slice(-5)
-      const message =
-        error instanceof acp.MessageTooLargeError
-          ? `The Agent response exceeded the incoming message limit (${String(error.maxMessageBytes)} bytes). The connection closed.`
-          : disconnectedMessage
-      // Host turns and recovery records persist Error.message. Keep subprocess
-      // diagnostics on the original error chain for explicit inspection.
-      return new AcpClientError('crash', message, {
+      // Only a closed transport can resume on a fresh user message. Keep frame limits explicit.
+      const details = {
         exit,
         stderrTail,
         cause: new Error(this.crashMessage(operation, exit, stderrTail), { cause: error }),
-      })
+      }
+      if (error instanceof acp.MessageTooLargeError)
+        return new AcpClientError(
+          'crash',
+          `The Agent response exceeded the incoming message limit (${String(error.maxMessageBytes)} bytes). The connection closed.`,
+          details,
+        )
+      return new AcpDisconnectedError(details)
     }
     const message = error instanceof Error ? error.message : String(error)
     return new AcpClientError('protocol-error', `ACP ${operation} failed: ${message}`, { cause: error })

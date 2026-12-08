@@ -1,6 +1,6 @@
 {
   "name": "@zaimokuza/dsh-acp-adapter",
-  "version": "0.2.2-rc.5.2",
+  "version": "0.2.2-rc.5.7",
   "description": "Use AI agents from the DSH session UI.",
   "icon": "./icon.svg",
   "keywords": [
@@ -144,6 +144,7 @@
     "@deepseek-ai/dsh-session-query": "0.2.2-rc.5",
     "@deepseek-ai/dsh-skill-filesystem": "0.2.2-rc.5",
     "@deepseek-ai/dsh-subagent": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess-local": "0.2.2-rc.5",
     "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5",
     "@deepseek-ai/dsh-time-context": "0.2.2-rc.5",
     "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
@@ -279,6 +280,9 @@
     "@deepseek-ai/dsh-subagent": {
       "optional": true
     },
+    "@deepseek-ai/dsh-subprocess-local": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-system-prompt": {
       "optional": true
     },
@@ -390,6 +394,7 @@
     "@deepseek-ai/dsh-config-editor": "0.2.2-rc.5",
     "@deepseek-ai/dsh-deepseek-account": "0.2.2-rc.5",
     "@deepseek-ai/dsh-error": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-experimental-liveshare-protocol": "0.2.2-rc.5",
     "@deepseek-ai/dsh-experimental-speech-to-text": "0.2.2-rc.5",
     "@deepseek-ai/dsh-experimental-worktree": "0.2.2-rc.5",
     "@deepseek-ai/dsh-fs": "0.2.2-rc.5",

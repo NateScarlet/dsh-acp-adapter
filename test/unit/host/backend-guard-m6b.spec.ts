@@ -66,6 +66,7 @@ function sidecar(
 interface GuardServices {
   readonly preset?: string
   readonly compactionService?: unknown
+  readonly canSwitchNamedModel?: (provider: string) => boolean
   readonly confirmModelSwitch?: (
     profileId: string,
     sessionId: string,
@@ -73,6 +74,7 @@ interface GuardServices {
     binding: AcpBindingData,
     target: LlmCallConfig,
     signal: AbortSignal,
+    requireKnownAgent: boolean,
   ) => Promise<void>
 }
 
@@ -110,6 +112,7 @@ function install(
   installAcpBackendGuard(context as unknown as Context, {
     sidecar: acpSidecar,
     ownsProvider,
+    ...(services.canSwitchNamedModel === undefined ? {} : { canSwitchNamedModel: services.canSwitchNamedModel }),
     ...(services.confirmModelSwitch === undefined ? {} : { confirmModelSwitch: services.confirmModelSwitch }),
   })
   if (listener === undefined) throw new Error('guard listener was not installed')
@@ -239,6 +242,7 @@ describe('ACP backend guard', () => {
       const { listener } = install({ lastUsed: config('acp-codex', 'a'), pending: null }, acpSidecar, undefined, {
         preset,
         compactionService: {},
+        canSwitchNamedModel: () => true,
         confirmModelSwitch,
       })
       const switched = session(['request/header', 'assistant/message'])
@@ -251,9 +255,28 @@ describe('ACP backend guard', () => {
         binding.binding,
         config('acp-codex', 'b'),
         payload.signal,
+        true,
       )
       expect(acpSidecar.readLatestBinding).toHaveBeenCalledOnce()
       expect(acpSidecar.writeRecoveryState).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(nativePresets)(
+    'rejects a declared model switch in %s when the Agent cannot switch named models',
+    async (preset) => {
+      const acpSidecar = sidecar(validBinding('codex'))
+      const confirmModelSwitch = vi.fn(async () => undefined)
+      const { listener } = install({ lastUsed: config('acp-codex', 'a'), pending: null }, acpSidecar, undefined, {
+        preset,
+        compactionService: {},
+        confirmModelSwitch,
+      })
+      await expect(
+        listener(switchPayload(session(['request/header'])), async () => config('acp-codex', 'b')),
+      ).rejects.toMatchObject({ code: 'ACP_MODEL_SWITCH_UNAVAILABLE' })
+      expect(confirmModelSwitch).not.toHaveBeenCalled()
+      expect(acpSidecar.readLatestBinding).not.toHaveBeenCalled()
     },
   )
 
@@ -267,6 +290,7 @@ describe('ACP backend guard', () => {
     const { listener } = install({ lastUsed: config('acp-codex', 'a'), pending: null }, acpSidecar, undefined, {
       preset: 'standard',
       compactionService: {},
+      canSwitchNamedModel: () => true,
       confirmModelSwitch,
     })
     const error = await listener(switchPayload(session(['request/header'])), async () =>

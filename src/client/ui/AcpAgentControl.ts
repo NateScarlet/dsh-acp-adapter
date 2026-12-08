@@ -1,54 +1,64 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
-import { ManagedModelCapacityDialog } from './ManagedModelCapacityDialog.ts'
+import { selectedAgentProvider, useComposerDefault, type ComposerDefaultProvider } from './composer-provider.ts'
+import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, PropsRuntime, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AcpRemoteLike, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
 import { includesRoute, type UseRouteOwnership } from '../data/managed-routes.ts'
-import type { OwnsAcpRoute } from '../coordinator/cross-backend-coordinator.ts'
 import css from './AcpAgentControl.module.css'
 import { AgentSessionMenu } from './AgentSessionMenu.ts'
 import {
   agentControlMenuGroups,
   agentControlLabel,
   agentControlFooter,
+  primaryAgentControlGroup,
   type AgentControlChoice,
+  firstTurnIntentKey,
 } from './agent-session-controls.ts'
 import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
 import { agentSessionStream } from '../data/agent-session-stream.ts'
-import { toolApprovalPolicyStream, type ToolApprovalPolicySnapshot } from '../data/tool-approval-policy-stream.ts'
-import { toolApprovalPolicyGroup } from './agent-session-controls.ts'
 import type { AcpUiFeedback } from '../data/feedback.ts'
 import type { SessionAccessSource } from './session-action-access.ts'
 import { localizedDiagnostic } from '../data/diagnostics.ts'
+import {
+  beginFirstTurnIntent,
+  confirmsFirstTurnIntent,
+  finishFirstTurnIntent,
+  firstTurnWriteTimeoutMs,
+  guardFirstTurnSend,
+  readFirstTurnIntent,
+  subscribeFirstTurnIntent,
+} from '../data/first-turn-intent.ts'
 
 type AgentControlProps = PropsRuntime<'conversation.input.left'> &
-  PropsLocale<'acpActivity'> & {
+  PropsLocale<'acpActivity'> &
+  ComposerDefaultProvider & {
     readonly remote: AcpRemoteLike
     readonly streamFactory: RemoteStreamFactory
     readonly useRouteOwnership: UseRouteOwnership
-    readonly getDefaultProvider: () => Promise<string | undefined>
-    readonly watchDefaultProvider: (changed: () => void) => () => void
+    readonly useNativePermissionSeat: (select: (native: boolean) => boolean) => boolean
+    readonly openToolPermissions: (sessionId: string, signal: AbortSignal) => Promise<boolean>
+    readonly nativeStopLabel: () => string
     readonly feedback: Pick<AcpUiFeedback, 'report'>
     readonly sessionAccessSource: SessionAccessSource
   }
 
-function providerOf(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const provider = (value as { readonly provider?: unknown }).provider
-  return typeof provider === 'string' ? provider : undefined
-}
-
-export function snapshotIsAcp(value: unknown, ownsRoute: OwnsAcpRoute, fallbackProvider?: string): boolean {
-  if (typeof value !== 'object' || value === null) return ownsRoute(fallbackProvider)
-  const selection = value as { readonly lastUsed?: unknown; readonly next?: unknown }
-  const current = selection.next === undefined ? selection.lastUsed : selection.next
-  const selectedProvider =
-    current === null || current === undefined
-      ? selection.lastUsed == null
-        ? fallbackProvider
-        : undefined
-      : providerOf(current)
-  return ownsRoute(selectedProvider)
+/** RC.5's permission package inherits its Loader fiber's name. Match the stock
+ * export and its uncontested native priority as well as that diagnostic stamp. */
+export function isNativePermissionSeat(
+  winner: StoredEntry | undefined,
+  candidates: readonly StoredEntry[],
+  owner: string | undefined,
+): boolean {
+  return (
+    !!winner &&
+    owner !== undefined &&
+    winner.registrant === owner &&
+    winner.locale === 'permission.access' &&
+    (winner.options.priority ?? 0) === 0 &&
+    typeof winner.component === 'function' &&
+    winner.component.name === 'PermissionSelect' &&
+    !candidates.some((other) => other !== winner && (other.options.priority ?? 0) === 0)
+  )
 }
 
 /** Small ACP-only control in DSH's native input-left extension point. */
@@ -61,48 +71,32 @@ export function AcpAgentControl({
   remote,
   streamFactory,
   useRouteOwnership,
+  useNativePermissionSeat,
+  openToolPermissions,
+  nativeStopLabel,
   getDefaultProvider,
   watchDefaultProvider,
   feedback,
   sessionAccessSource,
 }: AgentControlProps): ReactNode {
   const projection = useProjection('modelSelection')
+  const dedicated = useProjection('agentPreset') === 'acp-adapter'
+  const nativePermissions = useProjection('permissions')
+  const nativePermissionSeat = useNativePermissionSeat((native) => native)
   const sessionTitle = useProjection('title')
   const running = useSession((state) => state.running)
   const optionWriteAllowed = useAccess('dshAcp/setAgentSessionOption')
-  const modelWriteAllowed = useAccess('session/selectModel')
-  const policyWriteAllowed = useAccess('dshAcp/setToolApprovalPolicy')
-  const [defaultProvider, setDefaultProvider] = useState<string | undefined>()
-  const [defaultGeneration, setDefaultGeneration] = useState(0)
-  useEffect(
-    () =>
-      watchDefaultProvider(() => {
-        setDefaultProvider(undefined)
-        setDefaultGeneration((value) => value + 1)
-      }),
-    [watchDefaultProvider],
-  )
+  const clearAllowed = useAccess('dshAcp/clearAgentPreselection')
+  const provider = selectedAgentProvider(projection, useComposerDefault(getDefaultProvider, watchDefaultProvider))
+  const isAcp = useRouteOwnership((routes) => includesRoute(routes.providers, provider))
+  const selectedProvider = isAcp ? provider : undefined
+  const intentKey =
+    dedicated && sessionId && selectedProvider ? firstTurnIntentKey(sessionId, selectedProvider) : undefined
+  const intent = useSyncExternalStore(subscribeFirstTurnIntent, () => readFirstTurnIntent(intentKey))
   useEffect(() => {
-    let active = true
-    void getDefaultProvider()
-      .then((provider) => {
-        if (active) setDefaultProvider(provider)
-      })
-      .catch(() => {
-        if (active) setDefaultProvider(undefined)
-      })
-    return () => {
-      active = false
-    }
-  }, [getDefaultProvider, defaultGeneration])
-  const isAcp = useRouteOwnership((routes) =>
-    snapshotIsAcp(projection, (id) => includesRoute(routes.providers, id), defaultProvider),
-  )
+    if (intentKey && sessionId) return guardFirstTurnSend(sessionId, intentKey, nativeStopLabel)
+  }, [sessionId, intentKey, nativeStopLabel])
   const [snapshot, setSnapshot] = useState<AcpAgentSessionSnapshotView | null>(null)
-  const [policySnapshot, setPolicySnapshot] = useState<ToolApprovalPolicySnapshot | null>(null)
-  const [policyError, setPolicyError] = useState<'toolApprovalUnavailable' | 'toolApprovalChangeFailed' | null>(null)
-  const [policyStale, setPolicyStale] = useState(false)
-  const [policyReadFailed, setPolicyReadFailed] = useState(false)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ key: 'agentControlUnavailable' | 'actionSaveFailed'; detail?: string } | null>(
@@ -110,31 +104,33 @@ export function AcpAgentControl({
   )
   const [readFailed, setReadFailed] = useState(false)
   const epoch = useRef(0)
+  const viewSignal = useRef<AbortController | null>(null)
   const [retry, setRetry] = useState(0)
-  const [riskChoice, setRiskChoice] = useState<string | null>(null)
-  useEffect(() => {
-    if (running || readFailed || !optionWriteAllowed || !modelWriteAllowed) setRiskChoice(null)
-  }, [running, readFailed, optionWriteAllowed, modelWriteAllowed])
-
   useEffect(() => {
     const current = ++epoch.current
     setOpen(false)
     setBusy(false)
-    setRiskChoice(null)
     setError(null)
     setReadFailed(false)
     setSnapshot(null)
-    setPolicySnapshot(null)
-    setPolicyError(null)
-    setPolicyStale(false)
-    setPolicyReadFailed(false)
-    if (!isAcp || sessionId === undefined) return
+    if (selectedProvider === undefined || sessionId === undefined) return
+    const abort = new AbortController()
+    viewSignal.current = abort
     const stream = agentSessionStream(
       remote,
       streamFactory,
-      sessionId,
+      dedicated ? { sessionId, provider: selectedProvider } : sessionId,
       (value) => {
         if (current !== epoch.current) return
+        const pending = readFirstTurnIntent(intentKey)
+        if (
+          intentKey &&
+          pending &&
+          value?.sessionId === sessionId &&
+          `acp-${value.profileId}` === selectedProvider &&
+          confirmsFirstTurnIntent(value, pending)
+        )
+          finishFirstTurnIntent(intentKey, pending)
         setSnapshot(value)
         setError(null)
         setReadFailed(false)
@@ -149,198 +145,164 @@ export function AcpAgentControl({
     stream.start()
     return () => {
       ++epoch.current
+      abort.abort()
       void stream.dispose()
     }
-  }, [isAcp, remote, streamFactory, sessionId, retry])
-
-  const policyEpoch = useRef(0)
-  useEffect(() => {
-    const current = ++policyEpoch.current
-    if (!isAcp || sessionId === undefined) {
-      setPolicySnapshot(null)
-      setPolicyError(null)
-      setPolicyStale(false)
-      setPolicyReadFailed(false)
-      return
-    }
-    setPolicySnapshot(null)
-    setPolicyError(null)
-    setPolicyStale(false)
-    setPolicyReadFailed(false)
-    const stream = toolApprovalPolicyStream(
-      remote,
-      streamFactory,
-      sessionId,
-      (value) => {
-        if (current !== policyEpoch.current || value.sessionId !== sessionId) return
-        setPolicySnapshot(value)
-        setPolicyError(null)
-        setPolicyStale(false)
-        setPolicyReadFailed(false)
-      },
-      () => {
-        if (current !== policyEpoch.current) return
-        setPolicyError('toolApprovalUnavailable')
-        setPolicyStale(true)
-        setPolicyReadFailed(true)
-      },
-    )
-    stream.start()
-    return () => {
-      ++policyEpoch.current
-      void stream.dispose()
-    }
-  }, [isAcp, remote, streamFactory, sessionId, retry])
+  }, [selectedProvider, dedicated, remote, streamFactory, sessionId, retry, intentKey])
 
   if (
-    !isAcp ||
-    (snapshot !== null && snapshot.sessionId !== sessionId) ||
-    (policySnapshot !== null && policySnapshot.sessionId !== sessionId)
+    selectedProvider === undefined ||
+    sessionId === undefined ||
+    (snapshot !== null &&
+      (snapshot.sessionId !== sessionId ||
+        `acp-${snapshot.profileId}` !== selectedProvider ||
+        (snapshot.preselection === true && !dedicated)))
   )
     return null
-  if (snapshot === null && policySnapshot === null) {
-    if (policyError === null && error === null) return null
+  if (snapshot === null) {
+    if (error === null && !intent) return null
     return h(
       'button',
       {
         type: 'button',
         className: `${css.trigger} ${css.retryTrigger}`,
         onClick: () => setRetry((value) => value + 1),
-        title: t(policyError !== null ? 'toolApprovalRetry' : 'agentControlRetry'),
+        title: t('agentControlRetry'),
       },
-      policyError !== null ? t(policyError) : localizedDiagnostic(t, error!.key, error!.detail),
+      error ? localizedDiagnostic(t, error.key, error.detail) : t('agentControlChooseSetting'),
     )
   }
   // The native running projection also locks the small interval before ACP prompt begins.
-  const visibleSnapshot =
-    snapshot === null ? null : { ...snapshot, editable: snapshot.editable && !running && optionWriteAllowed }
-  const settings =
-    visibleSnapshot === null
-      ? []
-      : agentControlMenuGroups(visibleSnapshot, t, modelWriteAllowed && optionWriteAllowed && !running && !readFailed)
-  const label = snapshot === null ? t('toolApprovalSession') : agentControlLabel(snapshot, t, settings)
-  const groups = [
-    ...settings.filter((group) => group.kind === 'model'),
-    ...(policySnapshot === null || policyStale
-      ? []
-      : [toolApprovalPolicyGroup({ ...policySnapshot, editable: policySnapshot.editable && policyWriteAllowed }, t)]),
-    ...settings.filter((group) => group.kind !== 'model'),
-  ]
-  const footer = [...(snapshot === null ? [] : agentControlFooter(snapshot, t))]
-  // A read-only explanation must not create an empty menu before controls arrive.
-  if (groups.length === 0 && footer.length === 0 && error === null && policyError === null) return null
-  if (snapshot !== null && (running || (!visibleSnapshot?.editable && snapshot.freshness === 'live')))
+  const visibleSnapshot = {
+    ...snapshot,
+    editable:
+      snapshot.editable &&
+      !running &&
+      optionWriteAllowed &&
+      (!snapshot.preselection || snapshot.preselectionRevision !== undefined),
+  }
+  const groups = agentControlMenuGroups(visibleSnapshot, t)
+  const primary = dedicated ? primaryAgentControlGroup(groups) : undefined
+  const replacePermission = primary !== undefined && nativePermissionSeat && nativePermissions !== undefined
+  const label = primary
+    ? (primary.choices.find((choice) => choice.current)?.label ?? primary.name)
+    : agentControlLabel(snapshot, t)
+  const footer = [...agentControlFooter(snapshot, t)]
+  if (groups.length === 0 && footer.length === 0 && error === null && !snapshot.preselected?.length && !intent)
+    return null
+  if (running || (!visibleSnapshot.editable && snapshot.freshness === 'live'))
     footer.push({ type: 'label', id: 'read-only', text: t(running ? 'agentControlRunning' : 'agentControlReadOnly') })
   if (error !== null) footer.push({ type: 'label', id: 'error', text: localizedDiagnostic(t, error.key, error.detail) })
-  if (policyError !== null) footer.push({ type: 'label', id: 'policy-error', text: t(policyError) })
-  const select = (item: AgentControlChoice): void => {
-    if (sessionId === undefined) return
+  if (intent && !busy) footer.push({ type: 'label', id: 'unconfirmed', text: t('agentControlUnconfirmed') })
+  const submit = async (
+    action: (signal?: AbortSignal) => Promise<{ ok: true } | { ok: false; error: { message: string } }>,
+    preselection?: AgentControlChoice['write'] | null,
+  ): Promise<void> => {
     const current = epoch.current
     // Submitted operations outlive this view; only their local error state is generation-scoped.
     const sourceSession = { id: sessionId, title: sessionTitle ?? null }
     setOpen(false)
     setBusy(true)
-    if (item.write.kind === 'tool-approval-policy') {
-      if (
-        policySnapshot === null ||
-        policyStale ||
-        !policySnapshot.editable ||
-        !policyWriteAllowed ||
-        sessionAccessSource(sessionId, 'dshAcp/setToolApprovalPolicy')?.getSnapshot() !== true
-      ) {
-        setBusy(false)
-        return
-      }
-      setPolicyError(null)
-      void remote
-        .setToolApprovalPolicy(sessionId, { policy: item.write.policy })
-        .then((result) => {
-          if (result.ok) return
-          feedback.report('tool-approval-failed', current === epoch.current ? undefined : sourceSession)
-          if (current === epoch.current) setPolicyError('toolApprovalChangeFailed')
-        })
-        .catch(() => {
-          feedback.report('tool-approval-failed', current === epoch.current ? undefined : sourceSession)
-          if (current === epoch.current) setPolicyError('toolApprovalChangeFailed')
-        })
-        .finally(() => {
-          if (current === epoch.current) setBusy(false)
-        })
-      return
-    }
-    const managedModel = item.write.kind === 'config' && snapshot?.managedModel?.optionId === item.write.id
-    const dormantModel = snapshot?.freshness === 'stale' && managedModel && !readFailed && !running
-    if (
-      snapshot === null ||
-      visibleSnapshot === null ||
-      ((!visibleSnapshot.editable || snapshot.freshness !== 'live') && !dormantModel) ||
-      !optionWriteAllowed ||
-      (item.requiresModelAccess && sessionAccessSource(sessionId, 'session/selectModel')?.getSnapshot() !== true) ||
-      sessionAccessSource(sessionId, 'dshAcp/setAgentSessionOption')?.getSnapshot() !== true
-    ) {
-      setBusy(false)
-      return
-    }
+    const token =
+      preselection !== undefined && intentKey && snapshot.preselectionRevision !== undefined
+        ? beginFirstTurnIntent(intentKey, snapshot.preselectionRevision, preselection)
+        : undefined
+    const abort = new AbortController()
+    const timer = token ? setTimeout(() => abort.abort(), firstTurnWriteTimeoutMs) : undefined
+    const stop = () => abort.abort()
+    const view = viewSignal.current?.signal
+    if (token) view?.addEventListener('abort', stop, { once: true })
     setError(null)
     const reportFailure = (detail: string): void => {
       feedback.report('session-option-failed', current === epoch.current ? undefined : sourceSession)
       if (current === epoch.current) setError({ key: 'actionSaveFailed', detail })
     }
-    void remote
-      .setAgentSessionOption(sessionId, item.write)
-      .then(async (result) => {
-        if (result.ok) return
-        if (managedModel && current === epoch.current) {
-          // The recovery dock already explains this switch and offers the next action.
-          const state = await remote.agentSessionSnapshot(sessionId).catch(() => null)
-          if (
-            current === epoch.current &&
-            state?.ok &&
-            state.value.sessionId === sessionId &&
-            state.value.managedModel?.recovery
-          )
-            return
-        }
-        reportFailure(result.error.message)
-      })
-      .catch((reason: unknown) => reportFailure(reason instanceof Error ? reason.message : String(reason)))
-      .finally(() => {
-        if (current === epoch.current) setBusy(false)
-      })
+    try {
+      // The actual gateway honors AbortSignal. Also bound the view if an
+      // interrupted transport never settles the underlying Promise.
+      const result = token
+        ? await Promise.race([
+            action(abort.signal),
+            new Promise<never>((_, reject) =>
+              abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true }),
+            ),
+          ])
+        : await action()
+      if (!result.ok) {
+        if (!token || !view?.aborted) reportFailure(result.error.message)
+      } else if (intentKey && token) finishFirstTurnIntent(intentKey, token)
+    } catch (reason) {
+      if (!token || !view?.aborted) reportFailure(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      clearTimeout(timer)
+      if (token) view?.removeEventListener('abort', stop)
+      if (current === epoch.current) setBusy(false)
+    }
   }
-  const risk =
-    riskChoice === null
-      ? undefined
-      : groups.flatMap((group) => group.choices).find((choice) => choice.id === riskChoice)
-  const confirmation =
-    risk?.capacityRisk && !risk.disabled && !busy
-      ? h(ManagedModelCapacityDialog, {
-          model: risk.label,
-          risk: risk.capacityRisk,
-          t,
-          cancel: () => setRiskChoice(null),
-          confirm: () => {
-            setRiskChoice(null)
-            select(risk)
-          },
-        })
-      : null
+  const target = {
+    sessionId,
+    provider: selectedProvider,
+    ...(snapshot.preselectionRevision !== undefined ? { preselectionRevision: snapshot.preselectionRevision } : {}),
+  }
+  const select = (item: AgentControlChoice): void => {
+    if (
+      !visibleSnapshot.editable ||
+      (snapshot.freshness !== 'live' && !snapshot.preselection) ||
+      sessionAccessSource(sessionId, 'dshAcp/setAgentSessionOption')?.getSnapshot() !== true
+    )
+      return
+    void submit(
+      (signal) => remote.setAgentSessionOption(snapshot.preselection ? target : sessionId, item.write, signal),
+      snapshot.preselection ? item.write : undefined,
+    )
+  }
+  const actions = []
+  if (dedicated && (snapshot.preselected?.length || intent) && !running && optionWriteAllowed && clearAllowed) {
+    actions.push({
+      id: 'agent-defaults',
+      label: t('agentControlClearPreselection'),
+      run: () => {
+        if (
+          sessionAccessSource(sessionId, 'dshAcp/clearAgentPreselection')?.getSnapshot() === true &&
+          sessionAccessSource(sessionId, 'dshAcp/setAgentSessionOption')?.getSnapshot() === true
+        )
+          void submit((signal) => remote.clearAgentPreselection(target, signal), null)
+      },
+    })
+  }
+  if (replacePermission) {
+    actions.push({
+      id: 'dsh-permissions',
+      label: t('agentControlDshPermissions'),
+      run: () => {
+        const signal = viewSignal.current?.signal
+        if (signal)
+          void openToolPermissions(sessionId, signal)
+            .then((opened) => {
+              if (!opened && !signal.aborted) setError({ key: 'agentControlUnavailable' })
+            })
+            .catch(() => {
+              if (!signal.aborted) setError({ key: 'agentControlUnavailable' })
+            })
+      },
+    })
+  }
   return h(AgentSessionMenu, {
-    confirmation,
     groups,
+    primaryGroup: primary,
+    replacesPermission: replacePermission,
+    pendingIntent: intent !== null,
+    actions,
     footer,
-    label,
+    label: intent && !busy ? t('agentControlChooseSetting') : label,
     t,
     open,
     disabled: busy,
     side: 'top',
     onOpenChange: (value) => {
-      if (value && (readFailed || policyReadFailed)) setRetry((current) => current + 1)
+      if (value && readFailed) setRetry((current) => current + 1)
       setOpen(value)
     },
-    onSelect: (choice) => {
-      if (choice.capacityRisk && !choice.current) setRiskChoice(choice.id)
-      else select(choice)
-    },
+    onSelect: select,
   })
 }

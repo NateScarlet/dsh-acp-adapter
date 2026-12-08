@@ -18,6 +18,7 @@ import type * as acp from '@agentclientprotocol/sdk'
 import { acpProbeConfigKey, acpProbeFresh } from '../../domain/session/agent-config.ts'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import { effectiveRuntimeOf, retiredAgentReason } from '../../contract/agent-config.ts'
+import { isDevinReviewerAgent } from '../../contract/devin-review.ts'
 import { modelProbeOptions, supportsAgentManagedModels } from '../../agents/compatibility.ts'
 import { acpConfigOptionsSnapshot } from '../../domain/session/acp-config-options.ts'
 import { acpCanonicalHash16 } from '../../persistence/sidecar.ts'
@@ -34,7 +35,6 @@ import type { AcpSpawnPlanView } from '../../runtime/process/types.ts'
 import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
 import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
 import {
-  ACP_AGENT_MANAGED_MODEL_ID,
   ACP_CURRENT_CONFIG_MODEL_ID,
   acpDeclaredModelRoute,
   acpModelConfigOption,
@@ -136,6 +136,7 @@ export interface AcpProbeCacheEntry {
         /** initialize 协商的 ACP 协议版本（readiness；health 端点透传）。 */
         readonly protocolVersion: number | undefined
         /** Bounded session-scoped configuration snapshot used for exact model resolution. */
+        readonly modes?: acp.SessionModeState
         readonly configOptions: readonly acp.SessionConfigOption[] | undefined
         /** Model-scoped snapshots for Agents whose reasoning
          * catalogue changes when the selected model changes. */
@@ -192,12 +193,7 @@ export function reasoningInfoFromConfigOptions(
   }
 }
 
-export function probeModels(
-  provider: string,
-  configOptions: AcpProbeResult['configOptions'],
-  peer?: Pick<AcpProbeResult, 'agentInfo' | 'agentCapabilities'>,
-  profile?: AcpStubAgentConfig,
-): LlmModelInfo[] {
+export function probeModels(provider: string, configOptions: AcpProbeResult['configOptions']): LlmModelInfo[] {
   const option = acpModelConfigOption(configOptions)
   const seen = new Set<string>()
   const models: LlmModelInfo[] = []
@@ -220,15 +216,38 @@ export function probeModels(
   }
   if (models.length === 0)
     return [{ provider, id: ACP_CURRENT_CONFIG_MODEL_ID, name: acpRouteNames.en.agentCurrentConfiguration }]
-  const declared = disambiguateModelLabels(models)
+  return disambiguateModelLabels(models)
+}
+
+/** A missing model is conclusive only for a fresh catalog from this exact Devin launch. */
+export function checkedDevinModels(profile: AcpStubAgentConfig, snapshot: AcpProbeCacheEntry | undefined) {
   if (
-    peer?.agentCapabilities?.loadSession === true &&
-    supportsAgentManagedModels(peer.agentInfo?.name, profile) &&
-    option !== undefined &&
-    seen.has(option.currentValue)
+    snapshot?.result.kind === 'ok' &&
+    isDevinReviewerAgent(snapshot.result.agentInfo) &&
+    acpProbeFresh(snapshot, acpProbeConfigKey(profile), Date.now())
   )
-    declared.push({ provider, id: ACP_AGENT_MANAGED_MODEL_ID, name: acpRouteNames.en.agentManagedModel })
-  return declared
+    return snapshot.result.models
+  return undefined
+}
+
+export function supportsNamedModelSwitch(
+  result: Pick<
+    Extract<AcpProbeCacheEntry['result'], { kind: 'ok' }>,
+    'agentInfo' | 'agentCapabilities' | 'configOptions'
+  >,
+  profile?: AcpStubAgentConfig,
+): boolean {
+  const option = acpModelConfigOption(result.configOptions)
+  return (
+    result.agentCapabilities?.loadSession === true &&
+    supportsAgentManagedModels(result.agentInfo?.name, profile) &&
+    option !== undefined &&
+    option.options.some((entry) =>
+      'options' in entry
+        ? entry.options.some((item) => item.value === option.currentValue)
+        : entry.value === option.currentValue,
+    )
+  )
 }
 
 /**
@@ -449,7 +468,7 @@ export class AcpStubAdapter extends LlmAdapter {
       // the confirmed options from the disposable probe session so DSH does not
       // offer a level (for example Codex Mini + Ultra) that the live session
       // would immediately reject.
-      const modelDiscovery = modelProbeOptions(runtimeId)
+      const modelDiscovery = modelProbeOptions(runtimeId, config)
       const onProcessWarn =
         this.probeOptions.onProcessWarn ??
         (this.options.onProcessWarn === undefined
@@ -480,7 +499,7 @@ export class AcpStubAdapter extends LlmAdapter {
               ...(onProcessWarn === undefined ? {} : { onProcessWarn }),
             },
       )
-      const models = probeModels(provider, probe.configOptions, probe, config)
+      const models = probeModels(provider, probe.configOptions)
       const entry = {
         key,
         at: Date.now(),
@@ -496,6 +515,7 @@ export class AcpStubAdapter extends LlmAdapter {
           capabilityHash: acpCanonicalHash16(probe.agentCapabilities ?? null),
           // readiness：协商的协议版本随缓存保留（health 行展示）
           protocolVersion: probe.protocolVersion,
+          ...(probe.modes ? { modes: probe.modes } : {}),
           configOptions: acpConfigOptionsSnapshot(probe.configOptions),
           ...(probe.modelConfigOptions === undefined
             ? {}

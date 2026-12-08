@@ -1,9 +1,22 @@
+import type { ViewerPageTarget } from '@deepseek-ai/dsh-experimental-liveshare-protocol'
 import type { AcpAgentSessionSnapshotView, AcpAgentSessionOptionWrite } from '../data/acp-remote.ts'
-import type { ToolApprovalPolicySnapshot } from '../data/tool-approval-policy-stream.ts'
 import type { AcpLocaleKey } from './locales.ts'
 import { isAcpModelOrReasoningOption, normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
 import { teamModeLabel } from '../../contract/session-modes.ts'
 import { disambiguateModelLabels } from '../../contract/model-labels.ts'
+
+export function firstTurnIntentKey(sessionId: string, provider: string, base = globalThis.document?.baseURI): string {
+  // Each DSH mount on one origin has a separate gateway and cookie path but shares tab storage.
+  // Its shell resolves API paths relative to the document directory, including from index.html.
+  const path = base ? new URL(base).pathname : ''
+  const mount = path.slice(0, path.lastIndexOf('/') + 1)
+  // A LiveShare relay serves multiple shares from one mount. Use its injected
+  // page identity, so arbitrary URL parameters never become persisted identifiers.
+  const page: typeof globalThis & { __DSH_LIVESHARE_VIEWER__?: ViewerPageTarget } = globalThis
+  return (
+    'dsh-acp:first-turn:' + JSON.stringify([mount, page.__DSH_LIVESHARE_VIEWER__?.shareId ?? null, sessionId, provider])
+  )
+}
 
 export type AgentControlTranslate = (key: AcpLocaleKey, params?: Record<string, unknown>) => string
 type Translate = AgentControlTranslate
@@ -20,14 +33,11 @@ export interface AgentControlChoice {
   readonly description?: string | null
   readonly group?: string
   readonly current: boolean
-  readonly write:
-    AcpAgentSessionOptionWrite | { readonly kind: 'tool-approval-policy'; readonly policy: 'auto' | 'ask' }
+  readonly write: AcpAgentSessionOptionWrite
   readonly disabled: boolean
-  readonly capacityRisk?: { readonly lastUsed: number; readonly targetSize: number }
-  readonly requiresModelAccess?: true
 }
 export interface AgentControlGroup {
-  readonly kind: 'mode' | 'config' | 'policy' | 'model'
+  readonly kind: 'mode' | 'config'
   readonly id: string
   readonly name: string
   readonly current: string
@@ -35,29 +45,43 @@ export interface AgentControlGroup {
   readonly choices: readonly AgentControlChoice[]
 }
 
-type ManagedModel = NonNullable<AcpAgentSessionSnapshotView['managedModel']>
-
-function managedModelLabels(
-  option: Extract<NonNullable<AcpAgentSessionSnapshotView['configOptions']>[number], { type: 'select' }>,
-) {
-  const choices = option.options.flatMap((entry) => ('value' in entry ? [entry] : entry.options))
-  const labels = disambiguateModelLabels(choices.map((choice) => ({ ...choice, id: choice.value })))
-  return new Map(labels.map(({ id, name }) => [id, name]))
+/** Promote only a reported permission control or Agent mode. Other custom options stay reachable. */
+export function primaryAgentControlGroup(groups: readonly AgentControlGroup[]): AgentControlGroup | undefined {
+  const selectable = groups.filter((group) => group.choices.length > 0)
+  return (
+    selectable.find((group) =>
+      ['config:permission_mode', 'config:permissionmode', 'config:approval_mode', 'config:approvalmode'].includes(
+        normalizeAcpConfigOptionKey(group.id),
+      ),
+    ) ?? selectable.find((group) => group.kind === 'mode')
+  )
 }
 
-function capacityWarning(model: ManagedModel | undefined, value: string): Pick<AgentControlChoice, 'capacityRisk'> {
-  const capacityRisk = model?.capacityRisks?.find((risk) => risk.model === value)
-  return capacityRisk ? { capacityRisk } : {}
+/** Recovery can restore only a previously delivered model which this Agent still offers. */
+export function lastSuccessfulModelChoice(snapshot: AcpAgentSessionSnapshotView) {
+  const model = snapshot.managedModel
+  if (!model?.lastSuccessfulModel) return undefined
+  const option = snapshot.configOptions?.find(({ id }) => id === model.optionId)
+  if (option?.type !== 'select') return undefined
+  const choices = option.options.flatMap((entry) => ('value' in entry ? [entry] : entry.options))
+  const last = disambiguateModelLabels(choices.map((choice) => ({ ...choice, id: choice.value }))).find(
+    ({ id }) => id === model.lastSuccessfulModel,
+  )
+  if (!last) return undefined
+  return {
+    id: last.id,
+    label: last.name,
+    write: { kind: 'config' as const, id: option.id, value: last.id },
+    current: model.confirmed === last.id,
+    disabled: !snapshot.editable && snapshot.freshness !== 'stale',
+    capacityRisk: model.capacityRisks?.find(({ model }) => model === last.id),
+  }
 }
 
 /** Normalize ACP settings once; native Menu owns selection styling and keyboard navigation. */
-export function agentControlMenuGroups(
-  snapshot: AcpAgentSessionSnapshotView,
-  t: Translate,
-  maySelectModel = true,
-): AgentControlGroup[] {
+export function agentControlMenuGroups(snapshot: AcpAgentSessionSnapshotView, t: Translate): AgentControlGroup[] {
   const groups: AgentControlGroup[] = []
-  const disabled = !snapshot.editable || snapshot.freshness !== 'live'
+  const disabled = !snapshot.editable || (snapshot.freshness !== 'live' && snapshot.preselection !== true)
   // configOptions is canonical; legacy modes are only a fallback.
   if (!(snapshot.configOptions ?? []).some(isModeConfigOption) && (snapshot.modes?.length ?? 0) > 0) {
     groups.push({
@@ -68,6 +92,7 @@ export function agentControlMenuGroups(
       choices: (snapshot.modes ?? []).map((mode) => ({
         id: `mode:${mode.id}`,
         label: mode.name,
+        ...(mode.description == null ? {} : { description: mode.description }),
         current: mode.id === (snapshot.pendingModeId ?? snapshot.currentModeId),
         write: { kind: 'mode', id: mode.id },
         disabled,
@@ -75,16 +100,7 @@ export function agentControlMenuGroups(
     })
   }
   for (const option of snapshot.configOptions ?? []) {
-    const model =
-      option.type === 'select' && option.id === snapshot.managedModel?.optionId ? snapshot.managedModel : undefined
-    const nativeOption = isAcpModelOrReasoningOption(option)
-    const reasoning =
-      nativeOption &&
-      normalizeAcpConfigOptionKey(option.category ?? '') !== 'model' &&
-      snapshot.managedModel?.confirmed != null &&
-      snapshot.freshness === 'live'
-    if (nativeOption && !model && !reasoning) continue
-    const labels = model && option.type === 'select' ? managedModelLabels(option) : undefined
+    if (option.id === snapshot.managedModel?.optionId || isAcpModelOrReasoningOption(option)) continue
     const choices: AgentControlChoice[] =
       option.type === 'boolean'
         ? [false, true].map((value) => ({
@@ -97,69 +113,29 @@ export function agentControlMenuGroups(
         : option.options.flatMap((entry) =>
             ('value' in entry ? [entry] : entry.options).map((value) => ({
               id: `config:${option.id}:${value.value}`,
-              label: labels?.get(value.value) ?? value.name,
+              label: value.name,
               ...(value.description == null ? {} : { description: value.description }),
               ...('group' in entry ? { group: entry.name } : {}),
               current:
                 value.value ===
-                (model
-                  ? model.confirmed
-                  : isModeConfigOption(option)
-                    ? (snapshot.pendingModeId ?? option.currentValue)
-                    : option.currentValue),
+                (isModeConfigOption(option) ? (snapshot.pendingModeId ?? option.currentValue) : option.currentValue),
               write: { kind: 'config' as const, id: option.id, value: value.value },
-              disabled:
-                (disabled && !(model && snapshot.freshness === 'stale')) ||
-                ((model !== undefined || reasoning) && !maySelectModel),
-              ...(model || reasoning ? { requiresModelAccess: true as const } : {}),
-              ...capacityWarning(model, value.value),
+              disabled,
             })),
           )
     groups.push({
-      kind: model ? 'model' : isModeConfigOption(option) ? 'mode' : 'config',
+      kind: isModeConfigOption(option) ? 'mode' : 'config',
       id: `config:${option.id}`,
-      name: model ? t('teamModelLabel') : option.name,
-      current:
-        choices.find((choice) => choice.current)?.label ??
-        (model ? t('managedModelUnconfirmed') : String(option.currentValue)),
-      ...(model || option.description == null ? {} : { description: option.description }),
+      name: option.name,
+      current: choices.find((choice) => choice.current)?.label ?? String(option.currentValue),
+      ...(option.description == null ? {} : { description: option.description }),
       choices,
     })
   }
   return groups
 }
 
-export function toolApprovalPolicyGroup(snapshot: ToolApprovalPolicySnapshot, t: Translate): AgentControlGroup {
-  const disabled = !snapshot.editable
-  const choices: AgentControlChoice[] = (['auto', 'ask'] as const).map((policy) => ({
-    id: `tool-approval:${policy}`,
-    label: t(policy === 'auto' ? 'toolApprovalAuto' : 'toolApprovalAsk'),
-    current: snapshot.policy === policy,
-    description: t(policy === 'auto' ? 'toolApprovalAutoDescription' : 'toolApprovalAskDescription'),
-    write: { kind: 'tool-approval-policy', policy },
-    disabled,
-  }))
-  return {
-    kind: 'policy',
-    id: 'tool-approval-policy',
-    name: t('toolApprovalSession'),
-    current: t(snapshot.policy === 'auto' ? 'toolApprovalAuto' : 'toolApprovalAsk'),
-    description: snapshot.source === 'lead' ? t('toolApprovalInherited') : t('toolApprovalScope'),
-    choices,
-  }
-}
-
-export function agentControlLabel(
-  snapshot: AcpAgentSessionSnapshotView,
-  t: Translate,
-  groups?: readonly AgentControlGroup[],
-): string {
-  if (snapshot.managedModel) {
-    return (
-      (groups ?? agentControlMenuGroups(snapshot, t)).find((group) => group.kind === 'model')?.current ??
-      t('managedModelUnconfirmed')
-    )
-  }
+export function agentControlLabel(snapshot: AcpAgentSessionSnapshotView, t: Translate): string {
   return `${t('agentControlTitle')} · ${teamModeLabel(snapshot, t('agentControlDefault'))}`
 }
 
@@ -201,6 +177,7 @@ export function agentControlFooter(
         }),
       })
   }
-  if (snapshot.freshness === 'stale') footer.push({ type: 'label', id: 'stale', text: t('agentStateStale') })
+  if (snapshot.freshness === 'stale' && snapshot.preselection !== true)
+    footer.push({ type: 'label', id: 'stale', text: t('agentStateStale') })
   return footer
 }

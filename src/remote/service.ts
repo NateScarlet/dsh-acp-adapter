@@ -38,6 +38,10 @@
 /// <reference types="node" />
 
 import os from 'node:os'
+import type { AcpCreatedAgentSession } from '../contract/created-agent-session.ts'
+import { AccountUsageService } from './account/service.ts'
+import type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from '../contract/handoff.ts'
+import type { AcpAccountUsageView } from '../contract/account-usage.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type Principal } from '@deepseek-ai/dsh-typert-protocol'
@@ -51,6 +55,10 @@ import {
   retiredAgentReason,
 } from '../domain/session/agent-config.ts'
 import { ACP_CONFIG_IDENTIFIER_MAX } from '../contract/config-options.ts'
+import { isDevinReviewModel } from '../contract/devin-review.ts'
+import { isOpenCodeReviewModel } from '../contract/opencode-review.ts'
+import { approvalReviewAgent, supportsLocalApprovalReview } from '../contract/approval-review.ts'
+import { reviewPeerStatus } from '../contract/review-peer.ts'
 import { acpModelSelection, isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
 import { acpProbeConfigKey, acpVersionCompatibility, catalogIdOf } from '../domain/session/agent-config.ts'
 import { registryVersionOf } from '../domain/session/registry-versions.ts'
@@ -92,10 +100,8 @@ import type {
   AcpActivityJournalFrame,
   AcpAgentSessionSnapshotView,
   AcpAgentSessionFrame,
+  AcpSessionControlsTarget,
   AcpAgentSessionOptionWrite,
-  AcpToolApprovalPolicySnapshot,
-  AcpToolApprovalPolicyFrame,
-  AcpToolApprovalPolicyWrite,
   AcpOwnedRoutesView,
   AcpProjectedSubagentsView,
 } from '../contract/remote.ts'
@@ -230,7 +236,7 @@ export interface AcpProbeSnapshotLike {
   readonly result:
     | {
         readonly kind: 'ok'
-        readonly models: readonly { readonly id: string }[]
+        readonly models: readonly { readonly id: string; readonly name?: string }[]
         readonly authMethods?: readonly acp.AuthMethod[]
         /** initialize 握手原值（现在随缓存保留；缺失时 health 行归 null）。 */
         readonly agentInfo?: acp.Implementation | null | undefined
@@ -256,6 +262,7 @@ export interface AcpProbeSnapshotLike {
 export interface AcpHealthRegistryLike {
   agents(): ReadonlyMap<string, AcpAgentConfig>
   readonly registeredProviders?: () => readonly string[]
+  readonly switchableProviders?: () => readonly string[]
   readonly registeredProviderGenerations?: () => Readonly<Record<string, string>>
   /** Resolve the registered profile adapter that owns this route's probe cache. */
   readonly probeCacheFor: (profileId: string) => AcpProbeCacheLike | undefined
@@ -272,6 +279,14 @@ export interface AcpRecoveryAdapterLike {
 
 /** New additive provider control seam. It never exposes the legacy Agent. */
 export interface AcpAgentSessionControlLike {
+  subscribeDiscoveryChanges?(listener: () => void): () => void
+  firstTurnControls?(sessionId: string): AcpAgentSessionSnapshotView | undefined
+  setFirstTurnOption?(
+    sessionId: string,
+    choice: AcpAgentSessionOptionWrite | null,
+    authorized: () => boolean,
+    expectedRevision: number | undefined,
+  ): AcpAgentSessionSnapshotView
   setTeamMemberMode?(sessionId: string, modeId: string): Promise<AcpAgentSessionSnapshotView>
   agentSessionSnapshot(sessionId: string): Promise<AcpAgentSessionSnapshotView>
   setAgentSessionOption(
@@ -283,8 +298,22 @@ export interface AcpAgentSessionControlLike {
 }
 
 export interface AcpRemoteServiceDeps {
+  createdSessions?: (source: string) => readonly AcpCreatedAgentSession[]
+  selectBlankSessionModel?: (id: string, target: AcpHandoffTarget, authorize: () => void) => Promise<void>
+  restoreHandoffSource?: (
+    id: string,
+    source: AcpHandoffTarget,
+    target: AcpHandoffTarget,
+    authorize: () => void,
+  ) => Promise<void>
   /** Read the identity initialized by the Sidecar owner; this callback never writes it. */
   nativeForkScope?: () => string
+  handoff?: (
+    sessionId: string,
+    command: AcpHandoffCommand,
+    authorize: (sessionId: string) => void,
+    principal?: Principal,
+  ) => Promise<AcpHandoffView | null>
   /** Accept an explicit source only after the native child prefix is verified. */
   nativeFork?: (sessionId: string, sourceSessionId: string, atSeq: number) => Promise<void>
   retryModelSwitchInput?: (
@@ -369,14 +398,6 @@ export interface AcpRemoteServiceDeps {
   recoveryAdapter?: (provider: string) => AcpRecoveryAdapterLike | undefined
   /** Resolves only the new per-profile provider control surface. */
   agentSessionControl?: (provider: string) => AcpAgentSessionControlLike | undefined
-  toolApprovalPolicy?: {
-    readonly read: (sessionId: string) => Promise<AcpToolApprovalPolicySnapshot>
-    readonly write: (sessionId: string, policy: 'auto' | 'ask') => Promise<AcpToolApprovalPolicySnapshot>
-  }
-  toolApprovalPolicyChanges?: {
-    readonly subscribe: (changed: () => void) => () => void
-    readonly notify: () => void
-  }
   /** A real host session may subscribe before its first ACP binding exists. */
   agentSessionChanges?: {
     readonly canRead: (sessionId: string) => boolean | Promise<boolean>
@@ -509,6 +530,9 @@ function firstLine(text: string): string | null {
 
 interface ResolvedDeps {
   readonly nativeForkScope: AcpRemoteServiceDeps['nativeForkScope']
+  readonly handoff: AcpRemoteServiceDeps['handoff']
+  readonly selectBlankSessionModel: AcpRemoteServiceDeps['selectBlankSessionModel']
+  readonly restoreHandoffSource: AcpRemoteServiceDeps['restoreHandoffSource']
   readonly nativeFork: AcpRemoteServiceDeps['nativeFork']
   readonly retryModelSwitchInput: AcpRemoteServiceDeps['retryModelSwitchInput']
   readonly approvalChildren: AcpRemoteServiceDeps['approvalChildren']
@@ -530,14 +554,13 @@ interface ResolvedDeps {
   readonly recoveryAdapter: NonNullable<AcpRemoteServiceDeps['recoveryAdapter']> | null
   readonly agentSessionControl: NonNullable<AcpRemoteServiceDeps['agentSessionControl']> | null
   readonly agentSessionChanges: NonNullable<AcpRemoteServiceDeps['agentSessionChanges']> | null
-  readonly toolApprovalPolicy: NonNullable<AcpRemoteServiceDeps['toolApprovalPolicy']> | null
-  readonly toolApprovalPolicyChanges: NonNullable<AcpRemoteServiceDeps['toolApprovalPolicyChanges']> | null
   readonly auditTimeline: NonNullable<AcpRemoteServiceDeps['auditTimeline']> | null
   readonly activityTimeline: NonNullable<AcpRemoteServiceDeps['activityTimeline']> | null
   readonly ownedSessionReadGate: NonNullable<AcpRemoteServiceDeps['ownedSessionReadGate']> | null
   readonly activityReadStatus: NonNullable<AcpRemoteServiceDeps['activityReadStatus']> | null
   readonly projectedSubagentIds: NonNullable<AcpRemoteServiceDeps['projectedSubagentIds']> | null
   readonly imageInputAvailable: boolean
+  readonly localAiReview: boolean
 }
 
 /**
@@ -556,6 +579,8 @@ interface ResolvedDeps {
  * 不再经过 HTTP req/res 假件。
  */
 export class AcpRemoteService extends TypertRemoteService {
+  private readonly createdSessions: AcpRemoteServiceDeps['createdSessions']
+  private readonly accounts: AccountUsageService
   private readonly resolved: ResolvedDeps
   private readonly recoveryOperations = new Set<string>()
 
@@ -563,8 +588,19 @@ export class AcpRemoteService extends TypertRemoteService {
     super(ctx, 'dshAcp')
     // seam 解析产物只驱动缺省实现；显式注入的 deps 原样优先（测试全注入假实现）。
     const subprocess = deps.subprocess ?? { ok: false as const, message: ACP_SUBPROCESS_UNAVAILABLE_MESSAGE }
+    this.createdSessions = deps.createdSessions
+    this.accounts = new AccountUsageService(
+      subprocess,
+      () => deps.registry.agents(),
+      process.platform,
+      deps.registry.registeredProviderGenerations,
+    )
+    ctx.effect(() => () => this.accounts.close())
     this.resolved = {
       nativeForkScope: deps.nativeForkScope,
+      handoff: deps.handoff,
+      selectBlankSessionModel: deps.selectBlankSessionModel,
+      restoreHandoffSource: deps.restoreHandoffSource,
       nativeFork: deps.nativeFork,
       retryModelSwitchInput: deps.retryModelSwitchInput,
       registry: deps.registry,
@@ -593,15 +629,96 @@ export class AcpRemoteService extends TypertRemoteService {
       recoveryAdapter: deps.recoveryAdapter ?? null,
       agentSessionControl: deps.agentSessionControl ?? null,
       agentSessionChanges: deps.agentSessionChanges ?? null,
-      toolApprovalPolicy: deps.toolApprovalPolicy ?? null,
-      toolApprovalPolicyChanges: deps.toolApprovalPolicyChanges ?? null,
       auditTimeline: deps.auditTimeline ?? null,
       activityTimeline: deps.activityTimeline ?? null,
       ownedSessionReadGate: deps.ownedSessionReadGate ?? deps.activityAccess ?? null,
       activityReadStatus: deps.activityReadStatus ?? null,
       projectedSubagentIds: deps.projectedSubagentIds ?? null,
       imageInputAvailable: deps.imageInputAvailable ?? false,
+      localAiReview:
+        subprocess.ok && subprocess.seam.localExecution === true && supportsLocalApprovalReview(process.platform),
     }
+  }
+
+  /** Create or reconcile an owner-initiated transfer without exposing unrestricted history. */
+  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+  async handoff(sessionId: string, command: AcpHandoffCommand): Promise<AcpHandoffView | null> {
+    const principal = principalOf(this.ctx.invocation)
+    const authorize = (id: string) => {
+      if (
+        !this.sessionActionAllowed(id, principal, 'session/prompt') ||
+        !this.sessionActionAllowed(id, principal, 'session/events') ||
+        !this.sessionActionAllowed(id, principal, 'session/selectModel') ||
+        (principal !== undefined &&
+          this.ctx.get('remoteAccess')?.decide({
+            principal,
+            action: 'session/create',
+            resources: [{ kind: 'global' }],
+          }).kind !== 'allow')
+      )
+        throw acpRemoteFailure(
+          'user-rejected',
+          'Session handoff requires permission to create and use both conversations.',
+        )
+    }
+    validateActivitySessionId(sessionId)
+    authorize(sessionId)
+    if (!this.resolved.handoff) throw acpRemoteFailure('config', 'Session handoff is unavailable.')
+    return this.resolved.handoff(sessionId, command, authorize, principal)
+  }
+
+  /** Apply a model only to the independent blank session selected by the user. */
+  @Remote({ resources: { session: (id) => SessionId(id) } })
+  async selectBlankSessionModel(id: string, target: AcpHandoffTarget): Promise<void> {
+    validateActivitySessionId(id)
+    const principal = principalOf(this.ctx.invocation)
+    const authorize = () => {
+      if (!this.sessionActionAllowed(id, principal, 'session/selectModel'))
+        throw acpRemoteFailure('user-rejected', 'Selecting the destination model requires access to the session.')
+    }
+    authorize()
+    if (!this.resolved.selectBlankSessionModel)
+      throw acpRemoteFailure('config', 'Session model selection is unavailable.')
+    await this.resolved.selectBlankSessionModel(id, target, authorize)
+  }
+
+  /** Restore the session after a provisional native cross-provider choice. */
+  @Remote({ resources: { session: (id) => SessionId(id) } })
+  async restoreHandoffSource(id: string, source: AcpHandoffTarget, target: AcpHandoffTarget): Promise<void> {
+    validateActivitySessionId(id)
+    const principal = principalOf(this.ctx.invocation)
+    const authorize = () => {
+      if (
+        !this.sessionActionAllowed(id, principal, 'session/selectModel') ||
+        (principal !== undefined &&
+          this.ctx
+            .get('remoteAccess')
+            ?.decide({ principal, action: 'settings/mutate', resources: [{ kind: 'global' }] }).kind !== 'allow')
+      )
+        throw acpRemoteFailure('user-rejected', 'Restoring this selection requires access to the model preference.')
+    }
+    authorize()
+    if (!this.resolved.restoreHandoffSource) throw acpRemoteFailure('config', 'Session restoration is unavailable.')
+    await this.resolved.restoreHandoffSource(id, source, target, authorize)
+  }
+
+  /** Global account metadata is visible only to a caller who can manage Host settings. */
+  @Remote
+  async accountUsage(agentId: string, refresh?: boolean): Promise<AcpAccountUsageView> {
+    const principal = principalOf(this.ctx.invocation)
+    const requireSettingsAccess = () => {
+      if (
+        principal !== undefined &&
+        this.ctx.get('remoteAccess')?.decide({ principal, action: 'settings/mutate', resources: [{ kind: 'global' }] })
+          .kind !== 'allow'
+      )
+        throw acpRemoteFailure('user-rejected', 'Host settings access is required to view account usage')
+    }
+    requireSettingsAccess()
+    if (!ACP_AGENT_ID_PATTERN.test(agentId)) throw badRequest('Invalid ACP Agent ID')
+    const result = await this.accounts.read(agentId, refresh === true)
+    requireSettingsAccess()
+    return result
   }
 
   /** Resend one previously admitted message to its original ACP session. */
@@ -1063,6 +1180,9 @@ export class AcpRemoteService extends TypertRemoteService {
     return {
       providers: [...(this.resolved.registry.registeredProviders?.() ?? [])].sort(),
       ...(generations === undefined ? {} : { generations }),
+      ...(this.resolved.registry.switchableProviders
+        ? { switchableProviders: this.resolved.registry.switchableProviders() }
+        : {}),
       historicalProviders: [...new Set(history?.filter((id) => acpAgentIdFromRoute(id) !== undefined))].sort(),
     }
   }
@@ -1077,7 +1197,12 @@ export class AcpRemoteService extends TypertRemoteService {
   private sessionActionAllowed(
     sessionId: string,
     principal: Principal | undefined,
-    action: 'session/prompt' | 'session/selectModel' | 'dshAcp/setAgentSessionOption',
+    action:
+      | 'session/prompt'
+      | 'session/events'
+      | 'session/selectModel'
+      | 'dshAcp/setAgentSessionOption'
+      | 'dshAcp/clearAgentPreselection',
   ): boolean {
     if (!this.callerCanReadSession(sessionId)) return false
     if (principal === undefined) return true
@@ -1189,6 +1314,22 @@ export class AcpRemoteService extends TypertRemoteService {
         // 版本参考共用同一绑定事实：runtime 绑定 → catalogIdOf → 快照
         // version；普通 profile 按 agent id 直查。
         const referenceVersion = registryVersionOf(catalogIdOf(id, config))
+        const result = matchingSnapshot?.result
+        const candidate = approvalReviewAgent(id, config)
+        const reviewStatus =
+          candidate && this.resolved.localAiReview && hostCompatible && executable && result?.kind === 'ok'
+            ? reviewPeerStatus(candidate, result.agentInfo)
+            : undefined
+        const reviewModels =
+          reviewStatus === 'verified' && result?.kind === 'ok'
+            ? result.models.flatMap((model) => {
+                const selected = acpModelSelection(model.id)
+                const validModel = candidate === 'devin' ? isDevinReviewModel : isOpenCodeReviewModel
+                return selected.kind === 'declared-model' && validModel(selected.value)
+                  ? [{ id: selected.value, name: model.name || selected.value }]
+                  : []
+              })
+            : undefined
         return {
           id,
           name: config.name,
@@ -1198,6 +1339,9 @@ export class AcpRemoteService extends TypertRemoteService {
           executable,
           version,
           probe: probeRow(matchingSnapshot, referenceVersion, this.resolved.imageInputAvailable),
+          ...(reviewStatus === 'unsupported-version' ? { reviewVersionUnsupported: true as const } : {}),
+          ...(reviewModels && candidate === 'devin' ? { devinReviewModels: reviewModels } : {}),
+          ...(reviewModels && candidate === 'opencode' ? { openCodeReviewModels: reviewModels } : {}),
           state: deriveAcpAgentState(hostCompatible, matchingSnapshot?.result),
         }
       }),
@@ -1214,6 +1358,7 @@ export class AcpRemoteService extends TypertRemoteService {
     return {
       providers,
       liveSessions,
+      ...(this.resolved.localAiReview ? {} : { localReviewUnavailable: true as const }),
       ...(hostVersion === undefined
         ? {}
         : { hostVersion: { required: hostVersion.required, running: hostVersion.running } }),
@@ -1230,8 +1375,15 @@ export class AcpRemoteService extends TypertRemoteService {
   }
 
   /** Subscribe before reading: creation or a config notification cannot fall into the opening gap. */
-  @Remote({ mode: 'stream' })
-  async *agentSessionFollow(sessionId: string, signal: AbortSignal): AsyncIterable<AcpAgentSessionFrame> {
+  @Remote({
+    mode: 'stream',
+    resources: { session: (target) => SessionId(typeof target === 'string' ? target : target.sessionId) },
+  })
+  async *agentSessionFollow(
+    target: string | AcpSessionControlsTarget,
+    signal: AbortSignal,
+  ): AsyncIterable<AcpAgentSessionFrame> {
+    const sessionId = typeof target === 'string' ? target : target.sessionId
     const changes = this.resolved.agentSessionChanges
     const facts = this.resolved.backendFacts
     const resolver = this.resolved.agentSessionControl
@@ -1240,7 +1392,12 @@ export class AcpRemoteService extends TypertRemoteService {
     // Unlike the durable sidecar gate used by ACP-only controls, the stream
     // permits a live session before its first ACP binding so the client can
     // wait for the initial binding and receive a null baseline.
-    if (sessionId.length === 0 || sessionId.length > 256 || !(await changes.canRead(sessionId))) {
+    if (
+      sessionId.length === 0 ||
+      sessionId.length > 256 ||
+      !this.callerCanReadSession(sessionId) ||
+      !(await changes.canRead(sessionId))
+    ) {
       throw acpRemoteFailure('user-rejected', 'ACP Agent session access is not authorized')
     }
     let dirty = true
@@ -1250,6 +1407,8 @@ export class AcpRemoteService extends TypertRemoteService {
       wake?.()
     }
     const unsubscribe = changes.subscribe(sessionId, notify)
+    const unsubscribeDiscovery =
+      typeof target === 'string' ? undefined : resolver(target.provider)?.subscribeDiscoveryChanges?.(notify)
     signal.addEventListener('abort', notify, { once: true })
     let previous: string | undefined
     try {
@@ -1266,107 +1425,90 @@ export class AcpRemoteService extends TypertRemoteService {
         const adapter = provider === undefined ? undefined : resolver(provider)
         if (provider !== undefined && adapter === undefined)
           throw acpRemoteFailure('config', 'The ACP Agent profile is unavailable')
+        const preview =
+          typeof target !== 'string' && (!provider || provider === target.provider)
+            ? resolver(target.provider)?.firstTurnControls?.(sessionId)
+            : undefined
         const snapshot =
-          adapter === undefined ? null : await preserveAcpFailure(() => adapter.agentSessionSnapshot(sessionId))
+          preview ??
+          (adapter === undefined ? null : await preserveAcpFailure(() => adapter.agentSessionSnapshot(sessionId)))
         if (signal.aborted) break
         const key = JSON.stringify(snapshot)
         if (key === previous) continue
+        // A reconnected composer can release its pending send from this frame even
+        // if the write RPC never returned. It needs the same checkpoint as the writer.
+        if (snapshot?.preselection && snapshot.preselectionRevision) {
+          await this.flushFirstTurnSelection(sessionId)
+          if (signal.aborted) break
+          if (!this.callerCanReadSession(sessionId) || !(await changes.canRead(sessionId)))
+            throw acpRemoteFailure('user-rejected', 'ACP Agent session access is not authorized')
+        }
         yield { type: previous === undefined ? 'opened' : 'changed', snapshot }
         previous = key
       }
     } finally {
       unsubscribe()
+      unsubscribeDiscovery?.()
       signal.removeEventListener('abort', notify)
     }
   }
 
-  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+  @Remote({ resources: { session: (target) => SessionId(typeof target === 'string' ? target : target.sessionId) } })
   async setAgentSessionOption(
-    sessionId: string,
+    target: string | AcpSessionControlsTarget,
     request: AcpAgentSessionOptionWrite,
     signal?: AbortSignal,
   ): Promise<AcpAgentSessionSnapshotView> {
+    const sessionId = typeof target === 'string' ? target : target.sessionId
     const principal = principalOf(this.ctx.invocation)
     const canSelectModel = () =>
       this.sessionActionAllowed(sessionId, principal, 'session/selectModel') &&
       this.sessionActionAllowed(sessionId, principal, 'dshAcp/setAgentSessionOption')
+    if (typeof target !== 'string') {
+      return await this.writeFirstTurnSelection(target, request, signal)
+    }
     await this.requireOwnedSessionAccess(sessionId)
     const adapter = await this.agentSessionControlFor(sessionId)
     return await preserveAcpFailure(() => adapter.setAgentSessionOption(sessionId, request, canSelectModel, signal))
   }
 
-  @Remote
-  async toolApprovalPolicy(sessionId: string): Promise<AcpToolApprovalPolicySnapshot> {
-    await this.requirePolicySessionAccess(sessionId)
-    const store = this.resolved.toolApprovalPolicy
-    if (store === null) throw acpRemoteFailure('config', 'DSH tool approval controls are unavailable')
-    return await store.read(sessionId)
+  @Remote({ resources: { session: (target) => SessionId(target.sessionId) } })
+  async clearAgentPreselection(target: AcpSessionControlsTarget, signal?: AbortSignal): Promise<void> {
+    await this.writeFirstTurnSelection(target, null, signal)
   }
 
-  @Remote
-  async setToolApprovalPolicy(
-    sessionId: string,
-    request: AcpToolApprovalPolicyWrite,
-  ): Promise<AcpToolApprovalPolicySnapshot> {
-    await this.requirePolicySessionAccess(sessionId)
-    if (request === null || typeof request !== 'object' || (request.policy !== 'auto' && request.policy !== 'ask'))
-      throw badRequest('Invalid DSH tool approval policy')
-    const store = this.resolved.toolApprovalPolicy
-    if (store === null) throw acpRemoteFailure('config', 'DSH tool approval controls are unavailable')
-    const snapshot = await store.write(sessionId, request.policy)
-    this.resolved.toolApprovalPolicyChanges?.notify()
-    return snapshot
+  private writeFirstTurnSelection(
+    target: AcpSessionControlsTarget,
+    choice: AcpAgentSessionOptionWrite | null,
+    signal?: AbortSignal,
+  ): Promise<AcpAgentSessionSnapshotView> {
+    const principal = principalOf(this.ctx.invocation)
+    const authorized = () =>
+      !signal?.aborted &&
+      this.sessionActionAllowed(target.sessionId, principal, 'dshAcp/setAgentSessionOption') &&
+      (choice !== null || this.sessionActionAllowed(target.sessionId, principal, 'dshAcp/clearAgentPreselection'))
+    if (!authorized()) throw acpRemoteFailure('user-rejected', 'The session setting cannot be changed')
+    const adapter = this.resolved.agentSessionControl?.(target.provider)
+    if (!adapter?.setFirstTurnOption) throw acpRemoteFailure('resume-conflict', 'Agent settings are unavailable')
+    return preserveAcpFailure(async () => {
+      const snapshot = adapter.setFirstTurnOption!(target.sessionId, choice, authorized, target.preselectionRevision)
+      await this.flushFirstTurnSelection(target.sessionId)
+      if (!authorized()) throw acpRemoteFailure('user-rejected', 'The session setting cannot be changed')
+      return snapshot
+    })
   }
 
-  @Remote({ mode: 'stream' })
-  async *toolApprovalPolicyFollow(sessionId: string, signal: AbortSignal): AsyncIterable<AcpToolApprovalPolicyFrame> {
-    await this.requirePolicySessionAccess(sessionId)
-    const store = this.resolved.toolApprovalPolicy
-    const changes = this.resolved.toolApprovalPolicyChanges
-    if (store === null || changes === null) throw acpRemoteFailure('config', 'DSH tool approval stream is unavailable')
-    let dirty = true
-    let wake: (() => void) | undefined
-    const notify = (): void => {
-      dirty = true
-      wake?.()
-    }
-    const unsubscribe = changes.subscribe(notify)
-    signal.addEventListener('abort', notify, { once: true })
-    let previous: string | undefined
+  /** The native session append is visible before its background writer persists it. */
+  private async flushFirstTurnSelection(sessionId: string): Promise<void> {
+    const sessions = this.ctx.get('sessions', false)
+    const session = sessions?.get(SessionId(sessionId))
+    if (!sessions || !session) throw acpRemoteFailure('resume-conflict', 'The session is unavailable.')
     try {
-      while (!signal.aborted) {
-        if (!dirty)
-          await new Promise<void>((resolve) => {
-            wake = resolve
-          })
-        wake = undefined
-        if (signal.aborted) break
-        dirty = false
-        await this.requirePolicySessionAccess(sessionId)
-        const snapshot = await store.read(sessionId)
-        if (signal.aborted) break
-        const key = JSON.stringify(snapshot)
-        if (key === previous) continue
-        yield { type: previous === undefined ? 'opened' : 'changed', snapshot }
-        previous = key
-      }
-    } finally {
-      unsubscribe()
-      signal.removeEventListener('abort', notify)
+      if ((await sessions.flush(session)) && sessions.get(session.id) === session) return
+    } catch (cause) {
+      throw acpRemoteFailure('resume-conflict', 'The Agent setting could not be saved.', cause)
     }
-  }
-
-  private async requirePolicySessionAccess(sessionId: string): Promise<void> {
-    const changes = this.resolved.agentSessionChanges
-    if (
-      typeof sessionId !== 'string' ||
-      sessionId.length === 0 ||
-      sessionId.length > 256 ||
-      changes === null ||
-      !(await changes.canRead(sessionId))
-    ) {
-      throw acpRemoteFailure('user-rejected', 'DSH tool approval access is not authorized')
-    }
+    throw acpRemoteFailure('resume-conflict', 'The Agent setting could not be saved.')
   }
 
   private async agentSessionControlFor(sessionId: string): Promise<AcpAgentSessionControlLike> {
@@ -1516,6 +1658,14 @@ export class AcpRemoteService extends TypertRemoteService {
         ),
       )
     }
+  }
+
+  /** Only show independent destinations the caller can read from this source. */
+  @Remote({ resources: { session: (source) => SessionId(source) } })
+  async createdAgentSessions(source: string): Promise<readonly AcpCreatedAgentSession[]> {
+    validateActivitySessionId(source)
+    if (!this.callerCanReadSession(source)) return []
+    return (this.createdSessions?.(source) ?? []).filter((row) => this.callerCanReadSession(row.sessionId))
   }
 
   /**

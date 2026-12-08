@@ -13,6 +13,30 @@
  * @module @zaimokuza/dsh-acp-adapter/contract/remote
  */
 
+export type AcpAccountProvider = 'codex' | 'devin' | 'antigravity'
+export type { AcpCreatedAgentSession } from './created-agent-session.ts'
+export type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from './handoff.ts'
+
+export interface AcpAccountWindow {
+  readonly key: string
+  /** Public metered quota name, when Codex reports a named or additional bucket. */
+  readonly bucketName?: string | null
+  readonly minutes: number | null
+  readonly remainingPercent: number
+  /** Unix milliseconds. */
+  readonly resetsAt: number | null
+}
+
+export interface AcpAccountUsageView {
+  readonly status: 'ready' | 'available' | 'unavailable' | 'unsupported' | 'signin-required'
+  readonly provider: AcpAccountProvider | null
+  readonly checkedAt: number | null
+  readonly plan: string | null
+  /** A decimal balance in provider units, or the explicit access reported in place of a balance. */
+  readonly credits: string | { readonly kind: 'available' | 'unlimited' } | null
+  readonly windows: readonly AcpAccountWindow[]
+}
+
 /** Stable ACP diagnostics preserved by the supported DSH typed Remote failure carrier. */
 export interface AcpRemoteErrorDetails {
   readonly kind: string | null
@@ -165,6 +189,11 @@ export type AcpProbePhaseView = 'initialize' | 'session'
  * **密钥边界** 只回显 command/args/loginHint，env 永不在响应里（钉版）。
  */
 export interface AcpProviderHealth {
+  /** A successful probe identified a local review candidate with an unsupported CLI version. */
+  readonly reviewVersionUnsupported?: true
+  /** Available review models from a verified local peer. */
+  readonly openCodeReviewModels?: readonly { readonly id: string; readonly name: string }[]
+  readonly devinReviewModels?: readonly { readonly id: string; readonly name: string }[]
   readonly id: string
   readonly name: string
   readonly command: string
@@ -233,6 +262,8 @@ export interface AcpHealthView {
   readonly liveSessions: readonly AcpLiveSessionContinuity[] | null
   /** Present only when this Host runs a DSH version other than the one the adapter is built for. */
   readonly hostVersion?: AcpHostVersionMismatchView
+  /** This Host cannot run an isolated review process on its execution backend. */
+  readonly localReviewUnavailable?: true
 }
 
 export interface AcpHostVersionMismatchView {
@@ -244,6 +275,8 @@ export interface AcpHostVersionMismatchView {
 export interface AcpOwnedRoutesView {
   /** Live routes registered by this plugin on the Host. */
   readonly providers: readonly string[]
+  /** Live providers verified to support switching named models on the same main ACP session. */
+  readonly switchableProviders?: readonly string[]
   /** Opaque registration lifetimes. An existing user choice cannot authorize a replacement Agent. */
   readonly generations?: Readonly<Record<string, string>>
   /** Routes referenced by stored bindings. Only a session-specific record proves historical ownership. */
@@ -258,8 +291,16 @@ export interface AcpProjectedSubagentsView {
 export type AcpAuditSummaryCode =
   | 'binding.established'
   | 'permission.asked'
+  | 'permission.ai-review-started'
+  | 'permission.ai-review-result'
+  | 'permission.pre-tool-denied'
+  | 'permission.codebuddy-review'
   | 'permission.bridge'
   | 'permission.decided'
+  | 'permission.ai-decided'
+  | 'permission.decision-withdrawn'
+  | 'permission.opencode-ai-decided'
+  | 'permission.card-decided'
   | 'reconciliation.required'
   | 'replay.matched'
   | 'replay.different'
@@ -472,7 +513,21 @@ export interface AcpAgentModeView {
   readonly description?: string | null
 }
 
+/** A composer requesting pre-binding discovery must name its selected route. */
+export interface AcpSessionControlsTarget {
+  readonly sessionId: string
+  readonly provider: string
+  /** First-turn writes must name the revision displayed in this composer. */
+  readonly preselectionRevision?: number
+}
+
 export interface AcpAgentSessionSnapshotView {
+  /** Only a discovery hint. No write has been acknowledged by this conversation's Agent. */
+  readonly preselection?: true
+  readonly preselectionRevision?: number
+  readonly preselected?: readonly AcpAgentSessionOptionWrite[]
+  /** The persisted binding has settled at least one prompt on this Agent route. */
+  readonly firstPromptCommitted?: true
   readonly sessionId: string
   readonly profileId: string
   readonly modeWritable?: boolean
@@ -507,19 +562,6 @@ export type AcpAgentSessionFrame =
 export type AcpAgentSessionOptionWrite =
   | { readonly kind: 'config'; readonly id: string; readonly value: string | boolean }
   | { readonly kind: 'mode'; readonly id: string }
-
-export interface AcpToolApprovalPolicySnapshot {
-  readonly sessionId: string
-  readonly policy: 'auto' | 'ask'
-  readonly source: 'session' | 'lead'
-  readonly editable: boolean
-}
-export type AcpToolApprovalPolicyFrame =
-  | { readonly type: 'opened'; readonly snapshot: AcpToolApprovalPolicySnapshot }
-  | { readonly type: 'changed'; readonly snapshot: AcpToolApprovalPolicySnapshot }
-export interface AcpToolApprovalPolicyWrite {
-  readonly policy: 'auto' | 'ask'
-}
 
 /** ACP agent 配置的五态 wire 词表；消费层从此 client-safe contract 派生。 */
 export const ACP_AGENT_CONFIG_STATES = [

@@ -1,12 +1,7 @@
 /**
  * Transactional handoff between DSH execution backends.
  *
- * This module deliberately has no DSH settings or UI dependency.  The stock
- * session controller remains the authority for model selection: restoring the
- * source calls `session.selectModel(source)`, and selecting the destination
- * calls the same official operation after the destination exists.  That gives
- * the host its normal "selection becomes default" semantics without a second
- * plugin-owned default store.
+ * The coordinator restores provisional cross-provider picks on the source session.
  */
 
 /** Client-safe model selection shape; intentionally independent of the legacy picker. */
@@ -104,8 +99,6 @@ export function resolveCrossBackendLocation(
 /**
  * Small stateful coordinator.  A ticket key identifies one user decision;
  * retries reuse its preallocated destination id and skip completed phases.
- * No phase after destination selection writes a separate default: the official
- * destination `selectModel` call is the sole default-producing operation.
  */
 export class CrossBackendTransactionController {
   private readonly states = new Map<string, TransactionState>()

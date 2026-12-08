@@ -1,14 +1,21 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   agentControlFooter,
   agentControlLabel,
   agentControlMenuGroups,
   formatContextTokenCount,
-  toolApprovalPolicyGroup,
+  lastSuccessfulModelChoice,
+  primaryAgentControlGroup,
+  firstTurnIntentKey,
 } from '../../../src/client/ui/agent-session-controls.ts'
 import type { AcpAgentSessionSnapshotView } from '../../../src/client/data/acp-remote.ts'
-import type { ToolApprovalPolicySnapshot } from '../../../src/client/data/tool-approval-policy-stream.ts'
 import { en, zh } from '../../../src/client/ui/locales.ts'
+import {
+  beginFirstTurnIntent,
+  confirmsFirstTurnIntent,
+  finishFirstTurnIntent,
+  readFirstTurnIntent,
+} from '../../../src/client/data/first-turn-intent.ts'
 
 const t = (key: string, params?: Record<string, unknown>): string => `${key}:${JSON.stringify(params ?? {})}`
 const snapshot = (overrides: Partial<AcpAgentSessionSnapshotView> = {}): AcpAgentSessionSnapshotView => ({
@@ -25,131 +32,165 @@ const snapshot = (overrides: Partial<AcpAgentSessionSnapshotView> = {}): AcpAgen
 })
 
 describe('ACP Agent control presentation', () => {
-  it('uses the bound Agent model receipt and warns only for a target with a verified capacity risk', () => {
-    const value = snapshot({
-      configOptions: [
-        {
-          type: 'select',
-          id: 'engine',
-          category: 'model',
-          name: 'Engine',
-          currentValue: 'b',
-          options: [
-            { value: 'a', name: 'Large' },
-            { value: 'b', name: 'Small' },
-          ],
-        },
-      ],
-      managedModel: {
-        optionId: 'engine',
-        confirmed: 'a',
-        capacityRisks: [{ model: 'b', lastUsed: 16280, targetSize: 12288 }],
-      },
-    })
-    for (const dictionary of [en, zh]) {
-      const t = (key: keyof typeof zh) => dictionary[key]
-      expect(agentControlLabel(value, t)).toBe('Large')
-      const group = agentControlMenuGroups(value, t).find((g) => g.kind === 'model')!
-      expect(group.name).toBe(dictionary.teamModelLabel)
-      expect(group.choices).toMatchObject([
-        { current: true, write: { kind: 'config', id: 'engine', value: 'a' } },
-        { current: false, capacityRisk: { lastUsed: 16280, targetSize: 12288 } },
-      ])
-      expect(group.choices[0]?.capacityRisk).toBeUndefined()
-      expect(
-        agentControlMenuGroups(value, t, false)
-          .find((g) => g.kind === 'model')
-          ?.choices.every((c) => c.disabled),
-      ).toBe(true)
-      expect(
-        agentControlLabel(
-          { ...value, managedModel: { optionId: 'engine', confirmed: null, requested: 'b', recovery: 'unconfirmed' } },
-          t,
-        ),
-      ).toBe(dictionary.managedModelUnconfirmed)
+  it('isolates a relay viewer’s pending send to its admitted share on the same mount', () => {
+    const sessionId = 'same-session'
+    const base = 'https://relay.example/mount/'
+    const key = () => firstTurnIntentKey(sessionId, 'acp-agent', base + '?shareId=untrusted&token=private')
+    const owner = key()
+    const view = (shareId: string) =>
+      vi.stubGlobal('__DSH_LIVESHARE_VIEWER__', { basePath: '/mount', shareId, sessionId })
+    view('first-share')
+    const first = key()
+    const intent = beginFirstTurnIntent(first, 0, { kind: 'mode', id: 'plan' })
+    try {
+      expect(readFirstTurnIntent(owner)).toBeNull()
+      expect(first).not.toMatch(/untrusted|private/)
+      view('other-share')
+      expect(readFirstTurnIntent(key())).toBeNull()
+      finishFirstTurnIntent(key(), intent)
+      view('first-share')
+      expect(readFirstTurnIntent(key())).toBe(intent)
+    } finally {
+      finishFirstTurnIntent(first, intent)
+      vi.unstubAllGlobals()
     }
-    const { managedModel: _, ...named } = value
-    expect(agentControlMenuGroups(named, t).every((g) => g.kind !== 'model')).toBe(true)
   })
-
-  it('uses live reasoning options for the confirmed Agent and lets a dormant session reverify only its model', () => {
+  it('keeps pending sends separate across same-origin Host mounts and reuses them on a reconnect', () => {
+    const key = (path: string) => firstTurnIntentKey('same-session', 'acp-agent', 'https://dsh.example' + path)
+    const source = key('/first/')
+    const reconnected = key('/first/index.html?token=private#session')
+    const other = key('/second/')
+    const intent = beginFirstTurnIntent(source, 0, { kind: 'mode', id: 'plan' })
+    try {
+      expect(reconnected).toBe(source)
+      expect(reconnected).not.toContain('private')
+      expect(readFirstTurnIntent(other)).toBeNull()
+      finishFirstTurnIntent(other, intent)
+      expect(readFirstTurnIntent(reconnected)).toBe(intent)
+    } finally {
+      finishFirstTurnIntent(source, intent)
+    }
+  })
+  it('reconciles an unknown write only against a newer Host revision with the same intent', () => {
+    const key = firstTurnIntentKey('session', 'acp-test')
+    const other = firstTurnIntentKey('other', 'acp-test')
+    const choice = { kind: 'config' as const, id: 'approval', value: 'ask' }
+    const intent = beginFirstTurnIntent(key, 2, choice)
+    expect(confirmsFirstTurnIntent(snapshot(), intent)).toBe(false)
+    expect(confirmsFirstTurnIntent(snapshot({ firstPromptCommitted: true }), intent)).toBe(true)
+    expect(confirmsFirstTurnIntent(snapshot({ freshness: 'stale' }), intent)).toBe(false)
+    expect(readFirstTurnIntent(other)).toBeNull()
+    expect(confirmsFirstTurnIntent(snapshot({ preselectionRevision: 2, preselected: [choice] }), intent)).toBe(false)
+    expect(
+      confirmsFirstTurnIntent(
+        snapshot({ preselectionRevision: 3, preselected: [{ ...choice, value: 'code' }] }),
+        intent,
+      ),
+    ).toBe(false)
+    expect(confirmsFirstTurnIntent(snapshot({ preselectionRevision: 3, preselected: [choice] }), intent)).toBe(true)
+    const clear = beginFirstTurnIntent(key, 3, null)
+    finishFirstTurnIntent(key, intent)
+    expect(readFirstTurnIntent(key)).toBe(clear)
+    expect(confirmsFirstTurnIntent(snapshot({ preselectionRevision: 4, preselected: [choice] }), clear)).toBe(false)
+    expect(confirmsFirstTurnIntent(snapshot({ preselectionRevision: 4 }), clear)).toBe(true)
+    finishFirstTurnIntent(key, clear)
+    expect(readFirstTurnIntent(key)).toBeNull()
+  })
+  it('prefers the Agent permission option to its mode and enables only editable first-turn discovery', () => {
+    const permission = {
+      type: 'select' as const,
+      id: 'approval-mode',
+      name: 'Tool approvals',
+      currentValue: 'ask',
+      options: [
+        { value: 'ask', name: 'Ask before use' },
+        { value: 'edit', name: 'Allow edits' },
+      ],
+    }
+    const discovery = snapshot({ preselection: true, freshness: 'stale', configOptions: [permission] })
+    const primary = primaryAgentControlGroup(agentControlMenuGroups(discovery, t))
+    expect(primary?.choices.map((choice) => [choice.label, choice.disabled])).toEqual([
+      ['Ask before use', false],
+      ['Allow edits', false],
+    ])
+    expect(agentControlFooter(discovery, t)).toEqual([])
+    const stale = snapshot({ freshness: 'stale', editable: false, configOptions: [permission] })
+    expect(primaryAgentControlGroup(agentControlMenuGroups(stale, t))?.choices.every((choice) => choice.disabled)).toBe(
+      true,
+    )
+    expect(
+      primaryAgentControlGroup(
+        agentControlMenuGroups({ ...discovery, configOptions: [{ ...permission, options: [] }] }, t),
+      )?.kind,
+    ).toBe('mode')
+    expect(
+      primaryAgentControlGroup(
+        agentControlMenuGroups({ ...discovery, modes: null, configOptions: [{ ...permission, id: 'theme' }] }, t),
+      ),
+    ).toBeUndefined()
+  })
+  it('leaves model and reasoning in the native picker, including on old Agent-managed conversations', () => {
     const value = snapshot({
-      managedModel: { optionId: 'engine', confirmed: 'a' },
+      managedModel: { optionId: 'engine', confirmed: 'large' },
       configOptions: [
         {
           type: 'select',
           id: 'engine',
-          category: 'model',
-          name: 'Model',
-          currentValue: 'a',
-          options: [{ value: 'a', name: 'A' }],
+          name: 'Engine',
+          currentValue: 'large',
+          options: [{ value: 'large', name: 'Large' }],
         },
         {
           type: 'select',
-          id: 'effort',
+          id: 'depth',
           category: 'thought_level',
-          name: 'Reasoning',
+          name: 'Depth',
           currentValue: 'high',
           options: [{ value: 'high', name: 'High' }],
         },
       ],
     })
-    const live = agentControlMenuGroups(value, t)
-    expect(live.find((g) => g.id === 'config:effort')?.choices[0]).toMatchObject({
-      current: true,
-      disabled: false,
-      requiresModelAccess: true,
-    })
-    const cold = agentControlMenuGroups({ ...value, freshness: 'stale', editable: false }, t)
-    expect(cold.find((g) => g.id === 'config:effort')).toBeUndefined()
-    expect(cold.find((g) => g.kind === 'model')?.choices[0]?.disabled).toBe(false)
-    expect(cold.find((g) => g.kind === 'mode')?.choices[0]?.disabled).toBe(true)
-    const unknown = agentControlMenuGroups(
-      { ...value, managedModel: { optionId: 'engine', confirmed: null, requested: 'b' } },
-      t,
-    )
-    expect(unknown.find((g) => g.id === 'config:effort')).toBeUndefined()
+    for (const dictionary of [en, zh]) {
+      const t = (key: keyof typeof zh) => dictionary[key]
+      expect(agentControlLabel(value, t)).toBe(`${dictionary.agentControlTitle} · Plan`)
+      expect(agentControlMenuGroups(value, t).map(({ kind }) => kind)).toEqual(['mode'])
+    }
   })
 
-  it('distinguishes the free and paid variants in the trigger and menu when the Agent gives them the same name', () => {
+  it('offers only the previous delivered model for recovery and preserves its capacity warning and unambiguous label', () => {
     const value = snapshot({
-      managedModel: { optionId: 'model', confirmed: 'hy4flash-free' },
+      freshness: 'stale',
+      editable: false,
+      managedModel: {
+        optionId: 'engine',
+        confirmed: null,
+        lastSuccessfulModel: 'flash-free',
+        capacityRisks: [{ model: 'flash-free', lastUsed: 16280, targetSize: 12288 }],
+      },
       configOptions: [
         {
-          id: 'model',
           type: 'select',
-          category: 'model',
-          name: 'Model',
-          currentValue: 'hy4flash-free',
+          id: 'engine',
+          name: 'Engine',
+          currentValue: 'flash',
           options: [
-            { value: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits' },
-            { value: 'hy4flash', name: 'Hy4 flash', description: 'x0.03 credits' },
+            { value: 'flash-free', name: 'Flash' },
+            { value: 'flash', name: 'Flash' },
           ],
         },
       ],
     })
-    const settings = agentControlMenuGroups(value, t)
-    expect(settings.find((g) => g.kind === 'model')?.choices.map((item) => item.label)).toEqual([
-      'Hy4 flash · hy4flash-free',
-      'Hy4 flash · hy4flash',
-    ])
-    expect(agentControlLabel(value, t, settings)).toBe('Hy4 flash · hy4flash-free')
-  })
-  it('presents session approval policy in both locales and keeps inherited Lead policy read-only', () => {
-    const policy: ToolApprovalPolicySnapshot = { sessionId: 's', policy: 'auto', source: 'lead', editable: false }
-    for (const dictionary of [zh, en]) {
-      const group = toolApprovalPolicyGroup(policy, (key) => dictionary[key])
-      expect(group).toMatchObject({
-        kind: 'policy',
-        id: 'tool-approval-policy',
-        current: dictionary.toolApprovalAuto,
-        description: dictionary.toolApprovalInherited,
-      })
-      expect(group.choices).toMatchObject([
-        { current: true, disabled: true, write: { kind: 'tool-approval-policy', policy: 'auto' } },
-        { current: false, disabled: true, write: { kind: 'tool-approval-policy', policy: 'ask' } },
-      ])
-    }
+    expect(lastSuccessfulModelChoice(value)).toMatchObject({
+      label: 'Flash · flash-free',
+      write: { kind: 'config', id: 'engine', value: 'flash-free' },
+      current: false,
+      disabled: false,
+      capacityRisk: { lastUsed: 16280, targetSize: 12288 },
+    })
+    expect(lastSuccessfulModelChoice({ ...value, configOptions: [] })).toBeUndefined()
+    expect(
+      lastSuccessfulModelChoice({ ...value, managedModel: { optionId: 'engine', confirmed: 'flash' } }),
+    ).toBeUndefined()
   })
 
   it('labels config-only modes and prefers canonical config updates over a legacy mode snapshot', () => {

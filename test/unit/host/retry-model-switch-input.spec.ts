@@ -13,7 +13,7 @@ import { ACP_IN_PLACE_MODEL_SWITCH_PRESETS } from '../../../src/contract/model-t
 
 const nativePresets = ACP_IN_PLACE_MODEL_SWITCH_PRESETS.filter((preset) => preset !== 'acp-adapter')
 
-function fixture(options: { preset?: string } = {}) {
+function fixture(options: { preset?: string; switchable?: boolean } = {}) {
   const source = { kind: 'user', rpcId: 'desktop-request', principal: { kind: 'acp-resource-test' as const } }
   const input = {
     id: 'original',
@@ -59,7 +59,7 @@ function fixture(options: { preset?: string } = {}) {
     },
     [Symbol.dispose]() {},
   }
-  const session = {}
+  const session = { header: {} }
   const agent = {
     ctx: {},
     session,
@@ -74,7 +74,10 @@ function fixture(options: { preset?: string } = {}) {
   const services = {
     agents: { get: () => agent },
     sessions: { get: () => session },
-    agentPresets: { composedPreset: () => options.preset ?? 'acp-adapter' },
+    agentPresets: {
+      composedPreset: () => options.preset ?? 'acp-adapter',
+      presetForSession: () => options.preset ?? 'acp-adapter',
+    },
     acpSessionFacts: { read: () => facts },
     sessionQuery: { observeSession: async () => observation },
   }
@@ -96,11 +99,21 @@ function fixture(options: { preset?: string } = {}) {
       principal,
       authorized,
       new AbortController().signal,
+      undefined,
+      () => options.switchable === true,
     )
   return { retry, input, agent, fold, observation, sidecar, authorized, info, ctx }
 }
 
 describe('explicit retry of an unsent ACP input', () => {
+  it('retries a named model in the original ordinary chat only for a switchable Agent', async () => {
+    const unavailable = fixture({ preset: 'standard' })
+    await expect(unavailable.retry()).rejects.toThrow()
+    expect(unavailable.agent.followup).not.toHaveBeenCalled()
+    const ordinary = fixture({ preset: 'standard', switchable: true })
+    await ordinary.retry()
+    expect(ordinary.agent.followup).toHaveBeenCalledWith(ordinary.input)
+  })
   it('reuses exactly the accepted request and its ordered durable blocks once for competing clicks', async () => {
     const h = fixture()
     const results = await Promise.allSettled([h.retry(), h.retry()])
@@ -112,7 +125,7 @@ describe('explicit retry of an unsent ACP input', () => {
     expect(h.agent.followup).toHaveBeenCalledTimes(1)
   })
   it.each(nativePresets)('offers the same explicit retry for a declared switch in %s', async (preset) => {
-    const h = fixture({ preset })
+    const h = fixture({ preset, switchable: true })
     await expect(h.retry()).resolves.toBeUndefined()
     expect(h.agent.followup).toHaveBeenCalledOnce()
     expect(h.agent.followup).toHaveBeenCalledWith(h.input)

@@ -4,6 +4,80 @@
 
 Find installation commands, release dates, and package checksums on [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases).
 
+## 0.2.2-rc.5.7
+
+### 中文
+
+- 切换 Agent 或在 ACP 与 DSH 原生模型之间切换时，默认新建空白会话。选择「交接会话」后，可在发送前预览和编辑摘要，并决定新模型能否查阅交接前已完成的对话。
+- Agent 断线后可以直接发下一条消息。插件先重连原会话，遇到暂时性断线或超时会自动重试。恢复成功后只发送这条新消息一次。如果仍未连上，可以在输入框上方再次重连。「恢复选项」里可以查看诊断或重置上下文。
+- 点击模型旁的「套餐」会刷新账户信息。套餐、剩余点数和周期额度分开展示，进度条显示各周期的剩余比例。AI 审批设置中的审查模型菜单与选择框对齐。
+
+### English
+
+- Switching Agents or moving between ACP and a native DSH model defaults to a blank chat. Choose **Hand off session** to review and edit a summary before sending, and decide whether the new model may read earlier completed turns.
+- After an Agent disconnects, send your next message as usual. The adapter reconnects to the original session and retries temporary disconnects and timeouts. Once connected, it sends the new message once. If reconnecting fails, you can try again above the composer. Open **Recovery options** to view diagnostics or reset the Agent context.
+- Open **Usage** beside the model picker to refresh account information. The panel lists the plan and remaining credits separately and shows the remaining quota for each period as a progress bar. The review model menu in AI approval settings now aligns with its selector.
+
+## 0.2.2-rc.5.6
+
+### 中文
+
+- 在窄窗口或桌面分栏中，恢复提示会为说明和操作按钮留出空间。重置 Agent 上下文时，确认按钮的文字也能完整显示。感谢 lukstei 提交窄屏恢复提示修复。[#101](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/101)
+- ACP 诊断面板变窄时，筛选、导出和搜索控件会换行，记录详情可使用面板的完整宽度。
+
+### English
+
+- Recovery messages and their actions now wrap in narrow windows and split views. Button labels also fit when you confirm a reset of the Agent context. Thanks to lukstei for the narrow-screen recovery fix. [#101](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/101)
+- When the ACP Diagnostics panel is narrow, filters, export and search controls wrap, and record details can use the full panel width.
+
+## 0.2.2-rc.5.5
+
+### 中文
+
+- 跨 Agent 或在 ACP 与 DSH 原生模型间切换时，可选择「交接会话」，编辑交接文档，并决定目标能否查阅此前的对话。新建空白会话仍是默认选项。
+- 可以让 Agent 用指定模型另开独立会话，选择是否附上第一项任务。
+- 在专用 ACP 模式下，可以在输入框旁选择 Agent 提供的工作或权限选项。首条消息会等 Agent 确认预选项后再发送。已有会话更改选项时也会核对实际生效值。DSH 工具权限仍可独立调整。
+- 点击模型旁的「套餐」或打开插件详情，可使用已有 CLI 登录查看 Codex 套餐与额度、Devin 套餐，以及 macOS 上的 Antigravity 套餐与配额。套餐气泡会跟随当前会话，编辑消息时保持展开，手动关闭才收起。其他受支持的用量入口链接到对应提供方的指南。
+- 在一台设备完成首轮后，另一处已打开的会话可以在宿主重启后继续发送。编辑已保存的 Agent 时，Codex 的登录配置也会遮盖。
+
+### English
+
+- When switching Agents or moving between ACP and native DSH, choose **Hand off session** to edit a handoff document and decide whether the destination can read earlier messages. Opening a blank chat remains the default.
+- Ask an Agent to open an independent chat with a specific model and optional first task.
+- In dedicated ACP mode, choose the Agent’s work or permission options beside the composer. Your first message waits for the Agent to confirm your selection. Changes in existing sessions are also checked against the value the Agent returns. DSH tool permissions remain separately adjustable.
+- Open **Usage** beside the model picker or in plugin details to see your Codex plan and quota, Devin plan, or Antigravity plan and quota on macOS using your existing CLI login. The usage panel follows the current chat and stays open while you write until you close it. Other supported usage entries link to the provider’s guide.
+- If another client finishes the first turn, you can resume sending from the original chat after a host restart. Editing a saved Agent also masks its Codex login configuration.
+
+## 0.2.2-rc.5.4
+
+### 中文
+
+- 插件详情新增默认关闭的 AI 审批。支持的本地 Devin 和 OpenCode 请求可经模型审查后允许一次，模型标为高风险或无法判断的请求由你确认。旧的 DSH 工具自动审批设置已移除，升级后无需迁移。Devin 请求使用当前会话中已核实的 DSH 桥接工具时，AI 也可代答这次 Devin 授权。实际调用仍须通过 DSH 的工具权限检查。
+- 审查请求和审批审计会遮盖 HTTP 凭据，查看旧记录时也会过滤。授权在送达前撤回时，审计会保留取消结果，已写入的撤回可在重启后补记。
+- 从目录添加 Antigravity 时，插件会预填 Google 官方的 `agy acp` 命令，并提供安装指南。使用自定义 CLI 路径时，可直接复制对应的登录命令。已保存的 Agent 配置可以继续使用。
+- CodeBuddy CLI 即使未在连接时报告名称，模型菜单也能显示各模型支持的思考档位。在普通模式停止首轮回复后，可以用已选模型在原会话继续，包括手动添加的 `codebuddy --acp`。
+- 消息尚未发出时点停止，下一条消息仍可沿用原 Agent 会话。两个 DSH 实例同时升级旧会话数据库时，也能继续读取已有记录。
+
+### English
+
+- Plugin details now offer opt-in AI approval for supported local Devin and OpenCode requests. The review model can allow a request once. You decide when the model flags a request as high risk or cannot assess it. The old DSH tool auto-approval setting is gone and requires no migration. AI approval can also answer Devin’s own request to use a DSH bridge tool verified for the current session. DSH still enforces its tool permissions when Devin invokes the tool.
+- Review requests and approval audits redact HTTP credentials, including when you view older records. If an approval is withdrawn before delivery, the audit records the cancellation. A saved withdrawal can be reconciled after a restart.
+- Adding Antigravity from the catalog now prefills Google's official `agy acp` command and links to the installation guide. If you set a custom CLI path, you can copy a sign-in command that uses it. Existing Agent configurations still work.
+- The model picker shows each CodeBuddy model's reasoning options even when the CLI omits its name during connection. After stopping the first reply in standard mode, you can continue with the selected model in the same chat, including when you added `codebuddy --acp` manually.
+- Stopping a message before it is sent keeps the Agent session available for the next message. Two DSH instances can also open existing session records while upgrading the same database.
+
+## 0.2.2-rc.5.3
+
+### 中文
+
+- CodeBuddy 和 OpenCode 主会话可以在同一个模型菜单里选择具体模型，并在原对话中换模续聊。Agent 确认模型后才发送消息。改用另一个 Agent 或 DSH 模型时，会按来源模式另开会话。
+- 人工审批卡优先显示策略给出的理由。使用 Apple 芯片 Mac 上的官方 `agy acp` 1.5.12 时，接入执行前检查的策略可以在命令运行前拒绝它，让 Antigravity 在同一轮重试时读到理由。
+
+### English
+
+- Choose a CodeBuddy or OpenCode model from the model picker and switch models in the same main conversation. Messages are sent after the Agent confirms the model. Switching to another Agent or a DSH model opens a separate chat in the original mode.
+- Approval cards show the policy reason first. With the official `agy acp` 1.5.12 on Apple silicon Macs, a policy that checks commands before execution can reject a command and give Antigravity the reason for its next attempt in the same turn.
+
 ## 0.2.2-rc.5.2
 
 ### 中文

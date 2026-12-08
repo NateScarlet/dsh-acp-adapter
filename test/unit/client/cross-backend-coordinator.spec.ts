@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SessionCreateError } from '@deepseek-ai/dsh-api-session-controller/client'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { AcpOwnedRoutesView } from '../../../src/contract/remote.ts'
-import { ACP_CURRENT_CONFIG_MODEL_ID } from '../../../src/contract/model-selection.ts'
+import { ACP_AGENT_MANAGED_MODEL_ID, ACP_CURRENT_CONFIG_MODEL_ID } from '../../../src/contract/model-selection.ts'
 import { ACP_IN_PLACE_MODEL_SWITCH_PRESETS } from '../../../src/contract/model-transition.ts'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import {
@@ -38,7 +38,7 @@ function observable<T>(initial: T) {
 function fixture(
   options: {
     sessionId?: string
-    row?: { blank: boolean; cwd?: string | null; agentPreset?: string }
+    row?: { blank: boolean; cwd?: string | null; agentPreset?: string; origin?: 'subagent' }
     livePreset?: string
     projection?: { lastUsed: Selection | null; next: Selection | null }
   } = {},
@@ -54,6 +54,7 @@ function fixture(
     byId: {
       [sessionId]: {
         id: sessionId,
+        ...(options.row?.origin ? { origin: options.row.origin } : {}),
         blank: options.row?.blank ?? false,
         ...(options.row?.agentPreset ? { projectionValues: { agentPreset: options.row.agentPreset } } : {}),
         cwd: options.row?.cwd === null ? undefined : (options.row?.cwd ?? '/tmp'),
@@ -82,9 +83,24 @@ function fixture(
     providers: ['acp-codex', 'acp-devin'],
     historicalProviders: [] as string[],
   })
+  const select = vi.fn(
+    async (_request: {
+      sessionId: string
+      provider: string
+      model: string
+    }): Promise<{ ok: boolean; error?: { message: string }; value?: unknown }> => ({ ok: true }),
+  )
   const remote = {
     dshAcp: {
+      selectBlankSessionModel: vi.fn((sessionId: string, target: Selection) => select({ sessionId, ...target })),
+      restoreHandoffSource: vi.fn((sessionId: string, source: { provider: string; model: string }) =>
+        select({ sessionId, ...source }),
+      ),
       ownedProviderRoutes: vi.fn(async () => ({ ok: true, value: routes.getSnapshot() })),
+      agentSessionSnapshot: vi.fn(async () => ({
+        ok: true,
+        value: { sessionId, profileId: 'buddy', managedModel: { confirmed: 'large' as string | null } },
+      })),
       backendOf: vi.fn(
         async (): Promise<{ ok: true; value: { state: 'established'; provider: string; acpBinding?: true } }> => ({
           ok: true,
@@ -101,9 +117,7 @@ function fixture(
         }> => ({ ok: true, value: { items: [] } }),
       ),
       projections: vi.fn(async () => ({ ok: true, value: null })),
-      selectModel: vi.fn(async (): Promise<{ ok: boolean; error?: { message: string }; value?: unknown }> => ({
-        ok: true,
-      })),
+      selectModel: vi.fn((request: Parameters<typeof select>[0]) => select(request)),
     },
   }
   const modelDirectories = vi.fn(() => {
@@ -111,6 +125,7 @@ function fixture(
   })
   const ctx = {
     uiWorkspace: { openSession: sessions.open },
+    locale: { resolveText: () => 'en' },
     get(name: string) {
       if (name === 'remoteAccess')
         return {
@@ -128,6 +143,7 @@ function fixture(
     ctx,
     main,
     childReadable,
+    select,
     remote,
     modelDirectories,
     sessions,
@@ -138,6 +154,79 @@ function fixture(
     coordinator: new CrossBackendCoordinator(ctx, routes),
   }
 }
+
+it('requires an explicit handoff choice after this window selects a different backend', async () => {
+  const source = { provider: 'native', model: 'model-a' }
+  const target = { provider: 'acp-devin', model: 'new' }
+  const f = fixture()
+  const begin = vi.fn(async () => {})
+  const coordinator = new CrossBackendCoordinator(f.ctx, f.routes, { begin } as never)
+  const stop = coordinator.start()
+  const directory = observable<{ status: string; pending: Selection | null }>({ status: 'ready', pending: null })
+  const unwatch = coordinator.watchPicker('session-1', directory as never)
+  f.projection.set({ lastUsed: source, next: target })
+  await settle()
+  expect(begin).not.toHaveBeenCalled()
+  expect(f.select).not.toHaveBeenCalled()
+  f.projection.set({ lastUsed: source, next: source })
+  directory.set({ status: 'selecting', pending: target })
+  directory.set({ status: 'ready', pending: null })
+  f.projection.set({ lastUsed: source, next: target })
+  await vi.waitFor(() => expect(coordinator.getSnapshot().pending?.canHandoff).toBe(true))
+  expect(begin).not.toHaveBeenCalled()
+  expect(f.sessions.create).not.toHaveBeenCalled()
+  const key = coordinator.getSnapshot().pending!.ticket.key
+  await coordinator.beginHandoff(key, 'en')
+  expect(begin).toHaveBeenCalledExactlyOnceWith('session-1', { kind: 'begin', id: key, locale: 'en', target })
+  expect(f.select).toHaveBeenCalledExactlyOnceWith({ sessionId: 'session-1', ...source })
+  expect(coordinator.getSnapshot().pending).toBeNull()
+  unwatch()
+  stop()
+})
+
+it('does not offer an independent session while a handoff destination hydrates its first model', async () => {
+  const target = { provider: 'acp-devin', model: 'selected' }
+  const f = fixture({ projection: { lastUsed: null, next: null }, row: { blank: false } })
+  const begin = vi.fn()
+  const coordinator = new CrossBackendCoordinator(f.ctx, f.routes, { begin } as never)
+  const stop = coordinator.start()
+  f.projection.set({ lastUsed: null, next: target })
+  await settle()
+  expect(coordinator.getSnapshot().pending).toBeNull()
+  expect(begin).not.toHaveBeenCalled()
+  expect(f.select).not.toHaveBeenCalled()
+  stop()
+})
+
+it('consumes one local picker action even if the directory republishes pending before its acknowledgement', async () => {
+  const source = { provider: 'native', model: 'model-a' }
+  const target = { provider: 'acp-devin', model: 'new' }
+  const f = fixture()
+  const begin = vi.fn(async () => {})
+  const coordinator = new CrossBackendCoordinator(f.ctx, f.routes, { begin } as never)
+  const stop = coordinator.start()
+  const directory = observable<{ status: string; pending: Selection | null }>({ status: 'ready', pending: null })
+  const unwatch = coordinator.watchPicker('session-1', directory as never)
+  try {
+    directory.set({ status: 'selecting', pending: target })
+    f.projection.set({ lastUsed: source, next: target })
+    directory.set({ status: 'selecting', pending: { ...target } })
+    directory.set({ status: 'ready', pending: null })
+    await vi.waitFor(() => expect(coordinator.getSnapshot().pending?.canHandoff).toBe(true))
+    await coordinator.cancel()
+    expect(coordinator.getSnapshot().pending).toBeNull()
+    f.projection.set({ lastUsed: source, next: source })
+    // A different window selects the same target while this source stays visible.
+    f.projection.set({ lastUsed: source, next: target })
+    await new Promise<void>((done) => setImmediate(done))
+    expect(f.select).toHaveBeenCalledOnce()
+    expect(begin).not.toHaveBeenCalled()
+    expect(coordinator.getSnapshot().pending).toBeNull()
+  } finally {
+    unwatch()
+    stop()
+  }
+})
 
 function transactionStatesOf(coordinator: CrossBackendCoordinator): Map<string, unknown> {
   const { tx } = coordinator as unknown as { tx: { states: Map<string, unknown> } }
@@ -173,14 +262,15 @@ describe('cross-backend coordinator', () => {
         sourceUnavailable: true,
         targetSelection: next,
       })
-      expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+      expect(f.select).not.toHaveBeenCalled()
       await f.coordinator[action]()
       if (action === 'confirm') {
-        expect(f.remote.session.selectModel).toHaveBeenCalledExactlyOnceWith({ sessionId: 'destination', ...next })
+        expect(f.remote.dshAcp.selectBlankSessionModel).toHaveBeenCalledExactlyOnceWith('destination', next)
+        expect(f.remote.session.selectModel).not.toHaveBeenCalled()
         expect(f.sessions.open).toHaveBeenCalledOnce()
       } else {
         expect(f.sessions.create).not.toHaveBeenCalled()
-        expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+        expect(f.select).not.toHaveBeenCalled()
       }
       f.routes.set(history)
       f.projection.set({ lastUsed: previous, next })
@@ -210,7 +300,7 @@ describe('cross-backend coordinator', () => {
     proof.resolve({ ok: true, value: { state: 'established', provider: previous.provider, acpBinding: true } })
     await settle()
     expect(f.coordinator.getSnapshot().pending).toBeNull()
-    expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+    expect(f.select).not.toHaveBeenCalled()
     expect(f.sessions.create).not.toHaveBeenCalled()
     stop()
   })
@@ -239,7 +329,8 @@ describe('cross-backend coordinator', () => {
       await confirming
       expect(f.coordinator.getSnapshot().pending).toBeNull()
       expect(f.sessions.create).toHaveBeenCalledTimes(phase === 'while creating' ? 1 : 0)
-      expect(f.remote.session.selectModel).toHaveBeenCalledExactlyOnceWith({
+      expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+      expect(f.select).toHaveBeenCalledExactlyOnceWith({
         sessionId: 'session-1',
         provider: 'native',
         model: 'model-a',
@@ -276,9 +367,9 @@ describe('cross-backend coordinator', () => {
     })
     await settle()
     const select = Promise.withResolvers<{ ok: boolean }>()
-    f.remote.session.selectModel.mockReturnValueOnce(select.promise)
+    f.select.mockReturnValueOnce(select.promise)
     const confirming = f.coordinator.confirm()
-    await vi.waitFor(() => expect(f.remote.session.selectModel).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(f.select).toHaveBeenCalledTimes(2))
     f.routes.set({ ...f.routes.getSnapshot(), generations: { 'acp-devin': 'replacement' } })
     expect(f.coordinator.getSnapshot()).toMatchObject({
       pending: null,
@@ -337,7 +428,7 @@ describe('cross-backend coordinator', () => {
     f.childReadable.set(true)
     await f.coordinator.confirm()
     expect(f.sessions.create).toHaveBeenCalledOnce()
-    expect(f.remote.session.selectModel).toHaveBeenCalledTimes(2)
+    expect(f.select).toHaveBeenCalledTimes(2)
     expect(f.sessions.open).toHaveBeenCalledExactlyOnceWith('destination')
     stop()
   })
@@ -380,7 +471,7 @@ describe('cross-backend coordinator', () => {
   it('does not display a stale decision after restoring the source', async () => {
     const f = fixture()
     const restored = Promise.withResolvers<{ ok: boolean }>()
-    f.remote.session.selectModel.mockReturnValueOnce(restored.promise)
+    f.select.mockReturnValueOnce(restored.promise)
     const stop = f.coordinator.start()
     f.projection.set({
       lastUsed: { provider: 'native', model: 'model-a' },
@@ -425,12 +516,12 @@ describe('cross-backend coordinator', () => {
     expect(pending?.ticket.sourceAlreadyRestored).toBeUndefined()
     expect(pending?.ticket.targetSelection).toEqual({ provider: 'acp-codex', model: 'gpt' })
     expect(pending?.confirmable).toBe(true)
-    expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+    expect(f.select).not.toHaveBeenCalled()
 
     await f.coordinator.confirm()
 
     expect(f.sessions.create).toHaveBeenCalledTimes(1)
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'destination',
       provider: 'acp-codex',
       model: 'gpt',
@@ -457,11 +548,11 @@ describe('cross-backend coordinator', () => {
     )
     await f.coordinator.confirm()
     expect(f.coordinator.getSnapshot().pending?.failure?.phase).toBe('ungrouped-destination')
-    expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+    expect(f.select).not.toHaveBeenCalled()
     expect(f.sessions.open).not.toHaveBeenCalled()
     await f.coordinator.confirm()
     expect(f.sessions.create).toHaveBeenCalledOnce()
-    expect(f.remote.session.selectModel).toHaveBeenCalledExactlyOnceWith({
+    expect(f.select).toHaveBeenCalledExactlyOnceWith({
       sessionId: 'ungrouped',
       provider: 'acp-codex',
       model: 'gpt',
@@ -483,7 +574,7 @@ describe('cross-backend coordinator', () => {
 
       const key = f.coordinator.getSnapshot().pending!.ticket.key
       if (failConfirm) {
-        f.remote.session.selectModel.mockResolvedValueOnce({
+        f.select.mockResolvedValueOnce({
           ok: false,
           error: { message: 'destination selection failed' },
         })
@@ -495,7 +586,7 @@ describe('cross-backend coordinator', () => {
 
       expect(f.coordinator.getSnapshot().pending).toBeNull()
       expect(transactionStatesOf(f.coordinator).has(key)).toBe(false)
-      expect(f.remote.session.selectModel).toHaveBeenCalledTimes(failConfirm ? 1 : 0)
+      expect(f.select).toHaveBeenCalledTimes(failConfirm ? 1 : 0)
       expect(f.sessions.create).toHaveBeenCalledTimes(failConfirm ? 1 : 0)
       expect(f.sessions.open).not.toHaveBeenCalled()
       expect(f.projection.getSnapshot().next).toEqual({ provider: 'acp-codex', model: 'gpt' })
@@ -513,7 +604,7 @@ describe('cross-backend coordinator', () => {
     const stop = f.coordinator.start()
     await settle()
     expect(f.coordinator.getSnapshot().pending?.reason).toBe('model-switch')
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'acp-codex',
       model: 'old',
@@ -521,9 +612,7 @@ describe('cross-backend coordinator', () => {
     expect(f.sessions.create).not.toHaveBeenCalled()
     await f.coordinator.confirm()
     expect(f.sessions.create).toHaveBeenCalledTimes(1)
-    expect(f.remote.session.selectModel).toHaveBeenLastCalledWith(
-      expect.objectContaining({ provider: 'acp-codex', model: 'new' }),
-    )
+    expect(f.select).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'acp-codex', model: 'new' }))
     expect(f.sessions.open).toHaveBeenCalledTimes(1)
     stop()
   })
@@ -541,12 +630,12 @@ describe('cross-backend coordinator', () => {
     f.projection.set({ lastUsed: used, next })
     await settle()
     expect(f.coordinator.getSnapshot().pending).toBeNull()
-    expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+    expect(f.select).not.toHaveBeenCalled()
     expect(f.sessions.create).not.toHaveBeenCalled()
     f.projection.set({ lastUsed: used, next: other })
     await settle()
     expect(f.coordinator.getSnapshot().pending?.ticket).toMatchObject({ sourceSelection: next, targetSelection: other })
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({ sessionId: 'session-1', ...next })
+    expect(f.select).toHaveBeenCalledWith({ sessionId: 'session-1', ...next })
     stop()
   })
 
@@ -554,7 +643,14 @@ describe('cross-backend coordinator', () => {
     const route = { provider: 'acp-codex', model: 'a' }
     const next = { ...route, model: 'b' }
     for (const preset of ACP_IN_PLACE_MODEL_SWITCH_PRESETS)
-      expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(false)
+      expect(
+        shouldConfirmBackendTransition(
+          { lastUsed: route, next, blank: false, preset, canSwitchSessionModel: true },
+          owns,
+        ),
+      ).toBe(false)
+    for (const preset of ACP_IN_PLACE_MODEL_SWITCH_PRESETS.filter((value) => value !== 'acp-adapter'))
+      expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(true)
     for (const preset of [undefined, 'custom'])
       expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(true)
     const current = { ...route, model: ACP_CURRENT_CONFIG_MODEL_ID }
@@ -565,6 +661,94 @@ describe('cross-backend coordinator', () => {
       expect(
         shouldConfirmBackendTransition({ lastUsed: source, next: target, blank: false, preset: 'acp-adapter' }, owns),
       ).toBe(true)
+  })
+
+  it.each(['standard', 'cordis', 'ptc', 'minimal', 'acp-adapter'])(
+    'continues named or legacy sessions with the same verified Agent in %s and hands off other providers',
+    async (preset) => {
+      for (const model of ['small', ACP_AGENT_MANAGED_MODEL_ID]) {
+        const source = { provider: 'acp-buddy', model }
+        const target = { ...source, model: 'large' }
+        const f = fixture({ livePreset: preset, projection: { lastUsed: source, next: source } })
+        f.routes.set({ providers: [source.provider], switchableProviders: [source.provider], historicalProviders: [] })
+        const stop = f.coordinator.start()
+        f.projection.set({ lastUsed: source, next: target })
+        await settle()
+        expect(f.coordinator.getSnapshot().pending).toBeNull()
+        expect(f.select).not.toHaveBeenCalled()
+        f.projection.set({ lastUsed: source, next: { provider: 'native', model: 'native' } })
+        await settle()
+        expect(f.coordinator.getSnapshot().pending?.ticket.sourceSelection).toEqual(target)
+        expect(f.select).toHaveBeenCalledWith({ sessionId: 'session-1', ...target })
+        stop()
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'uses only the original confirmed model when cancelling a cross-backend legacy choice (%s)',
+    async (confirmed) => {
+      const source = { provider: 'acp-buddy', model: ACP_AGENT_MANAGED_MODEL_ID }
+      const f = fixture({ livePreset: 'standard', projection: { lastUsed: source, next: source } })
+      f.routes.set({ providers: [source.provider], switchableProviders: [source.provider], historicalProviders: [] })
+      if (!confirmed)
+        f.remote.dshAcp.agentSessionSnapshot.mockResolvedValue({
+          ok: true,
+          value: { sessionId: 'session-1', profileId: 'buddy', managedModel: { confirmed: null } },
+        })
+      const stop = f.coordinator.start()
+      f.projection.set({ lastUsed: source, next: { provider: 'native', model: 'inference' } })
+      await vi.waitFor(() => expect(f.coordinator.getSnapshot().pending).not.toBeNull())
+      expect(f.coordinator.getSnapshot().pending?.ticket.sourceSelection).toEqual(
+        confirmed ? { provider: source.provider, model: 'large' } : undefined,
+      )
+      if (confirmed)
+        expect(f.select).toHaveBeenCalledWith({
+          sessionId: 'session-1',
+          provider: source.provider,
+          model: 'large',
+        })
+      else expect(f.select).not.toHaveBeenCalled()
+      stop()
+    },
+  )
+
+  it('rechecks a capability discovered by the first native catalog probe before showing a handoff', async () => {
+    const source = { provider: 'acp-buddy', model: 'small' }
+    const f = fixture({ livePreset: 'standard', projection: { lastUsed: source, next: source } })
+    const registered = {
+      providers: [source.provider],
+      historicalProviders: [],
+      generations: { [source.provider]: '1' },
+    }
+    f.routes.set(registered)
+    f.remote.dshAcp.ownedProviderRoutes.mockResolvedValue({
+      ok: true,
+      value: { ...registered, switchableProviders: [source.provider] },
+    })
+    const stop = f.coordinator.start()
+    f.projection.set({ lastUsed: source, next: { ...source, model: 'large' } })
+    await settle()
+    expect(f.remote.dshAcp.ownedProviderRoutes).toHaveBeenCalledOnce()
+    expect(f.coordinator.getSnapshot().pending).toBeNull()
+    expect(f.select).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('keeps the handoff for an ordinary Teams child even when its Agent supports main-session switches', async () => {
+    const source = { provider: 'acp-buddy', model: 'small' }
+    const target = { ...source, model: 'large' }
+    const f = fixture({
+      row: { origin: 'subagent', blank: false, agentPreset: 'standard' },
+      projection: { lastUsed: source, next: source },
+    })
+    f.routes.set({ providers: [source.provider], switchableProviders: [source.provider], historicalProviders: [] })
+    const stop = f.coordinator.start()
+    f.projection.set({ lastUsed: source, next: target })
+    await settle()
+    expect(f.coordinator.getSnapshot().pending?.reason).toBe('model-switch')
+    expect(f.select).toHaveBeenCalledWith({ sessionId: 'session-1', ...source })
+    stop()
   })
 
   it('keeps reasoning-only changes and unowned routes outside the model-switch exit', () => {
@@ -626,7 +810,7 @@ describe('cross-backend coordinator', () => {
       reasoningEffort: 'medium',
     })
     await f.coordinator.cancel()
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'acp-codex',
       model: 'GPT-5.4-Mini',
@@ -648,7 +832,7 @@ describe('cross-backend coordinator', () => {
     await settle()
     const pending = f.coordinator.getSnapshot().pending
     expect(pending?.ticket.sourceSessionId).toBe('session-1')
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'native',
       model: 'old',
@@ -685,7 +869,7 @@ describe('cross-backend coordinator', () => {
     expect(f.coordinator.getSnapshot().pending?.confirmable).toBe(false)
     await f.coordinator.confirm()
     expect(f.sessions.create).not.toHaveBeenCalled()
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'native',
       model: 'old',
@@ -700,7 +884,7 @@ describe('cross-backend coordinator', () => {
         next: { provider: 'acp-codex', model: 'new' },
       },
     })
-    const selectModel = f.remote.session.selectModel
+    const selectModel = f.select
     selectModel.mockResolvedValueOnce({ ok: false, error: { message: 'rollback failed' } })
     const stop = f.coordinator.start()
     await settle()
@@ -725,7 +909,7 @@ describe('cross-backend coordinator', () => {
     })
     if (failedStep === 'create') f.sessions.create.mockRejectedValueOnce(new Error('CREATE_DIAGNOSTIC'))
     if (failedStep === 'select')
-      f.remote.session.selectModel
+      f.select
         .mockResolvedValueOnce({ ok: true })
         .mockResolvedValueOnce({ ok: false, error: { message: 'SELECT_DIAGNOSTIC' } })
     if (failedStep === 'open')
@@ -757,12 +941,12 @@ describe('cross-backend coordinator', () => {
       next: { provider: 'acp-codex', model: 'parent-new' },
     })
     await settle()
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'child',
       provider: 'native',
       model: 'child-old',
     })
-    expect(f.remote.session.selectModel).toHaveBeenCalledWith({
+    expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'native',
       model: 'model-a',
@@ -779,7 +963,7 @@ describe('cross-backend coordinator', () => {
   it('does not reopen a released sidebar or publish a late decision from its old binding', async () => {
     const f = fixture()
     let restore!: (value: { ok: boolean }) => void
-    f.remote.session.selectModel.mockImplementationOnce(
+    f.select.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
           restore = resolve
@@ -799,7 +983,7 @@ describe('cross-backend coordinator', () => {
       lastUsed: { provider: 'native', model: 'model-a' },
       next: { provider: 'acp-devin', model: 'another' },
     })
-    expect(f.remote.session.selectModel).toHaveBeenCalledTimes(1)
+    expect(f.select).toHaveBeenCalledTimes(1)
     stop()
   })
 })

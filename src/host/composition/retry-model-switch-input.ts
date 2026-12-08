@@ -6,9 +6,9 @@ import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
 import { RemoteError, type Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { unsentModelSwitchRecord, unsentModelSwitchSchema } from '../../domain/session/unsent-model-switch.ts'
 import { acpCanonicalHash16, modeIntentBindingKey, type AcpSidecar } from '../../persistence/sidecar.ts'
-import { isAcpInPlaceSwitchModel } from '../../contract/model-transition.ts'
 import { managedModelRetryNotice } from './managed-model-resend.ts'
-import { permitsManagedModelScope } from './managed-model.ts'
+import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model.ts'
+import { acpModelSelection } from '../../contract/model-selection.ts'
 import { readSessionFacts } from './session-facts.ts'
 
 /** A resend re-admits the original Host message; the Agent checks its model again before dispatch. */
@@ -21,6 +21,7 @@ export async function retryModelSwitchInput(
   authorized: () => boolean,
   signal: AbortSignal,
   confirmPending?: (profile: string, optionId: string, target: string) => Promise<void>,
+  canSwitchNamed?: (provider: string) => boolean,
 ): Promise<void> {
   const id = SessionId(sessionId)
   const unavailable = () =>
@@ -75,7 +76,12 @@ export async function retryModelSwitchInput(
   if (resolved === undefined || 'error' in resolved) throw unavailable()
   const { agent } = resolved
   await agent.runMaintenance(async (maintenanceSignal) => {
-    const current = agent.model.current()
+    const currentRoute = () =>
+      agent.model.current() ??
+      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter'
+        ? ctx.get('agentDefaultModel', false)?.currentSelection()
+        : undefined)
+    const current = currentRoute()
     if (current === undefined) throw unavailable()
     if (message.content.some((block) => block.type === 'image')) {
       const info = await ctx.llm.resolveModelInfo(current.provider, current.model)
@@ -88,15 +94,18 @@ export async function retryModelSwitchInput(
     const recovery = await sidecar.readRecoveryState(id)
     signal.throwIfAborted()
     maintenanceSignal.throwIfAborted()
-    const next = agent.model.current()
-    const preset = ctx.get('agentPresets', false)?.composedPreset(agent.ctx)
-    // 原生预设现在也会原地确认具名切模，其未送达输入票据应与专用预设一样可重试。
-    const inPlaceSwitch = preset === 'acp-adapter' || isAcpInPlaceSwitchModel(preset, current.model)
+    const next = currentRoute()
     if (
       !authorized() ||
       ctx.get('agents', false)?.get(id) !== agent ||
       ctx.get('sessions', false)?.get(id) !== agent.session ||
-      (!inPlaceSwitch && !permitsManagedModelScope(ctx, agent, current.model)) ||
+      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) !== 'acp-adapter' &&
+        !permitsManagedModelScope(ctx, agent, current.model) &&
+        !(
+          canSwitchNamed?.(current.provider) &&
+          acpModelSelection(current.model).kind === 'declared-model' &&
+          permitsOrdinaryModelScope(ctx, agent)
+        )) ||
       ctx.get('workspaceRegistry', false)?.archivedSessionIds.includes(id) ||
       agent.inbox.nextTurn.length > 0 ||
       agent.inbox.nextStep.length > 0 ||
@@ -124,8 +133,8 @@ export async function retryModelSwitchInput(
         agent.inbox.nextStep.length ||
         ctx.get('agents', false)?.get(id) !== agent ||
         readSessionFacts(ctx, agent.session).unsentModelSwitch?.failureSeq !== failureSeq ||
-        agent.model.current()?.provider !== next.provider ||
-        agent.model.current()?.model !== next.model
+        currentRoute()?.provider !== next.provider ||
+        currentRoute()?.model !== next.model
       )
         throw unavailable()
     }

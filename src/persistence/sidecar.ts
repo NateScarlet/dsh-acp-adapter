@@ -14,20 +14,24 @@ import {
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import path from 'node:path'
+import { IndependentSessionRequests, independentSessionSchema } from './independent-session.ts'
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite'
+import { handoffRecordSchema, type HandoffRecord } from './handoff.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type {
-  AcpDegradationAuditData,
-  AcpPermissionAuditData,
-  AcpTerminalAuditData,
-  AcpSessionForkAuditData,
+import {
+  redactLegacyPermissionInput,
+  type AcpDegradationAuditData,
+  type AcpPermissionAuditData,
+  type AcpTerminalAuditData,
+  type AcpSessionForkAuditData,
 } from '../domain/policy/events.ts'
 import { ACP_SNAPSHOT_TOTAL_BYTES, toOptionsSnapshotRecord, type AcpOptionsSnapshotRecord } from './options-snapshot.ts'
 import { ACP_CONFIG_IDENTIFIER_MAX } from '../contract/config-options.ts'
 import { isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
-import { isSensitiveActivityField, redactSecretText } from '../domain/observability/redaction.ts'
+import { redactActivityValue, redactSecretText } from '../domain/observability/redaction.ts'
 import { nativeForkSourceSchema, type AcpNativeForkSource } from './native-fork-source.ts'
+import { UncommittedWithdrawals, type PermissionWithdrawal } from './uncommitted-withdrawals.ts'
 
 /** sidecar 记录格式版本（envelope 的 `schemaVersion`）。 */
 export const ACP_SIDECAR_SCHEMA_VERSION = 2 as const
@@ -160,9 +164,10 @@ export interface AcpModeIntent {
 /** Most recent completed turn on one model within an exact ACP binding. */
 export interface AcpManagedModelTurn {
   readonly model: string
-  /** Zero for a model that has only produced a failed response. */
+  /** Zero until this model completes a successful response. */
   readonly ordinal: number
   readonly failureOrdinal?: number | null
+  readonly cancelledOrdinal?: number | null
   /** Occupancy from this exact successful prompt, or null when none was observed. */
   readonly used: number | null
   /** Most recent window observed on this model in this binding. */
@@ -309,6 +314,7 @@ export interface AcpRecoveryState {
   readonly provider?: string
   readonly acpSessionId?: string
   readonly generation?: number
+  readonly disconnectedDispatchKey?: string
   readonly interruptedTurnId?: string
   /** Known, settled cwd handoff deferred by User Stop; never an uncertain fork. */
   readonly targetCwd?: string
@@ -317,6 +323,16 @@ export interface AcpRecoveryState {
   /** Explicit user action, when the recovery surface records one. */
   readonly lastUserAction?: string
   readonly updatedAt: number
+}
+
+export function hasReconnectableDispatch(
+  state: AcpRecoveryState | undefined,
+): state is AcpRecoveryState & { readonly disconnectedDispatchKey: string } {
+  return Boolean(
+    state?.disconnectedDispatchKey &&
+    ((state.kind === 'outcome-unknown' && state.cause === 'transport-disconnected') ||
+      (state.kind === 'reconnect-required' && state.cause === 'load-failed')),
+  )
 }
 
 /**
@@ -482,10 +498,13 @@ type StampedEntry = {
  * SQLite 要么库损坏要么不损坏；库无法打开时 open 即 fail loud。
  */
 export interface AcpSidecar {
+  readonly independentSessions?: IndependentSessionRequests
   /** 存储根目录（`<dshHome>/dsh-acp`）。 */
   readonly root: string
   /** Synchronously initialize a durable journal identity; storage failure throws before publication. */
   initializeNativeForkScope(): string
+  readHandoff(sessionId: string, id?: string, destinationOnly?: boolean): HandoffRecord | undefined
+  writeHandoff(record: HandoffRecord): HandoffRecord
   /** Record one verified ordinary native fork; retries agree exactly or fail. */
   recordNativeFork(source: AcpNativeForkSource): Promise<void>
   /** Durable explicit source; absence never licenses guessing from copied events. */
@@ -508,15 +527,22 @@ export interface AcpSidecar {
     model?: { readonly id: string; readonly value: string },
   ): Promise<void>
   /** Persist the dispatch uncertainty before crossing the ACP process boundary. */
-  beginDispatch(record: AcpDispatchRecord): Promise<void>
+  beginDispatch(record: AcpDispatchRecord, interruptedDispatchKey?: string): Promise<void>
   /** Mark a previously durable dispatch complete; idempotent for settled rows. */
   settleDispatch(sessionId: SessionId, key: string, settledAt?: number): Promise<void>
   /** Read a dispatch ledger row after restart. */
   readDispatch(sessionId: SessionId, key: string): Promise<AcpDispatchRecord | undefined>
+  hasUncertainDispatch(sessionId: SessionId): Promise<boolean>
   /** Clear a user-reviewed dispatch, or an exact key proven not to have crossed the RPC boundary. */
   clearDispatch(sessionId: SessionId, key?: string): Promise<void>
   recordManagedModelTurn(sessionId: SessionId, bindingKey: string, turn: AcpManagedModelTurn): Promise<void>
-  recordManagedModelFailure(sessionId: SessionId, bindingKey: string, model: string, ordinal: number): Promise<void>
+  recordManagedModelInterruption(
+    sessionId: SessionId,
+    bindingKey: string,
+    model: string,
+    ordinal: number,
+    outcome: 'failed' | 'cancelled',
+  ): Promise<void>
   clearManagedModelFailures(sessionId: SessionId, bindingKey: string, throughOrdinal: number): Promise<void>
   readManagedModelTurns(sessionId: SessionId, bindingKey: string): Promise<AcpManagedModelTurn[]>
   /** Upsert one external ACP activity, preserving its first-seen sequence. */
@@ -613,10 +639,6 @@ export interface AcpSidecar {
   readMemberModelSelection(sessionId: SessionId): Promise<AcpMemberModelSelection | undefined>
   writeMemberModelSelection(sessionId: SessionId, selection: AcpMemberModelSelection): Promise<void>
   clearMemberModelSelection(sessionId: SessionId, selection: AcpMemberModelSelection): Promise<void>
-  /** Read or durably initialize the session's host-owned DSH tool approval policy. */
-  readToolApprovalPolicy(sessionId: SessionId, initialize?: 'auto' | 'ask'): Promise<'auto' | 'ask' | undefined>
-  /** Persist a session-scoped override. */
-  writeToolApprovalPolicy(sessionId: SessionId, policy: 'auto' | 'ask'): Promise<void>
   /** 读该会话的 last-known option 快照；无行/畸形 → `undefined`（畸形行 warn 一次）。 */
   readOptionSnapshot(sessionId: SessionId): Promise<AcpOptionsSnapshotRecord | undefined>
   /**
@@ -631,6 +653,7 @@ export interface AcpSidecar {
 
 /** {@link createAcpSidecar} 的构造项。 */
 export interface AcpSidecarOptions {
+  readonly uncommittedWithdrawals?: UncommittedWithdrawals
   /** 存储根目录（调用方负责选址；生产为 `dshHomePath('dsh-acp')`）。 */
   readonly root: string
   /** 时钟（`time` 缺省补齐用；默认 `Date.now`，测试注入确定性）。 */
@@ -671,7 +694,15 @@ function toRecoveryState(raw: unknown): AcpRecoveryState | undefined {
   ]
   if (typeof raw.kind !== 'string' || !kinds.includes(raw.kind)) return undefined
   if (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)) return undefined
-  for (const key of ['cause', 'detail', 'provider', 'acpSessionId', 'interruptedTurnId', 'targetCwd'] as const) {
+  for (const key of [
+    'cause',
+    'detail',
+    'provider',
+    'acpSessionId',
+    'interruptedTurnId',
+    'disconnectedDispatchKey',
+    'targetCwd',
+  ] as const) {
     if (key in raw && raw[key] !== undefined && typeof raw[key] !== 'string') return undefined
   }
   if (
@@ -769,22 +800,25 @@ export function acpCanonicalHash16(value: unknown): string {
   return createHash('sha256').update(stableStringify(value)).digest('hex').slice(0, 16)
 }
 
-/**
- * permission decided 载荷的去重/correlation 键：
- * `decided:<agentSessionId>:<toolCallId>:<requestId>`——ACP session + tool call +
- * request occurrence（requestId 为 randomUUID）三元组成；DSH session 分量即行键
- * （去重唯一索引按 `(dsh_session_id, dedupe_key)` 计）。非 decided 或任一分量
- * 缺失 → `undefined`（不去重，recordId 退化为内容哈希）。
- */
-function decidedDedupeKeyOf(kind: string, data: unknown): string | undefined {
+/** Keep historical decision keys; review retries are independently identified by attempt and phase. */
+function permissionDedupeKeyOf(kind: string, data: unknown): string | undefined {
   if (kind !== 'permission' || !isPlainObject(data)) return undefined
-  if (data.phase !== 'decided') return undefined
   const requestId = typeof data.requestId === 'string' && data.requestId.length > 0 ? data.requestId : undefined
   const agentSessionId =
     typeof data.agentSessionId === 'string' && data.agentSessionId.length > 0 ? data.agentSessionId : undefined
   const toolCallId = typeof data.toolCallId === 'string' && data.toolCallId.length > 0 ? data.toolCallId : undefined
+  if (data.phase === 'codebuddy-review' && agentSessionId && toolCallId && typeof data.scope === 'string')
+    return JSON.stringify([data.phase, agentSessionId, toolCallId, data.scope, data.decision])
   if (requestId === undefined || agentSessionId === undefined || toolCallId === undefined) return undefined
-  return `decided:${agentSessionId}:${toolCallId}:${requestId}`
+  if (data.phase === 'decision-withdrawn') return JSON.stringify([data.phase, agentSessionId, toolCallId, requestId])
+  if (data.phase === 'decided') return `decided:${agentSessionId}:${toolCallId}:${requestId}`
+  if (
+    (data.phase === 'ai-review-started' || data.phase === 'ai-review-result') &&
+    typeof data.attemptId === 'string' &&
+    data.attemptId
+  )
+    return JSON.stringify([data.phase, agentSessionId, toolCallId, requestId, data.attemptId])
+  return undefined
 }
 
 /** 非 decided 记录的 recordId 基座：`h:<sha256(canonical [kind,time,payload])>` 前 16 hex。 */
@@ -841,6 +875,7 @@ interface QueuedAudit {
 }
 
 const SCHEMA_SQL = `
+${independentSessionSchema}
 CREATE TABLE IF NOT EXISTS audit (
   record_id TEXT NOT NULL,
   dsh_session_id TEXT NOT NULL,
@@ -854,12 +889,21 @@ CREATE TABLE IF NOT EXISTS audit (
   PRIMARY KEY (dsh_session_id, record_id)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS audit_session_seq ON audit(dsh_session_id, seq);
+CREATE TABLE IF NOT EXISTS pending_permission_withdrawals (
+  dsh_session_id TEXT NOT NULL,
+  acp_session_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  time INTEGER NOT NULL,
+  PRIMARY KEY (dsh_session_id, acp_session_id, tool_call_id, request_id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS managed_model_turns (
   dsh_session_id TEXT NOT NULL,
   binding_key TEXT NOT NULL,
   model TEXT NOT NULL,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   failure_ordinal INTEGER,
+  cancelled_ordinal INTEGER,
   used INTEGER,
   size INTEGER,
   cost_amount REAL,
@@ -900,10 +944,6 @@ CREATE TABLE IF NOT EXISTS member_model_selections (
   session_seq INTEGER,
   native_selection_key TEXT
 ) STRICT;
-CREATE TABLE IF NOT EXISTS tool_approval_policies (
-  dsh_session_id TEXT PRIMARY KEY,
-  policy TEXT NOT NULL CHECK (policy IN ('auto', 'ask'))
-) STRICT;
 CREATE TABLE IF NOT EXISTS option_snapshots (
   dsh_session_id TEXT PRIMARY KEY,
   time INTEGER NOT NULL,
@@ -924,6 +964,11 @@ CREATE TABLE IF NOT EXISTS native_fork_scope (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   scope_id TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS session_handoffs (
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, destination TEXT UNIQUE,
+  revision INTEGER NOT NULL, payload TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS session_handoffs_source ON session_handoffs(source);
 CREATE TABLE IF NOT EXISTS dispatch_ledger (
   dsh_session_id TEXT NOT NULL,
   dispatch_key TEXT NOT NULL,
@@ -996,10 +1041,23 @@ function tableColumns(db: DatabaseSync, table: string): Set<string> {
   )
 }
 
+/** Column names and definitions come from the adapter schema. Independent Hosts can upgrade the same database. */
+function ensureColumns(db: DatabaseSync, table: string, definitions: Readonly<Record<string, string>>): void {
+  const columns = tableColumns(db, table)
+  for (const [column, definition] of Object.entries(definitions)) {
+    if (columns.has(column)) continue
+    try {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+    } catch (error) {
+      // SQLite has no ADD COLUMN IF NOT EXISTS. A competing migration can win after table_info.
+      if (!(error instanceof Error && 'errcode' in error && error.errcode === 1 && tableColumns(db, table).has(column)))
+        throw error
+    }
+  }
+}
+
 function ensureActivityJournalOptionalColumns(db: DatabaseSync): void {
-  const columns = tableColumns(db, 'activity_journal')
-  if (!columns.has('display_detail')) db.exec('ALTER TABLE activity_journal ADD COLUMN display_detail TEXT')
-  if (!columns.has('content_index')) db.exec('ALTER TABLE activity_journal ADD COLUMN content_index INTEGER')
+  ensureColumns(db, 'activity_journal', { display_detail: 'TEXT', content_index: 'INTEGER' })
 }
 
 function ensureActivityJournalIndexes(db: DatabaseSync): void {
@@ -1065,6 +1123,7 @@ function copyLegacyActivityRows(db: DatabaseSync): number {
 }
 
 class SidecarStore implements AcpSidecar {
+  readonly independentSessions = new IndependentSessionRequests(() => this.ensureDb())
   readonly root: string
   private readonly now: () => number
   private readonly warn: (message: string) => void
@@ -1099,6 +1158,7 @@ class SidecarStore implements AcpSidecar {
   private stmtGetMemberModelSelection: StatementSync | undefined
   private stmtUpsertMemberModelSelection: StatementSync | undefined
   private queue: QueuedAudit[] = []
+  private readonly uncommittedWithdrawals: UncommittedWithdrawals
   private queueDrainScheduled = false
   private queueFullWarned = false
   private droppedEntries = 0
@@ -1113,13 +1173,14 @@ class SidecarStore implements AcpSidecar {
 
   constructor(options: AcpSidecarOptions) {
     this.root = options.root
+    this.uncommittedWithdrawals = options.uncommittedWithdrawals ?? new UncommittedWithdrawals()
     this.now = options.now ?? ((): number => Date.now())
     this.warn = options.warn ?? ((): void => undefined)
     this.queueLimit = options.queueLimit ?? ACP_SIDECAR_AUDIT_QUEUE_LIMIT
   }
 
   private get dbPath(): string {
-    return path.join(this.root, ACP_SIDECAR_DB_FILENAME)
+    return path.resolve(this.root, ACP_SIDECAR_DB_FILENAME)
   }
 
   /**
@@ -1145,28 +1206,11 @@ class SidecarStore implements AcpSidecar {
       db.exec(SCHEMA_SQL)
       // v2 databases predate the recovery columns/table. Migrate by schema
       // inspection so an old sidecar remains readable without a reset.
-      const recoveryColumns = new Set(
-        (db.prepare('PRAGMA table_info(recovery_states)').all() as Array<{ name?: string }>).map((row) => row.name),
-      )
-      if (!recoveryColumns.has('last_attempt_at'))
-        db.exec('ALTER TABLE recovery_states ADD COLUMN last_attempt_at INTEGER')
-      if (!recoveryColumns.has('last_user_action'))
-        db.exec('ALTER TABLE recovery_states ADD COLUMN last_user_action TEXT')
-      const dispatchColumns = new Set(
-        (db.prepare('PRAGMA table_info(dispatch_ledger)').all() as Array<{ name?: string }>).map((row) => row.name),
-      )
-      if (!dispatchColumns.has('provenance')) db.exec('ALTER TABLE dispatch_ledger ADD COLUMN provenance TEXT')
-      if (!tableColumns(db, 'managed_model_intents').has('revision'))
-        db.exec('ALTER TABLE managed_model_intents ADD COLUMN revision INTEGER NOT NULL DEFAULT 1')
-      const memberModelColumns = new Set(
-        (db.prepare('PRAGMA table_info(member_model_selections)').all() as Array<{ name?: string }>).map(
-          (row) => row.name,
-        ),
-      )
-      if (!memberModelColumns.has('session_seq'))
-        db.exec('ALTER TABLE member_model_selections ADD COLUMN session_seq INTEGER')
-      if (!memberModelColumns.has('native_selection_key'))
-        db.exec('ALTER TABLE member_model_selections ADD COLUMN native_selection_key TEXT')
+      ensureColumns(db, 'recovery_states', { last_attempt_at: 'INTEGER', last_user_action: 'TEXT' })
+      ensureColumns(db, 'dispatch_ledger', { provenance: 'TEXT' })
+      ensureColumns(db, 'managed_model_intents', { revision: 'INTEGER NOT NULL DEFAULT 1' })
+      ensureColumns(db, 'managed_model_turns', { cancelled_ordinal: 'INTEGER' })
+      ensureColumns(db, 'member_model_selections', { session_seq: 'INTEGER', native_selection_key: 'TEXT' })
       let activityLegacyConflictCount = 0
       const activitySql = (
         db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'activity_journal'").get() as
@@ -1328,6 +1372,7 @@ class SidecarStore implements AcpSidecar {
       this.warn(`dsh-acp sidecar: failed to chmod 0600 on ${this.dbPath} (${errorMessage(error)})`)
     }
     this.chmodWalFiles()
+    this.replayAllPermissionWithdrawals(db)
     return db
   }
 
@@ -1394,9 +1439,74 @@ class SidecarStore implements AcpSidecar {
     this.transaction(() => this.insertInTransaction(sessionId, entry))
   }
 
+  /** Only the final permission guard can confirm withdrawal. A process exit by itself proves nothing. */
+  private recordPermissionWithdrawal(sessionId: string, time: number, data: PermissionWithdrawal): void {
+    this.uncommittedWithdrawals.retain(this.dbPath, sessionId, time, data, () => this.dispose())
+    this.persistUncommittedWithdrawals(sessionId)
+    this.drainQueue()
+    this.replayPermissionWithdrawals(this.ensureDb(), sessionId)
+  }
+
+  private persistUncommittedWithdrawals(sessionId?: string): void {
+    this.uncommittedWithdrawals.persist(this.dbPath, sessionId, () => this.ensureDb())
+  }
+
+  private replayAllPermissionWithdrawals(db: DatabaseSync): void {
+    for (const row of db.prepare('SELECT DISTINCT dsh_session_id FROM pending_permission_withdrawals').all())
+      this.replayPermissionWithdrawals(db, row.dsh_session_id as string)
+  }
+
+  private replayPermissionWithdrawals(db: DatabaseSync, sessionId: string): boolean {
+    const pending = 'FROM pending_permission_withdrawals WHERE dsh_session_id = ?'
+    try {
+      if (!db.prepare(`SELECT 1 ${pending} LIMIT 1`).get(sessionId)) return true
+      this.transaction(() => {
+        const selected = db.prepare(
+          "SELECT 1 FROM audit WHERE dsh_session_id = ? AND dedupe_key = ? AND acp_session_id = ? AND json_valid(payload) AND json_extract(payload, '$.toolCallId') = ? AND json_extract(payload, '$.outcome') = 'selected'",
+        )
+        // Re-read under the write lock: another sidecar may have replayed the same request.
+        const rows = db.prepare(`SELECT * ${pending} ORDER BY rowid`).all(sessionId) as {
+          acp_session_id: string
+          tool_call_id: string
+          request_id: string
+          time: number
+        }[]
+        for (const row of rows) {
+          // A cleared audit must not be re-created from an orphaned journal entry.
+          const decisionKey = `decided:${row.acp_session_id}:${row.tool_call_id}:${row.request_id}`
+          if (!selected.get(sessionId, decisionKey, row.acp_session_id, row.tool_call_id)) continue
+          this.insertInTransaction(sessionId, {
+            kind: 'permission',
+            time: row.time,
+            data: {
+              phase: 'decision-withdrawn',
+              requestId: row.request_id,
+              agentSessionId: row.acp_session_id,
+              toolCallId: row.tool_call_id,
+              outcome: 'cancelled',
+            },
+          })
+        }
+        db.prepare(`DELETE ${pending}`).run(sessionId)
+      })
+      return true
+    } catch {
+      this.warn('dsh-acp: failed to reconcile the permission withdrawal journal')
+      return false
+    }
+  }
+
+  /** A read must not present a superseded grant while its confirmed cancellation is pending. */
+  private openAudit(sessionId: SessionId): DatabaseSync | undefined {
+    this.persistUncommittedWithdrawals(sessionId)
+    const db = this.openIfExists()
+    if (db && !this.replayPermissionWithdrawals(db, sessionId)) throw new Error('ACP_PERMISSION_AUDIT_UNAVAILABLE')
+    return db
+  }
+
   /** Allocate audit identities and update the binding index under the caller's SQLite write lock. */
   private insertInTransaction(sessionId: string, entry: StampedEntry, directoryForkParent?: AcpBindingData): void {
-    const dedupeKey = decidedDedupeKeyOf(entry.kind, entry.data)
+    const dedupeKey = permissionDedupeKeyOf(entry.kind, entry.data)
     const deduplicate = entry.kind === 'permission' && dedupeKey !== undefined
     if (deduplicate && this.stmtHasDedupe?.get(sessionId, dedupeKey)) return
     if (entry.kind === 'binding') {
@@ -1669,7 +1779,9 @@ class SidecarStore implements AcpSidecar {
       data: entry.data,
     } as StampedEntry
     try {
-      if (ACP_SIDECAR_SYNC_KINDS.includes(entry.kind)) {
+      if (stamped.kind === 'permission' && stamped.data.phase === 'decision-withdrawn') {
+        this.recordPermissionWithdrawal(sessionId, stamped.time, stamped.data)
+      } else if (ACP_SIDECAR_SYNC_KINDS.includes(entry.kind)) {
         if (this.queue.length > 0) this.drainQueue()
         this.insertSync(sessionId as string, stamped)
       } else this.enqueueAudit(sessionId as string, stamped)
@@ -1727,7 +1839,7 @@ class SidecarStore implements AcpSidecar {
     })
   }
 
-  async beginDispatch(record: AcpDispatchRecord): Promise<void> {
+  async beginDispatch(record: AcpDispatchRecord, interruptedDispatchKey?: string): Promise<void> {
     assertSafeSessionId(record.dshSessionId)
     if (record.state !== 'dispatch-uncertain')
       throw new TypeError('dsh-acp dispatch begin must use state dispatch-uncertain')
@@ -1750,10 +1862,39 @@ class SidecarStore implements AcpSidecar {
       const existing = db
         .prepare('SELECT dispatch_key, state FROM dispatch_ledger WHERE dsh_session_id = ?')
         .all(record.dshSessionId) as Array<{ dispatch_key?: unknown; state?: unknown }>
+      if (interruptedDispatchKey !== undefined) {
+        const row = this.stmtGetRecoveryState?.get(record.dshSessionId) as { payload: string } | undefined
+        const recovery = row && toRecoveryState(JSON.parse(row.payload))
+        const bound = this.stmtGetBinding?.get(record.dshSessionId) as BindingRow | undefined
+        const binding = bound && this.parseBindingRow(bound)
+        if (
+          !hasReconnectableDispatch(recovery) ||
+          recovery.disconnectedDispatchKey !== interruptedDispatchKey ||
+          recovery.provider !== record.provider ||
+          !binding ||
+          binding.provider !== record.provider ||
+          binding.agentSessionId !== recovery.acpSessionId ||
+          binding.generation !== recovery.generation ||
+          existing.length !== 1 ||
+          existing[0]?.dispatch_key !== interruptedDispatchKey ||
+          existing[0]?.state !== 'dispatch-uncertain'
+        )
+          throw new Error('ACP_RECOVERY_REQUIRED: the interrupted dispatch changed before continuation')
+        // Restore did not establish the previous turn's outcome. Only replace its
+        // send guard when the new, separately admitted prompt receives its own guard.
+        this.upsertRecoveryState({
+          dshSessionId: record.dshSessionId,
+          kind: 'healthy',
+          provider: record.provider,
+          acpSessionId: binding.agentSessionId,
+          generation: binding.generation,
+          updatedAt: record.createdAt,
+        })
+      }
       for (const row of existing) {
         if (row.dispatch_key === record.key)
           throw new Error(`ACP_RECOVERY_REQUIRED: dispatch ${record.key} already exists`)
-        if (row.state === 'dispatch-uncertain')
+        if (row.state === 'dispatch-uncertain' && row.dispatch_key !== interruptedDispatchKey)
           throw new Error(`ACP_RECOVERY_REQUIRED: dispatch ${String(row.dispatch_key)} is dispatch-uncertain`)
       }
       db.prepare('DELETE FROM dispatch_ledger WHERE dsh_session_id = ?').run(record.dshSessionId)
@@ -1799,6 +1940,15 @@ class SidecarStore implements AcpSidecar {
       }
       throw error
     }
+  }
+
+  async hasUncertainDispatch(sessionId: SessionId): Promise<boolean> {
+    assertSafeSessionId(sessionId)
+    return (
+      this.openIfExists()
+        ?.prepare("SELECT 1 FROM dispatch_ledger WHERE dsh_session_id = ? AND state = 'dispatch-uncertain' LIMIT 1")
+        .get(sessionId) !== undefined
+    )
   }
 
   readDispatch(dshSessionId: SessionId, key: string): Promise<AcpDispatchRecord | undefined> {
@@ -1898,7 +2048,10 @@ class SidecarStore implements AcpSidecar {
       record.display === undefined
         ? undefined
         : boundedActivityPresentation(activityPresentationSchema.parse(record.display))
-    const rawDetail = boundedActivityText(redactActivityDetail(record.rawDetail), ACP_ACTIVITY_RAW_MAX)
+    const rawDetail =
+      record.rawDetail === undefined
+        ? undefined
+        : boundedActivityText(redactActivityDetail(record.rawDetail), ACP_ACTIVITY_RAW_MAX)
     const rawDetailRef = boundedActivityText(record.rawDetailRef, ACP_ACTIVITY_REF_MAX)
     const db = this.ensureDb()
     db.exec('BEGIN IMMEDIATE')
@@ -2204,6 +2357,8 @@ class SidecarStore implements AcpSidecar {
 
   flush(): Promise<void> {
     try {
+      this.persistUncommittedWithdrawals()
+      if (this.db) this.replayAllPermissionWithdrawals(this.db)
       this.drainQueue()
       this.checkpoint('PASSIVE')
       return Promise.resolve()
@@ -2214,12 +2369,17 @@ class SidecarStore implements AcpSidecar {
 
   dispose(): Promise<void> {
     try {
-      this.activitySubscribers.clear()
-      this.drainQueue()
-      this.checkpoint('TRUNCATE')
-      if (this.db !== undefined) {
-        this.db.close()
-        this.db = undefined
+      try {
+        this.activitySubscribers.clear()
+        this.persistUncommittedWithdrawals()
+        if (this.db) this.replayAllPermissionWithdrawals(this.db)
+        this.drainQueue()
+        this.checkpoint('TRUNCATE')
+      } finally {
+        if (this.db !== undefined) {
+          this.db.close()
+          this.db = undefined
+        }
       }
       return Promise.resolve()
     } catch (error: unknown) {
@@ -2256,6 +2416,58 @@ class SidecarStore implements AcpSidecar {
     if (typeof row?.scope_id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(row.scope_id))
       throw new Error('ACP native fork scope is malformed')
     return row.scope_id
+  }
+
+  readHandoff(sessionId: string, id?: string, destinationOnly = false): HandoffRecord | undefined {
+    assertSafeSessionId(sessionId)
+    const db = this.openIfExists()
+    if (!db) return undefined
+    const row = destinationOnly
+      ? db.prepare('SELECT payload FROM session_handoffs WHERE destination = ?').get(sessionId)
+      : id === undefined
+        ? db
+            .prepare(
+              `SELECT payload FROM session_handoffs
+            WHERE rowid = (SELECT MAX(rowid) FROM session_handoffs WHERE source = ?)
+               OR destination = ?
+            ORDER BY CASE WHEN json_extract(payload, '$.phase') IN ('summarizing','draft','queued') THEN 0
+                          WHEN source = ? AND json_extract(payload, '$.phase') = 'interrupted' THEN 1
+                          WHEN destination = ? THEN 2 ELSE 3 END, rowid DESC LIMIT 1`,
+            )
+            .get(sessionId, sessionId, sessionId, sessionId)
+        : db
+            .prepare('SELECT payload FROM session_handoffs WHERE id = ? AND (source = ? OR destination = ?)')
+            .get(id, sessionId, sessionId)
+    return row ? handoffRecordSchema.parse(JSON.parse(String(row.payload))) : undefined
+  }
+
+  writeHandoff(record: HandoffRecord): HandoffRecord {
+    const next = handoffRecordSchema.parse({ ...record, revision: record.revision + 1 })
+    const db = this.ensureDb()
+    if (record.revision === 0) {
+      db.prepare('INSERT INTO session_handoffs(id, source, destination, revision, payload) VALUES (?, ?, ?, ?, ?)').run(
+        next.id,
+        next.sourceSessionId,
+        next.destinationSessionId,
+        next.revision,
+        JSON.stringify(next),
+      )
+    } else {
+      const { changes } = db
+        .prepare(
+          'UPDATE session_handoffs SET destination = ?, revision = ?, payload = ? WHERE id = ? AND source = ? AND revision = ?',
+        )
+        .run(
+          next.destinationSessionId,
+          next.revision,
+          JSON.stringify(next),
+          next.id,
+          next.sourceSessionId,
+          record.revision,
+        )
+      if (!changes) throw new Error('The handoff changed. Reload its current state.')
+    }
+    return next
   }
 
   readNativeFork(sessionId: SessionId): Promise<AcpNativeForkSource | undefined> {
@@ -2404,7 +2616,7 @@ class SidecarStore implements AcpSidecar {
     assertSafeSessionId(sessionId)
     try {
       this.drainQueue()
-      const db = this.openIfExists()
+      const db = this.openAudit(sessionId)
       if (db === undefined) return Promise.resolve([])
       const rows = (this.stmtList?.all(sessionId) ?? []) as unknown as AuditRow[]
       const entries: AcpSidecarEntry[] = []
@@ -2439,7 +2651,7 @@ class SidecarStore implements AcpSidecar {
       throw new TypeError('dsh-acp sidecar: audit snapshot head is invalid')
     try {
       this.drainQueue()
-      const db = this.openIfExists()
+      const db = this.openAudit(sessionId)
       if (db === undefined) return Promise.resolve([])
       const rows =
         throughSeq === undefined
@@ -2484,7 +2696,7 @@ class SidecarStore implements AcpSidecar {
     if (!Number.isSafeInteger(throughSeq) || throughSeq < afterSeq)
       throw new TypeError('dsh-acp sidecar: audit snapshot head is invalid')
     this.drainQueue()
-    const db = this.openIfExists()
+    const db = this.openAudit(sessionId)
     if (db === undefined)
       return { entries: [], scannedThrough: afterSeq, scannedRecords: 0, unreadableRecords: 0, hasMore: false }
     const rows = db
@@ -2510,8 +2722,8 @@ class SidecarStore implements AcpSidecar {
 
   async auditHead(sessionId: SessionId): Promise<number> {
     assertSafeSessionId(sessionId)
-    await this.flush()
-    const db = this.openIfExists()
+    this.drainQueue()
+    const db = this.openAudit(sessionId)
     if (db === undefined) return 0
     const row = this.stmtMaxSeq?.get(sessionId) as { max_seq?: number | bigint | null } | undefined
     return Number(row?.max_seq ?? 0)
@@ -2559,18 +2771,20 @@ class SidecarStore implements AcpSidecar {
     return (this.openIfExists()
       ?.prepare(
         `SELECT model, ordinal, used, size, cost_amount AS costAmount, cost_currency AS costCurrency,
-          CASE WHEN failure_ordinal > COALESCE(through_ordinal, 0) THEN failure_ordinal END AS failureOrdinal
+          CASE WHEN failure_ordinal > COALESCE(through_ordinal, 0) THEN failure_ordinal END AS failureOrdinal,
+          cancelled_ordinal AS cancelledOrdinal
         FROM managed_model_turns LEFT JOIN managed_model_failure_acknowledgements USING (dsh_session_id, binding_key)
         WHERE dsh_session_id = ? AND binding_key = ? ORDER BY ordinal DESC`,
       )
       .all(sessionId, bindingKey) ?? []) as unknown as AcpManagedModelTurn[]
   }
 
-  async recordManagedModelFailure(
+  async recordManagedModelInterruption(
     sessionId: SessionId,
     bindingKey: string,
     model: string,
     ordinal: number,
+    outcome: 'failed' | 'cancelled',
   ): Promise<void> {
     assertSafeSessionId(sessionId)
     if (
@@ -2581,14 +2795,15 @@ class SidecarStore implements AcpSidecar {
       !bindingKey ||
       bindingKey.length > ACP_MEMBER_BINDING_KEY_MAX
     )
-      throw new TypeError('Invalid ACP failed model turn')
+      throw new TypeError('Invalid ACP interrupted model turn')
+    const column = outcome === 'cancelled' ? 'cancelled_ordinal' : 'failure_ordinal'
     this.ensureDb()
       .prepare(
         `
-      INSERT INTO managed_model_turns (dsh_session_id, binding_key, model, ordinal, failure_ordinal)
+      INSERT INTO managed_model_turns (dsh_session_id, binding_key, model, ordinal, ${column})
       VALUES (?, ?, ?, 0, ?)
-      ON CONFLICT (dsh_session_id, binding_key, model) DO UPDATE SET failure_ordinal = excluded.failure_ordinal
-      WHERE excluded.failure_ordinal > COALESCE(managed_model_turns.failure_ordinal, 0)
+      ON CONFLICT (dsh_session_id, binding_key, model) DO UPDATE SET ${column} = excluded.${column}
+      WHERE excluded.${column} > COALESCE(managed_model_turns.${column}, 0)
     `,
       )
       .run(sessionId, bindingKey, model, ordinal)
@@ -2779,38 +2994,6 @@ class SidecarStore implements AcpSidecar {
       )
   }
 
-  async readToolApprovalPolicy(sessionId: SessionId, initialize?: 'auto' | 'ask'): Promise<'auto' | 'ask' | undefined> {
-    assertSafeSessionId(sessionId)
-    if (initialize !== undefined && initialize !== 'auto' && initialize !== 'ask')
-      throw new TypeError('Invalid ACP tool approval policy')
-    const db = initialize === undefined ? this.openIfExists() : this.ensureDb()
-    if (db === undefined) return undefined
-    if (initialize !== undefined)
-      db.prepare(
-        'INSERT INTO tool_approval_policies (dsh_session_id, policy) VALUES (?, ?) ON CONFLICT(dsh_session_id) DO NOTHING',
-      ).run(sessionId, initialize)
-    const row = db.prepare('SELECT policy FROM tool_approval_policies WHERE dsh_session_id = ?').get(sessionId) as
-      { policy?: unknown } | undefined
-    if (row === undefined) return undefined
-    if (row.policy !== 'auto' && row.policy !== 'ask') {
-      this.warn(
-        `dsh-acp sidecar: invalid tool approval policy for session ${JSON.stringify(sessionId as string)}; refusing to choose a policy`,
-      )
-      throw new Error('ACP_TOOL_APPROVAL_POLICY_INVALID')
-    }
-    return row.policy
-  }
-
-  async writeToolApprovalPolicy(sessionId: SessionId, policy: 'auto' | 'ask'): Promise<void> {
-    assertSafeSessionId(sessionId)
-    if (policy !== 'auto' && policy !== 'ask') throw new TypeError('Invalid ACP tool approval policy')
-    this.ensureDb()
-      .prepare(
-        'INSERT INTO tool_approval_policies (dsh_session_id, policy) VALUES (?, ?) ON CONFLICT(dsh_session_id) DO UPDATE SET policy = excluded.policy',
-      )
-      .run(sessionId, policy)
-  }
-
   writeOptionSnapshot(sessionId: SessionId, snapshot: AcpOptionsSnapshotRecord): Promise<void> {
     assertSafeSessionId(sessionId)
     const validated = toOptionsSnapshotRecord(snapshot)
@@ -2961,24 +3144,32 @@ function boundedActivityText(value: string | undefined, max: number): string | u
 }
 
 /** Defense in depth for callers other than the built-in adapter. */
-function redactActivityDetail(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined
+function redactActivityDetail(value: string): string {
   try {
-    const parsed = JSON.parse(value) as unknown
-    const redact = (item: unknown, depth: number): unknown => {
-      if (depth > 5) return '[nested value omitted]'
-      if (Array.isArray(item)) return item.slice(0, 64).map((entry) => redact(entry, depth + 1))
-      if (typeof item === 'string') return redactSecretText(item)
-      if (isPlainObject(item)) {
-        const output: Record<string, unknown> = {}
-        for (const [key, entry] of Object.entries(item).slice(0, 128))
-          output[key] = isSensitiveActivityField(key, entry) ? '[redacted]' : redact(entry, depth + 1)
-        return output
-      }
-      return item
-    }
-    return JSON.stringify(redact(parsed, 0))
+    return JSON.stringify(redactActivityValue(JSON.parse(value)))
   } catch {
+    if (/^\s*[[{]/.test(value)) {
+      // In a clipped tool activity, the complete input can precede the unfinished output.
+      // Only project the independently parseable input and its tool identity.
+      if (value.endsWith('… [truncated]')) {
+        for (const key of [',"rawOutput":', ',"content":']) {
+          const end = value.indexOf(key)
+          if (end < 0) continue
+          try {
+            const prefix: unknown = JSON.parse(value.slice(0, end) + '}')
+            if (isPlainObject(prefix) && isPlainObject(prefix.rawInput)) {
+              const { toolKind, toolName, rawInput } = prefix
+              const safe = JSON.stringify(redactActivityValue({ toolKind, toolName, rawInput }))
+              return safe.slice(0, -1) + key + '… [truncated]'
+            }
+          } catch {
+            // This key was nested inside the incomplete value.
+          }
+        }
+        return '… [truncated]'
+      }
+      return '[activity detail unavailable]'
+    }
     return redactSecretText(value)
   }
 }
@@ -3031,7 +3222,9 @@ function rowToActivity(row: ActivityRow): AcpActivityRecord | undefined {
     kind: row.kind,
     status: row.status,
     presentation: row.presentation,
-    ...(row.raw_detail === undefined || row.raw_detail === null ? {} : { rawDetail: row.raw_detail }),
+    ...(row.raw_detail === undefined || row.raw_detail === null
+      ? {}
+      : { rawDetail: redactActivityDetail(row.raw_detail) }),
     ...(row.raw_detail_ref === undefined || row.raw_detail_ref === null ? {} : { rawDetailRef: row.raw_detail_ref }),
   }
 }
@@ -3050,6 +3243,7 @@ function rowToEnvelope(row: AuditRow): AcpSidecarEnvelopeV2 | undefined {
     return undefined
   }
   if (!isPlainObject(payload)) return undefined
+  const safePayload = row.kind === 'permission' ? redactLegacyPermissionInput(payload) : payload
   return {
     schemaVersion: ACP_SIDECAR_SCHEMA_VERSION,
     recordId: row.record_id,
@@ -3059,7 +3253,7 @@ function rowToEnvelope(row: AuditRow): AcpSidecarEnvelopeV2 | undefined {
     dshSessionId: row.dsh_session_id,
     ...(row.acp_provider_id === null ? {} : { acpProviderId: row.acp_provider_id }),
     ...(row.acp_session_id === null ? {} : { acpSessionId: row.acp_session_id }),
-    payload: payload as unknown as AcpSidecarEnvelopeV2['payload'],
+    payload: safePayload as unknown as AcpSidecarEnvelopeV2['payload'],
   }
 }
 
@@ -3191,7 +3385,10 @@ export function createAcpSidecar(options: AcpSidecarOptions): AcpSidecar {
  * host composition 的 `getCtxSlot`（slot 的 Context 增强声明住在
  * app-boot，本包不依赖它编译）。
  */
-export function installAcpSidecar(ctx: Context): AcpSidecar | undefined {
+export function installAcpSidecar(
+  ctx: Context,
+  uncommittedWithdrawals?: UncommittedWithdrawals,
+): AcpSidecar | undefined {
   const holder = ctx as Context & { get(name: string, strict?: boolean): unknown }
   if (typeof holder.get !== 'function') {
     ctx.logger.warn('dsh-acp: Context has no get() slot accessor; sidecar storage unavailable')
@@ -3205,6 +3402,7 @@ export function installAcpSidecar(ctx: Context): AcpSidecar | undefined {
     return undefined
   }
   return createAcpSidecar({
+    ...(uncommittedWithdrawals && { uncommittedWithdrawals }),
     // 数据目录命名空间同 ACP_SETTINGS_NS：不随 npm 包名改（改名会丢下既有 sidecar）。
     root: dshHomePath('dsh-acp'),
     warn: (message) => {

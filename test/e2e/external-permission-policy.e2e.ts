@@ -72,7 +72,6 @@ async function fixture() {
   try {
     await host.ctx.settings.replace('locale', { preference: 'en' })
     await host.ctx.settings.replace('dsh-acp-adapter', {
-      toolApprovalDefault: 'auto',
       agents: {
         'policy-fixture': {
           name: 'External policy fixture',
@@ -264,7 +263,8 @@ it('isolates concurrent machine decisions while preserving the original full par
     await world.save('manual-pending-wide', { calls, legacyCalls })
     await world.page.reload()
     await card.getByRole('radio', { name: 'Reject', exact: true }).waitFor()
-    expect(await card.innerText()).toContain(manualReason)
+    const cardAfterRefresh = await card.innerText()
+    expect(cardAfterRefresh.split(manualReason)[1]).toContain('External ACP marker manual')
     for (const option of PARENT_PERMISSION_OPTIONS)
       expect(await card.getByRole('radio', { name: option.name, exact: true }).count()).toBe(1)
     expect(acpPermissionAudit(world, 'asked')).toHaveLength(4)

@@ -16,9 +16,12 @@ import {
 import { currentModelContextSnapshots } from '../../domain/session/model-context-snapshots.ts'
 
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { firstTurnOptionsRecord } from '../../domain/session/first-turn-options.ts'
 import { unsentModelSwitchRecord } from '../../domain/session/unsent-model-switch.ts'
 import { readCommittedModelRetry } from './managed-model-resend.ts'
-import { permitsManagedModelScope } from './managed-model.ts'
+import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model.ts'
+import { acpModelSelection } from '../../contract/model-selection.ts'
+import { transferLocation } from '../handoff/destination.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -32,7 +35,7 @@ const unroutedHistoryView: AcpExecutionView = { externalSubagent: false, complet
 
 const acpExecutionProjection = {
   key: 'acpExecution',
-  stateVersion: 7,
+  stateVersion: 8,
   stateSchema: sessionFactsSchema,
   init: (_header, inheritedEventCount) => initialSessionFacts(inheritedEventCount),
   apply: applySessionFact,
@@ -111,17 +114,48 @@ export function acpSessionView(
       )
         appendPluginRecord(session, unsentModelSwitchRecord, ticket)
     },
-    managedModelRoute: (provider) => {
+    writeFirstTurnOptions: (value) => {
+      appendPluginRecord(session, firstTurnOptionsRecord, value)
+    },
+    dedicatedAcpRoute: (provider) => {
       const agent = ctx.get('agents', false)?.get(session.id)
-      const route = agent?.model.current()
+      const presets = ctx.get('agentPresets', false)
+      return (
+        agent?.session === session &&
+        session.header.origin !== 'subagent' &&
+        !session.header.isSeeded &&
+        presets?.presetForSession(session) === 'acp-adapter' &&
+        presets.composedPreset(agent.ctx) === 'acp-adapter' &&
+        (agent.model.current()?.provider ?? ctx.get('agentDefaultModel', false)?.currentSelection().provider) ===
+          provider
+      )
+    },
+    managedModelRoute: (provider, source) => {
+      const agent = ctx.get('agents', false)?.get(session.id)
+      const route = source === 'committed' ? session.requestHeader()?.config : agent?.model.current()
       return (
         agent?.session === session && route?.provider === provider && permitsManagedModelScope(ctx, agent, route.model)
+      )
+    },
+    committedNamedModel: (provider) => {
+      const agent = ctx.get('agents', false)?.get(session.id)
+      const route = session.requestHeader()?.config
+      return (
+        agent?.session === session &&
+        session.header.origin !== 'subagent' &&
+        route?.provider === provider &&
+        acpModelSelection(route.model).kind === 'declared-model' &&
+        (permitsOrdinaryModelScope(ctx, agent) ||
+          ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter')
       )
     },
     header: session.header,
     inheritedEventCount: session.inheritedEventCount,
     get workingDirectory() {
       return ctx.get('workingDirectory')?.get(session)
+    },
+    get transferLocation() {
+      return transferLocation(ctx, session, 'execution')
     },
     get seq() {
       return session.seq
