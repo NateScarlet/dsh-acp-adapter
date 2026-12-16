@@ -2,7 +2,11 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { AcpClientConnection } from '../../../src/protocol/v1/connection.ts'
 import { AcpSessionRuntime } from '../../../src/runtime/session/session-runtime.ts'
-import type { AcpSubprocessExitFact, AcpSubprocessHandle, SubprocessSeam } from '../../../src/runtime/process/subprocess.ts'
+import type {
+  AcpSubprocessExitFact,
+  AcpSubprocessHandle,
+  SubprocessSeam,
+} from '../../../src/runtime/process/subprocess.ts'
 
 /** 受控子进程 seam：退出事实随 stdin EOF 落定，托管范围证明由 confirmExit 控制。 */
 function fakeSubprocess(confirmExit = true): {
@@ -184,14 +188,12 @@ describe('idle agent process reclamation', () => {
     const initialize = mockConnection()
     vi.spyOn(AcpClientConnection.prototype, 'newSession').mockResolvedValue({ sessionId: 'active-session' } as never)
     let releasePrompt: (() => void) | undefined
-    const promptSpy = vi
-      .spyOn(AcpClientConnection.prototype, 'prompt')
-      .mockImplementation(
-        () =>
-          new Promise<never>((resolve) => {
-            releasePrompt = () => resolve({ stopReason: 'end_turn' } as never)
-          }),
-      )
+    const promptSpy = vi.spyOn(AcpClientConnection.prototype, 'prompt').mockImplementation(
+      () =>
+        new Promise<never>((resolve) => {
+          releasePrompt = () => resolve({ stopReason: 'end_turn' } as never)
+        }),
+    )
     const outcomes: Array<{ readonly confirmed: boolean }> = []
     const runtime = new AcpSessionRuntime({
       profileId: 'idle-close-busy',
