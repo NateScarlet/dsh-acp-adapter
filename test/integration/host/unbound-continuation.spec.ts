@@ -1,13 +1,15 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -39,6 +41,7 @@ async function harness(
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(LocalFileSystem, { cwd: root })
@@ -46,7 +49,7 @@ async function harness(
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeExecutor)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop)
   await ctx.plugin(AcpSessionFacts)
   installAcpBackendGuard(ctx, { sidecar, ownsProvider: (provider) => provider === 'acp-unbound' })
   const sessionId = SessionId('unbound-continuation')

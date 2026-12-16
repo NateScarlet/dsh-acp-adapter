@@ -3,12 +3,24 @@ import { isAnonymousCodeBuddyLaunch } from './codebuddy-profile.ts'
 import { isLocalOpenCodeReviewProfile, isOpenCodeReviewModel } from './opencode-review.ts'
 import { isLocalDevinReviewProfile } from './devin-review.ts'
 
-import type { AcpAccountProvider } from './remote.ts'
+import type { AcpAccountProvider, AcpAccountUsageView } from './remote.ts'
 
 export type { AcpAccountUsageView, AcpAccountWindow, AcpAccountProvider } from './remote.ts'
 
+export const ACCOUNT_AUTO_REFRESH_MS = 5 * 60_000
+export const ACCOUNT_PREVIEW_TTL_MS = 10 * 60_000
+
+/** An earlier snapshot stops being meaningful as soon as any of its windows rolls over. */
+export function accountPreviewExpiresAt(view: AcpAccountUsageView): number {
+  if (view.checkedAt === null) return 0
+  return view.windows.reduce(
+    (expiry, window) => Math.min(expiry, window.resetsAt ?? expiry),
+    view.checkedAt + ACCOUNT_PREVIEW_TTL_MS,
+  )
+}
+
 function absolutePath(value: string, platform?: string): boolean {
-  const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(value)
+  const windows = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(value)
   return platform === 'win32' ? windows : value.startsWith('/') || (platform === undefined && windows)
 }
 
@@ -24,6 +36,14 @@ export function accountUsageProvider(
   if (retiredAgentReason(id, config)) return undefined
   const runtime = effectiveRuntimeOf(id, config)
   const file = config.command.split(/[\\/]/).at(-1)?.toLowerCase()
+  if (!runtime && isLocalOpenCodeReviewProfile(config, platform === 'win32' || platform === undefined))
+    return 'opencode'
+  if (
+    (!runtime || runtime === 'claude') &&
+    /^claude-agent-acp(?:\.(?:cmd|exe))?$/.test(file ?? '') &&
+    config.args.length === 0
+  )
+    return 'claude'
   if ((runtime === undefined || runtime === 'devin') && isLocalDevinReviewProfile(config)) return 'devin'
   if (
     (runtime === undefined || runtime === 'codex') &&
@@ -45,7 +65,7 @@ export function accountUsageProvider(
   }
   if (
     (runtime === undefined || runtime === 'antigravity') &&
-    file === 'agy' &&
+    (file === 'agy' || (file === 'agy.exe' && (platform === undefined || platform === 'win32'))) &&
     config.args[0] === 'acp' &&
     (config.args.length === 1 || (config.args.length === 2 && config.args[1] === '--stdio'))
   )
@@ -55,18 +75,16 @@ export function accountUsageProvider(
 
 interface AcpAccountUsageLink {
   readonly url: string
-  readonly site: 'cn' | 'intl' | 'provider'
+  readonly site: 'cn' | 'intl' | 'provider' | 'opencode-billing' | 'opencode-providers'
 }
 
 const codeBuddySites = {
-  cn: { site: 'cn', url: 'https://www.codebuddy.cn/docs/ide/Account/usage' },
-  intl: { site: 'intl', url: 'https://www.codebuddy.ai/docs/ide/Account/usage' },
+  cn: { site: 'cn', url: 'https://www.codebuddy.cn/profile/plan' },
+  intl: { site: 'intl', url: 'https://www.codebuddy.ai/profile/plan' },
 } as const
 
-function codeBuddyUsageLinks(env: AcpAgentConfig['env']): readonly AcpAccountUsageLink[] {
-  const edition = env.CODEBUDDY_INTERNET_ENVIRONMENT
+function codeBuddyUsageLinks(edition?: string, endpoint?: string): readonly AcpAccountUsageLink[] {
   if (edition && edition !== 'internal') return [] // iOA, managed and private deployments have their own account portals.
-  const endpoint = env.CODEBUDDY_BASE_URL
   if (endpoint) {
     if (/^https:\/\/(?:copilot\.tencent\.com|(?:www\.)?codebuddy\.cn)(?:\/|$)/i.test(endpoint))
       return [codeBuddySites.cn]
@@ -100,14 +118,23 @@ export function accountUsageLinks(
 ): readonly AcpAccountUsageLink[] {
   if (retiredAgentReason(id, config)) return []
   const runtime = effectiveRuntimeOf(id, config)
-  if ((runtime === 'codebuddy' || !runtime) && isAnonymousCodeBuddyLaunch(config))
-    return codeBuddyUsageLinks(config.env)
-  if (!runtime && isLocalOpenCodeReviewProfile(config)) {
+  if ((runtime === 'codebuddy' || !runtime) && isAnonymousCodeBuddyLaunch(config)) {
+    const env = config.env
+    const edition = 'CODEBUDDY_INTERNET_ENVIRONMENT'
+    const endpoint = 'CODEBUDDY_BASE_URL'
+    const exact = codeBuddyUsageLinks(env[edition], env[endpoint])
+    // The browser may control a different OS. DSH's Windows provider applies the
+    // last case-insensitive override. Offer links valid under both interpretations.
+    const windowsValue = (key: string) => env[Object.keys(env).findLast((name) => name.toUpperCase() === key) ?? key]
+    const windows = codeBuddyUsageLinks(windowsValue(edition), windowsValue(endpoint))
+    return exact.filter((link) => windows.includes(link))
+  }
+  if (!runtime && isLocalOpenCodeReviewProfile(config, true)) {
     const provider = isOpenCodeReviewModel(model) ? model.split('/')[0] : undefined
     const billedByOpenCode = provider === 'opencode' || provider === 'opencode-go'
     return [
       {
-        site: 'provider',
+        site: billedByOpenCode ? 'opencode-billing' : 'opencode-providers',
         url: billedByOpenCode ? 'https://opencode.ai/docs/console/billing/' : 'https://opencode.ai/docs/providers/',
       },
     ]
@@ -124,15 +151,6 @@ export function accountUsageLinks(
         url: 'https://docs.github.com/en/copilot/how-tos/manage-and-track-spending/monitor-ai-usage',
       },
     ]
-  }
-  const qwen = launchArgs(config, 'qwen', /^@qwen-code\/qwen-code(?:@[\w.+-]+)?$/)
-  if (
-    !runtime &&
-    qwen?.[0] === '--acp' &&
-    (qwen.length === 1 || (qwen.length === 2 && qwen[1] === '--experimental-skills'))
-  ) {
-    // The same model ID can be billed by Qwen, Model Studio, or a custom provider.
-    return [{ site: 'provider', url: 'https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/' }]
   }
   return []
 }

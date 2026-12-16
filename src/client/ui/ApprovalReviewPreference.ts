@@ -1,0 +1,191 @@
+import { createElement as h, useState, type ReactNode } from 'react'
+import { IconChevronDownOutlineMedium, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { AcpSectionWire, AcpTranslate } from './AcpSection.ts'
+import type { AcpPanelSnapshot } from '../data/stores/panel-store.ts'
+import type { ApprovalReviewSelection } from '../../contract/approval-review.ts'
+import css from './AcpSection.module.css'
+
+function reviewOptions({ settings, health }: AcpPanelSnapshot) {
+  const candidates = health.rows.flatMap((row) => {
+    const identity = row.reviewIdentity
+    const profile = settings.agents[row.id]
+    if (!identity || !profile) return []
+    return (row.devinReviewModels ?? row.openCodeReviewModels ?? []).map((model) => ({
+      selection: { profileId: row.id, model: model.id, identity } satisfies ApprovalReviewSelection,
+      id: JSON.stringify([row.id, model.id]),
+      label: `${profile.name} · ${model.name}`,
+    }))
+  })
+  const counts = new Map<string, number>()
+  for (const item of candidates) counts.set(item.label, (counts.get(item.label) ?? 0) + 1)
+  const choices = candidates.map((item) =>
+    counts.get(item.label) === 1
+      ? item
+      : {
+          ...item,
+          label: `${item.label} (${item.selection.profileId} / ${item.selection.model})`,
+        },
+  )
+  const saved = settings.reviewSelection
+  const current =
+    saved &&
+    choices.find(
+      ({ selection }) =>
+        selection.profileId === saved.profileId &&
+        selection.model === saved.model &&
+        selection.identity === saved.identity,
+    )
+  return { saved, choices, current }
+}
+
+export function approvalSummary(snapshot: AcpPanelSnapshot, t: AcpTranslate): string {
+  if (!snapshot.settings.aiApproval) return t('approvalOff')
+  const { current, saved } = reviewOptions(snapshot)
+  if (current && !snapshot.health.localReviewUnavailable) return t('approvalReviewer', { model: current.label })
+  if (snapshot.health.localReviewUnavailable || (saved && snapshot.health.status === 'ready')) return t('reviewCheck')
+  return t('approvalOn')
+}
+
+export function ApprovalReviewPreference({
+  t,
+  snapshot,
+  panel,
+  readOnly,
+}: {
+  t: AcpTranslate
+  snapshot: AcpPanelSnapshot
+  panel: AcpSectionWire
+  readOnly: boolean
+}): ReactNode {
+  const { settings, health } = snapshot
+  const [menu, setMenu] = useState<'choose' | 'enable' | undefined>(undefined)
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const { saved, choices, current } = reviewOptions(snapshot)
+  const single = choices.length === 1 && !saved ? choices[0] : undefined
+  const selection = current ?? single
+  const askBeforeDecline =
+    settings.highRiskAction === 'ask' || (settings.highRiskAction === undefined && settings.aiApproval)
+  const disabled = readOnly || saving
+  const unavailable = health.status === 'ready' && !choices.length
+  const save = async (write: () => Promise<string | undefined>) => {
+    setMenu(undefined)
+    setFailed(false)
+    setSaving(true)
+    try {
+      setFailed((await write()) !== undefined)
+    } catch {
+      setFailed(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const catalogReported = health.rows.some(
+    (row) => row.devinReviewModels !== undefined || row.openCodeReviewModels !== undefined,
+  )
+  let unavailableHint: string | undefined
+  if (health.localReviewUnavailable) unavailableHint = t('aiApprovalUnavailable')
+  else if (unavailable && (!saved || !settings.aiApproval)) {
+    unavailableHint = t(saved ? 'reviewModelMissing' : catalogReported ? 'reviewNoModels' : 'reviewCatalogEmpty')
+  }
+  return h(
+    'section',
+    {
+      className: css.preferences,
+      'aria-labelledby': 'dsh-acp-approval-title',
+      'aria-describedby': 'dsh-acp-approval-help',
+    },
+    h(
+      'div',
+      { className: css.preferenceRow },
+      h('h2', { id: 'dsh-acp-approval-title', className: css.preferencesTitle }, t('aiApproval')),
+      h(Switch, {
+        label: t('aiApproval'),
+        checked: settings.aiApproval,
+        disabled: disabled || (!settings.aiApproval && !choices.length),
+        onChange: (enable: boolean) => {
+          if (!enable) void save(() => panel.setAiApproval(false))
+          else if (selection) void save(() => panel.selectReviewModel(selection.selection, true))
+          else if (choices.length) setMenu('enable')
+        },
+      }),
+    ),
+    h(
+      'div',
+      { id: 'dsh-acp-approval-help' },
+      (settings.aiApproval || !unavailableHint) &&
+        h(
+          'p',
+          { className: css.hint },
+          h('span', null, t('aiApprovalHelp')),
+          settings.aiApproval && [
+            ' ',
+            h('span', { key: 'policy' }, t(askBeforeDecline ? 'reviewAskOnDecline' : 'reviewDenyOnDecline')),
+          ],
+        ),
+      unavailableHint && h('p', { className: css.hint }, unavailableHint),
+    ),
+    (settings.aiApproval || choices.length > 0) &&
+      h(
+        'div',
+        { className: css.field },
+        h('span', { className: css.fieldLabel }, t('reviewModel')),
+        h(Menu, {
+          open: menu !== undefined,
+          portal: true,
+          dense: true,
+          autoFocus: true,
+          minWidthFromAnchor: true,
+          listClassName: css.reviewModelMenu,
+          selectedId: current?.id ?? (!settings.aiApproval ? single?.id : undefined),
+          items: choices.map(({ id, label }) => ({ id, label })),
+          onClose: () => setMenu(undefined),
+          onSelect: (id: string) => {
+            const item = choices.find((c) => c.id === id)
+            if (item) void save(() => panel.selectReviewModel(item.selection, menu === 'enable'))
+          },
+          anchor: h(
+            'button',
+            {
+              type: 'button',
+              className: css.approvalButton,
+              disabled: disabled || !choices.length,
+              'aria-label': t('reviewModel'),
+              'aria-describedby': 'dsh-acp-review-model-value',
+              'aria-haspopup': 'menu',
+              'aria-expanded': menu !== undefined,
+              onClick: () => setMenu(menu === undefined ? 'choose' : undefined),
+            },
+            h(
+              'span',
+              { id: 'dsh-acp-review-model-value', className: css.reviewModelValue },
+              current?.label ??
+                (saved
+                  ? `${settings.agents[saved.profileId]?.name ?? saved.profileId} · ${saved.model}`
+                  : settings.aiApproval
+                    ? t('reviewLegacy')
+                    : (single?.label ?? t('reviewChoose'))),
+            ),
+            h(IconChevronDownOutlineMedium, null),
+          ),
+        }),
+      ),
+    settings.aiApproval && saved && !current && health.status === 'ready'
+      ? h('p', { className: css.notice }, t('reviewModelMissing'))
+      : null,
+    settings.aiApproval
+      ? h(
+          'div',
+          { className: css.preferenceRow },
+          h('span', { className: css.fieldLabel }, t('reviewAskHighRisk')),
+          h(Switch, {
+            label: t('reviewAskHighRisk'),
+            checked: askBeforeDecline,
+            disabled,
+            onChange: (ask: boolean) => void save(() => panel.setHighRiskAction(ask ? 'ask' : 'deny')),
+          }),
+        )
+      : null,
+    failed ? h('p', { className: css.error, role: 'alert' }, t('reviewSaveFailed')) : null,
+  )
+}

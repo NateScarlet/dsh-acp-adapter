@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import { acpForkMessage } from '../../../src/contract/fork-messages.ts'
 import {
   normalizeAcpChatNodes,
   activityData,
@@ -9,6 +10,7 @@ import type { AcpNormalizationCacheEntry } from '../../../src/client/ui/acp-chat
 import type { ChatConversationViewNode, ChatNode, ChatSnapshot } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {
   ConversationGroupDefinition,
+  GroupKey,
   ConversationViewDefinition,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { AcpActivityView } from '../../../src/client/data/acp-remote.ts'
@@ -24,6 +26,63 @@ import {
 } from '../../../src/client/ui/AcpAssistantStream.ts'
 
 describe('native assistant renderer composition', () => {
+  it('places an identified plan beside a settled hidden assistant step with zero content blocks', () => {
+    const data: AcpActivityNodeData = {
+      ownerDshSessionId: 'owner',
+      promptAnchorMessageId: 'prompt',
+      profileId: 'codex',
+      agentSessionId: 'peer',
+      committedActivitySeq: 1,
+      settled: true,
+    }
+    const location = { kind: 'step', turn: { turn: 1 }, step: { step: 0, data: { get: () => data } } }
+    const assistant = {
+      key: 'assistant',
+      id: 'assistant',
+      kind: 'assistant-step',
+      target: 'chat',
+      visibility: 'hidden',
+      anchorSeq: 5,
+      location,
+      data: { status: 'settled', turn: 1, step: 0, blocks: [], finalNode: { messageId: 'reply' } },
+    } as unknown as ChatConversationViewNode
+    const marker = {
+      key: 'settled',
+      id: 'answer:5',
+      kind: 'acp-activity',
+      target: 'chat',
+      visibility: 'visible',
+      anchorSeq: 5,
+      location,
+      data,
+    } as unknown as ChatConversationViewNode
+    const row: AcpActivityView = {
+      dshSessionId: 'owner',
+      ownerDshSessionId: 'owner',
+      promptAnchorMessageId: 'prompt',
+      activityId: 'acp-plan-123',
+      activitySeq: 1,
+      revisionSeq: 1,
+      contentIndex: 0,
+      time: 1,
+      kind: 'plan',
+      status: 'running',
+      presentation: 'A',
+      display: { planMarkdown: '# Proposal' },
+    }
+    const projected = normalizeAcpChatNodes(
+      [assistant, marker],
+      new Map([[activityWindowKey(data), { rows: [row], unavailable: false }]]),
+    )
+    expect(projected.filter((node) => node.visibility === 'visible')).toMatchObject([
+      { kind: 'acp-inline-activity', groupTree: 'turn', data: row },
+    ])
+    expect(projected.find((node) => node.key === 'assistant')).toMatchObject({
+      visibility: 'hidden',
+      data: { blocks: [] },
+    })
+  })
+
   it.each(['request', 'settled', 'interrupted'] as const)(
     'keeps unfinished warnings outside completed analysis groups for a %s owner',
     (phase) => {
@@ -32,7 +91,7 @@ describe('native assistant renderer composition', () => {
         promptAnchorMessageId: 'prompt',
         profileId: 'codex',
         agentSessionId: 'agent',
-        committedActivitySeq: phase === 'request' ? 0 : 3,
+        committedActivitySeq: phase === 'request' ? 0 : 6,
         ...(phase === 'request' ? {} : { settled: true }),
       }
       const location = {
@@ -67,23 +126,43 @@ describe('native assistant renderer composition', () => {
         },
       } as unknown as ChatConversationViewNode
       const input = phase === 'request' ? [marker] : [assistant, marker]
-      const rows = [
-        {
-          activityId: 'tool:unknown',
-          kind: 'tool',
-          status: 'unfinished',
-          contentIndex: 0,
-          rawDetail: JSON.stringify({ toolName: 'exec_command', rawInput: { command: 'task' } }),
-        },
-        {
-          activityId: 'tool:complete',
-          kind: 'tool',
-          status: 'completed',
-          contentIndex: 0,
-          rawDetail: JSON.stringify({ toolName: 'read', rawInput: { path: 'completed.txt' } }),
-        },
-        { activityId: 'plan', kind: 'plan', status: 'completed', contentIndex: 0 },
-      ] as AcpActivityView[]
+      const rows: AcpActivityView[] = (
+        [
+          {
+            activityId: 'tool:unknown',
+            kind: 'tool',
+            status: 'unfinished',
+            contentIndex: 0,
+            rawDetail: JSON.stringify({ toolName: 'exec_command', rawInput: { command: 'task' } }),
+          },
+          {
+            activityId: 'tool:complete',
+            kind: 'tool',
+            status: 'completed',
+            contentIndex: 0,
+            rawDetail: JSON.stringify({ toolName: 'read', rawInput: { path: 'completed.txt' } }),
+          },
+          { activityId: 'plan', kind: 'plan', status: 'completed', contentIndex: 0 },
+          {
+            activityId: 'review-decline:once',
+            kind: 'review-decline',
+            status: 'completed',
+            presentation: 'Only reading was requested.',
+            contentIndex: 0,
+          },
+          { activityId: 'prompt:history-continuation', kind: 'other', status: 'completed', contentIndex: 0 },
+          { activityId: 'other:history-continuation', kind: 'other', status: 'completed', contentIndex: 0 },
+        ] as const
+      ).map((row, index) => ({
+        ...row,
+        dshSessionId: 'owner',
+        ownerDshSessionId: 'owner',
+        promptAnchorMessageId: 'prompt',
+        activitySeq: index + 1,
+        revisionSeq: index + 1,
+        time: index + 1,
+        presentation: 'presentation' in row ? row.presentation : row.activityId,
+      }))
       const windows = new Map([[activityWindowKey(data), { rows, unavailable: false }]])
       const cache = new Map<string, AcpNormalizationCacheEntry>()
       const cold = normalizeAcpChatNodes(input, windows, cache)
@@ -99,6 +178,11 @@ describe('native assistant renderer composition', () => {
       expect(complete.data).toMatchObject({ root: { call: { name: 'read' } } })
       const plan = cold.find((node) => node.kind === 'acp-inline-activity' && node.data === rows[2])!
       expect(plan.groupTree).toBeUndefined()
+      const declines = cold.filter((node) => node.kind === 'acp-inline-activity' && node.data === rows[3])
+      expect(declines).toHaveLength(1)
+      expect(declines[0]!.groupTree).toBe('turn')
+      expect(cold.find((node) => node.data === rows[4])?.groupTree).toBe('turn')
+      expect(cold.find((node) => node.data === rows[5])!.groupTree).toBeUndefined()
       const warm = normalizeAcpChatNodes(input, windows, cache, new Map(cold.map((node) => [node.key, node])))
       expect(warm.find((node) => node.key === unknown.key)).toBe(unknown)
       // Reloaded history must retain the same honest outcome and native layout.
@@ -496,6 +580,108 @@ describe('native assistant renderer composition', () => {
     expect(slots.entriesOfSlot(child)).toEqual([])
     expect(slots.entriesOfSlot(nodes)).toEqual([])
     root()
+  })
+
+  it('renders stored fork errors in each viewer’s language without rewriting the event or unrelated tool output', () => {
+    const slots = new SlotCore()
+    const releases = [
+      slots.register(
+        { name: 'root', children: { 'conversation.chat.node': { kind: 'keyed', scope: 'session' } } } as never,
+        (() => null) as never,
+      ),
+    ]
+    let language: 'en' | 'zh' = 'zh'
+    for (const key of ['turn-error', 'tool-call'])
+      releases.push(slots.register({ name: 'conversation.chat.node', key } as never, (() => null) as never))
+    installAcpAssistantStream(
+      {
+        locale: { resolveText: (value: { zh: string; en: string }) => value[language] },
+        slots: {
+          entries: slots.entries.bind(slots),
+          entriesOfSlot: slots.entriesOfSlot.bind(slots),
+          subscribe: slots.subscribe.bind(slots),
+          register: slots.register.bind(slots),
+          registerFactory: slots.registerFactory,
+          inject: (name: string, setup: () => () => void) => {
+            if (name === 'conversation.chat.node') releases.push(setup())
+          },
+        },
+      } as never,
+      {} as never,
+    )
+    const render = <T>(key: string, data: T): T => {
+      const entry = slots
+        .entries('conversation.chat.node')
+        .find((e) => e.options.key === key && e.registrant === 'acp-chat-normalization')!
+      const element = (entry.component as (props: unknown) => { props: { node: { data: T } } })({ node: { data } })
+      return element.props.node.data
+    }
+    try {
+      const data = Object.freeze({ code: 'ACP_FORK_UNAVAILABLE', message: acpForkMessage('en', 'side') })
+      expect(render('turn-error', data)).toEqual({ ...data, message: acpForkMessage('zh', 'side') })
+      language = 'en'
+      expect(render('turn-error', data)).toEqual(data)
+      const unrelated = { ...data, code: 'UNRELATED' }
+      expect(render('turn-error', unrelated)).toBe(unrelated)
+      const unknown = { code: data.code, message: 'other diagnostic' }
+      expect(render('turn-error', unknown)).toBe(unknown)
+      const recovery = { code: 'ACP_RECOVERY_REQUIRED', message: data.message }
+      expect(render('turn-error', recovery)).toBe(recovery)
+      language = 'zh'
+      for (const key of ['restoreDirectory', 'unverifiedRestoreDirectory'] as const) {
+        const saved = { code: recovery.code, message: acpForkMessage('en', key) }
+        expect(render('turn-error', saved).message).toBe(acpForkMessage('zh', key))
+      }
+      const text = 'Error: ACP_WORKING_DIRECTORY_UNSUPPORTED: ' + acpForkMessage('en', 'keepDirectory')
+      const root = {
+        kind: 'tool-result',
+        isError: true,
+        error: { code: 'ACP_WORKING_DIRECTORY_UNSUPPORTED' },
+        content: [{ type: 'text', text }],
+        subCalls: [],
+      }
+      expect(render('tool-call', { root }).root.content[0]?.text).toBe(acpForkMessage('zh', 'keepDirectory'))
+      for (const [key, code] of [
+        ['directoryIdle', 'ACP_WORKING_DIRECTORY_UNSUPPORTED'],
+        ['directoryRouteUnavailable', 'ACP_WORKING_DIRECTORY_UNAVAILABLE'],
+        ['directoryOwnerChanged', 'ACP_WORKING_DIRECTORY_UNAVAILABLE'],
+        ['directoryStateUnavailable', 'ACP_WORKING_DIRECTORY_UNAVAILABLE'],
+      ] as const) {
+        const saved = {
+          ...root,
+          error: { code },
+          content: [{ type: 'text', text: 'Error: ' + acpForkMessage('en', key) }],
+        }
+        expect(render('tool-call', { root: saved }).root.content[0]?.text).toBe(acpForkMessage('zh', key))
+      }
+      const archived = {
+        ...root,
+        error: { code: 'ACP_WORKING_DIRECTORY_UNAVAILABLE' },
+        content: [
+          {
+            type: 'text',
+            text: 'Error: ACP_WORKING_DIRECTORY_UNAVAILABLE: The ACP route is unavailable; the working directory was not changed.',
+          },
+        ],
+      }
+      expect(render('tool-call', { root: archived }).root.content[0]?.text).toBe(
+        acpForkMessage('zh', 'directoryRouteUnavailable'),
+      )
+      expect(root.content[0]?.text).toBe(text)
+      const userOutput = { root: { ...root, error: { code: 'OTHER' } } }
+      expect(render('tool-call', userOutput)).toBe(userOutput)
+      const program = { root: { name: 'run_code', subCalls: [userOutput.root, root] } }
+      const translated = render('tool-call', program)
+      expect(translated.root.subCalls[0]).toBe(userOutput.root)
+      expect(translated.root.subCalls[1]?.content[0]?.text).toBe(acpForkMessage('zh', 'keepDirectory'))
+      expect(render('tool-call', program).root).toBe(translated.root)
+      language = 'en'
+      expect(render('tool-call', program).root.subCalls[1]?.content[0]?.text).toBe(
+        acpForkMessage('en', 'keepDirectory'),
+      )
+    } finally {
+      releases.reverse().forEach((release) => release())
+    }
   })
 
   it('normalizes interleaved tools into native nodes, preserves ordinary nodes and falls back on journal errors', () => {
@@ -1105,6 +1291,10 @@ describe('native assistant renderer composition', () => {
         publish: () => {},
       }),
     } as unknown as ConversationViewDefinition
+    const history = { key: 'earlier' as GroupKey, data: {}, members: [] }
+    const activeKey = 'activity-group' as GroupKey
+    const historyEntry = { kind: 'group', key: history.key }
+    let removeActive = false
     const group = {
       create: () => ({ changed: false }),
       update: (context: { state: { changed: boolean } }, input: { kind: string }) => {
@@ -1115,11 +1305,13 @@ describe('native assistant renderer composition', () => {
       buildGroups: ({ state }: { state: { changed: boolean } }) => {
         if (!state.changed) return null
         state.changed = false
-        const key = 'activity-group'
-        const snapshot = { key, data: {}, members: [] }
+        const snapshot = { key: activeKey, data: {}, members: [] }
+        const entries = [historyEntry, { kind: 'group', key: activeKey }]
+        if (removeActive)
+          return { entries: [historyEntry], groups: { kind: 'apply', upserts: [], removes: [activeKey] } }
         return latestInput?.kind === 'replace'
-          ? { entries: [{ kind: 'group', key }], groups: { kind: 'replace', snapshots: [snapshot] } }
-          : { entries: [{ kind: 'group', key }], groups: { kind: 'apply', upserts: [snapshot], removes: [] } }
+          ? { entries, groups: { kind: 'replace', snapshots: [history, snapshot] } }
+          : { entries, groups: { kind: 'apply', upserts: [snapshot], removes: [] } }
       },
     } as unknown as ConversationGroupDefinition
     const projection = createChatProjection(view, group)
@@ -1148,7 +1340,14 @@ describe('native assistant renderer composition', () => {
       ({ nodes: { values: () => nodes }, timeline: empty.timeline }) as ChatSnapshot
     const unavailable = new Map([[activityWindowKey(data), { rows: [], unavailable: true }]])
     commitChatProjection(projection, stageChatProjection(projection, snapshot([assistant]), unavailable))
+    expect(projection.groupSources.size).toBe(0)
     const before = projection.groupedView.entries
+    const earlier = projection.groupedView.groupSource(history.key)
+    expect(earlier.getSnapshot()).toBe(history)
+    const historySet = vi.spyOn(earlier, 'set')
+    const active = projection.groupedView.groupSource(activeKey)
+    const observed: unknown[] = []
+    const unsubscribe = active.subscribe(() => observed.push([active.getSnapshot(), projection.groupedView.entries]))
     const ready = new Map([
       [
         activityWindowKey(data),
@@ -1168,8 +1367,19 @@ describe('native assistant renderer composition', () => {
     ])
     commitChatProjection(projection, stageChatProjection(projection, snapshot([assistant]), ready))
     expect(projection.groupedView.entries).not.toBe(before)
-    expect(projection.groupedView.entries).toEqual([{ kind: 'group', key: 'activity-group' }])
+    expect(projection.groupedView.entries).toEqual([historyEntry, { kind: 'group', key: activeKey }])
+    expect(projection.groupedView.groupSource(activeKey)).toBe(active)
+    expect(observed).toEqual([[expect.objectContaining({ key: activeKey }), projection.groupedView.entries]])
     expect(projection.groupRevision.getSnapshot()).toBe(2)
+    removeActive = true
+    commitChatProjection(projection, stageChatProjection(projection, snapshot([assistant]), unavailable))
+    expect(observed[1]).toEqual([undefined, [historyEntry]])
+    removeActive = false
+    commitChatProjection(projection, stageChatProjection(projection, snapshot([assistant]), ready))
+    expect(observed[2]).toEqual([expect.objectContaining({ key: activeKey }), projection.groupedView.entries])
+    expect(projection.groupedView.groupSource(activeKey)).toBe(active)
+    expect(historySet).not.toHaveBeenCalled()
+    unsubscribe()
   })
   it('preserves a later native answer while adding ACP tool counts to the same Turn', () => {
     const data = {

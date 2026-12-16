@@ -1,166 +1,190 @@
-import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactNode } from 'react'
-import { Button, Modal, StateDot, closeTopModal, observeComposition } from '@deepseek-ai/dsh-client-ui-primitives'
-import type {
-  GlobalStandardProps,
-  HostObservable,
-  PropsLocale,
-  PropsRuntime,
-  InjectFace,
-} from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
-import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
+import { createElement as h, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { GlobalStandardProps, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
+import type { UseSessionStatus } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { AcpRemoteLike, AcpTeamMemberView, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
-import { agentSessionStream } from '../data/agent-session-stream.ts'
-import { AgentSessionMenu } from './AgentSessionMenu.ts'
-import { agentControlLabel, type AgentControlGroup } from './agent-session-controls.ts'
-import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
-import { applyTeamMode, teamModeChoices, teamSessionMenuGroups } from './team-mode-controls.ts'
-import { teamModeLabel } from '../../contract/session-modes.ts'
-import { TeamMemberModelControl } from './TeamMemberModelControl.ts'
+import type { AcpRemoteLike, AcpTeamMemberView } from '../data/acp-remote.ts'
+import type { AcpTeamInteractionView } from '../../contract/remote.ts'
 import { isStableTeamMemberReadError } from './team-approval-actions.ts'
 import { interruptTeam } from './team-interrupt.ts'
 import { teamActionSummary } from './team-action-summary.ts'
 import { projectionRevision } from './team-projection.ts'
-import css from './AcpTeamManagement.module.css'
 import { useSessionActionAccess, type SessionAccessSource } from './session-action-access.ts'
+import { selectedAgentProvider } from './composer-provider.ts'
+import { DelegationInput } from './DelegationInput.ts'
+import { RestoreMemberModel } from './RestoreMemberModel.ts'
+import css from './AcpTeamManagement.module.css'
 
 type Copy = PropsLocale<'acpActivity'>['t']
 type AcpTeamManagementActions = {
   remote: AcpRemoteLike
-  streamFactory: RemoteStreamFactory
   isCurrent(sessionId: SessionId): boolean
   interruptMember(member: SessionId): Promise<void>
-  status: HostObservable<SessionStatusSnapshot>
   loadMembers(sessionId: SessionId): Promise<readonly AcpTeamMemberView[]>
   sessionAccessSource: SessionAccessSource
+  openModels: (() => void) | undefined
+  ownerSignal: AbortSignal
 }
-type ManagedMember = AcpTeamMemberView & { readonly runtimeKnown: boolean }
 type InterruptFeedback = Awaited<ReturnType<typeof interruptTeam>> | 'unavailable'
 
-/** ACP settings extend the native catalog; the native owner keeps member navigation. */
-export function AcpTeamManagementAction({
+/** Only inspect the lead while the native model menu is open. A native lead
+ * with existing ACP members may also need to restore its policy. */
+export function AcpDelegationOption({
   sessionId,
+  useSession,
   useSessions,
-  loadMembers,
-  status,
-  openManagement,
+  useSessionAccess,
+  useProjection,
+  locked,
+  openPane,
   t,
-}: PropsRuntime<'conversation.session.header.actions.subagent.footer'> &
-  PropsLocale<'acpActivity'> & {
-    loadMembers: AcpTeamManagementActions['loadMembers']
-    status: AcpTeamManagementActions['status']
-    openManagement(sessionId: SessionId): void
+  remote,
+  loadMembers,
+  owns,
+}: PropsRuntime<'conversation.input.model.options'> &
+  PropsLocale<'acpActivity'> &
+  Pick<AcpTeamManagementActions, 'remote' | 'loadMembers'> & {
+    owns(provider: string | undefined): boolean
   }): ReactNode {
-  const statuses = useSyncExternalStore(status.subscribe, status.getSnapshot)
-  const revision = useSessions((state) =>
-    projectionRevision(sessionId, state.projectionsBySession, (id) => {
-      const current = statuses.get(id)
-      return [current?.running, current?.pendingInteraction?.key]
-    }),
-  )
-  const [available, setAvailable] = useState<{ sessionId: SessionId; visible: boolean } | null>(null)
+  const child = useSession((snapshot) => snapshot.subagent !== null)
+  const listedChild = useSessions((state) => state.byId[sessionId]?.origin === 'subagent')
+  const canRead = useSessionAccess(sessionId, 'dshAcp/teamMembers')
+  const canReadPolicy = useSessionAccess(sessionId, 'dshAcp/teamInteraction')
+  // Synchronous entries also let DSH restore focus on Escape without another remote read.
+  const team = useProjection('agentTeam')
+  const model = useProjection('modelSelection')
+  const known = canReadPolicy && (team?.enabled === true || owns(selectedAgentProvider(model)))
+  const eligible = canRead && !child && !listedChild
+  const [lead, setLead] = useState<SessionId | null>(null)
   useEffect(() => {
+    setLead(null)
+    if (!eligible || known) return
     let cancelled = false
-    void loadMembers(sessionId).then(
-      (members) => {
-        if (!cancelled) setAvailable({ sessionId, visible: members.length > 0 })
+    const check = async () => {
+      if (canReadPolicy) {
+        const policy = await remote.teamInteraction(sessionId)
+        if (policy.ok && policy.value?.availableBeforeMembers) return true
+      }
+      return !cancelled && (await loadMembers(sessionId)).length > 0
+    }
+    void check().then(
+      (visible) => {
+        if (!cancelled && visible) setLead(sessionId)
       },
-      (error: unknown) => {
-        if (!cancelled) setAvailable({ sessionId, visible: !isStableTeamMemberReadError(error) })
+      (error) => {
+        if (!cancelled && !isStableTeamMemberReadError(error)) setLead(sessionId)
       },
     )
     return () => {
       cancelled = true
     }
-  }, [sessionId, revision, loadMembers])
-  if (available === null || available.sessionId !== sessionId || !available.visible) return null
+  }, [sessionId, eligible, known, canReadPolicy, remote, loadMembers])
+  if (!eligible || (!known && lead !== sessionId)) return null
+  const title = t('teamDelegation')
+  return h(
+    'button',
+    {
+      type: 'button',
+      role: 'menuitem',
+      className: css.option,
+      'data-model-menu-pane': 'acp-delegation',
+      disabled: locked,
+      onClick: () => openPane({ key: 'acp-delegation', title }),
+    },
+    title,
+    h(IconChevronRightOutlineRegular, { size: 12 }),
+  )
+}
+
+type PaneProps = PropsRuntime<'conversation.input.model.pane'> & PropsLocale<'acpActivity'> & AcpTeamManagementActions
+
+// DSH closes a detail pane on Tab and handles arrows as menu movement.
+// Inside this multi-control pane, let native selects and inner Tab stops work first.
+function onPaneKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    if ((event.target as HTMLElement).tagName === 'SELECT') event.stopPropagation()
+    return
+  }
+  if (event.key !== 'Tab') return
+  const controls = Array.from(event.currentTarget.querySelectorAll('button:enabled, select:enabled'))
+  const current = controls.indexOf(event.target as Element)
+  if (current >= 0 && controls[current + (event.shiftKey ? -1 : 1)]) event.stopPropagation()
+}
+
+export function AcpDelegationPane(props: PaneProps): ReactNode {
+  const { sessionId, useSessionAccess, dismiss, t, openModels, ownerSignal } = props
+  const canRead = useSessionAccess(sessionId, 'dshAcp/teamMembers')
+  // An unloaded keyed slot has no way to handle Escape. Close its native shell first.
+  useEffect(() => {
+    if (!canRead || ownerSignal.aborted) return dismiss()
+    ownerSignal.addEventListener('abort', dismiss, { once: true })
+    return () => ownerSignal.removeEventListener('abort', dismiss)
+  }, [ownerSignal, canRead, dismiss])
+  if (!canRead) return null
   return h(
     'div',
-    { className: css.entry, 'data-acp-team-management': '' },
-    h(
-      Button,
-      {
-        variant: 'ghost',
-        onClick: () => openManagement(sessionId),
-      },
-      t('teamManage'),
-    ),
+    { key: sessionId, className: css.pane, onKeyDown: onPaneKeyDown, 'data-acp-delegation': '' },
+    openModels &&
+      h(
+        'button',
+        {
+          type: 'button',
+          className: css.option,
+          autoFocus: true,
+          onClick: () => {
+            dismiss()
+            openModels()
+          },
+        },
+        t('teamGlobalModels'),
+        h(IconChevronRightOutlineRegular, { size: 12 }),
+      ),
+    openModels && h('p', { className: css.hint }, t('teamModelScope')),
+    h(TeamInteractionSetting, props),
+    h(MemberActions, props),
   )
 }
 
-export type AcpTeamManagementInjected = AcpTeamManagementActions & {
-  hooks: { managementRequest: HostObservable<SessionId | null> }
-  closeManagement(): void
+/** Ignore status changes outside the native descendant catalog. */
+function useTeamRevision(
+  root: SessionId,
+  useSessions: GlobalStandardProps['useSessions'],
+  useSessionStatus: UseSessionStatus,
+) {
+  const projection = useSessions(
+    (state) => {
+      const ids: [SessionId, boolean | undefined][] = []
+      const revision = projectionRevision(root, state.projectionsBySession, (id) => {
+        const running = state.byId[id]?.running
+        ids.push([id, running])
+        return running
+      })
+      return { revision, ids }
+    },
+    (a, b) => a.revision === b.revision,
+  )
+  return useSessionStatus(
+    (current) => {
+      const rows = projection.ids.map(([id, running]) => [id, current.get(id)?.running ?? running] as const)
+      return { revision: JSON.stringify([projection.revision, rows]), runtime: new Map(rows) }
+    },
+    (a, b) => a.revision === b.revision,
+  )
 }
 
-/** A root-owned dialog survives dismissal of the native catalog that opened it. */
-export function AcpTeamManagementOverlay({
-  useManagementRequest,
-  ...props
-}: PropsRuntime<'shell.overlay'> & PropsLocale<'acpActivity'> & InjectFace<AcpTeamManagementInjected>): ReactNode {
-  const sessionId = useManagementRequest((value) => value)
-  return sessionId === null ? null : h(AcpTeamManagement, { ...props, sessionId, key: sessionId })
-}
-
-export function AcpTeamManagement({
+function MemberActions({
   sessionId,
   useSessions,
+  useSessionStatus,
   useSessionAccess,
   t,
-  closeManagement,
+  reportFailure,
   ...actions
-}: PropsRuntime<'shell.overlay'> &
-  PropsLocale<'acpActivity'> &
-  AcpTeamManagementActions & {
-    sessionId: SessionId
-    closeManagement(): void
-  }): ReactNode {
-  const composition = useRef<ReturnType<typeof observeComposition> | undefined>(undefined)
-  useEffect(() => {
-    const observer = observeComposition(document)
-    composition.current = observer
-    return () => {
-      composition.current = undefined
-      observer.dispose()
-    }
-  }, [])
-  const statusSnapshot = useSyncExternalStore(actions.status.subscribe, actions.status.getSnapshot)
-  const revision = useSessions((state) =>
-    projectionRevision(sessionId, state.projectionsBySession, (id) => {
-      const current = statusSnapshot.get(id)
-      return [current?.running, current?.pendingInteraction?.key]
-    }),
-  )
+}: PaneProps): ReactNode {
+  const { revision, runtime } = useTeamRevision(sessionId, useSessions, useSessionStatus)
   const [refresh, setRefresh] = useState(0)
-  const [view, setView] = useState<{
-    revision: string
-    runtimeRevision: string
-    members: readonly AcpTeamMemberView[]
-  } | null>(null)
-  const runtimeFacts = useSessions((state) =>
-    JSON.stringify(
-      (view?.members ?? []).map((member) => [
-        member.sessionId,
-        state.byId[member.sessionId as SessionId]?.running,
-        state.projectionsBySession[member.sessionId as SessionId]?.values.modelSelection?.next,
-      ]),
-    ),
-  )
-  const runtimeById = new Map<string, boolean | undefined>(
-    (JSON.parse(runtimeFacts) as [string, boolean | null, unknown][]).map(([id, running]) => [
-      id,
-      typeof running === 'boolean' ? running : undefined,
-    ]),
-  )
-  const runtimeRevision = JSON.stringify([
-    runtimeFacts,
-    ...(view?.members ?? []).map((member) => [
-      member.sessionId,
-      statusSnapshot.get(member.sessionId as SessionId)?.running,
-    ]),
-  ])
+  const [view, setView] = useState<{ revision: string; members: readonly AcpTeamMemberView[] } | null>(null)
   const [error, setError] = useState(false)
   const [metadataLoading, setMetadataLoading] = useState(true)
   const [interrupting, setInterrupting] = useState(false)
@@ -181,7 +205,7 @@ export function AcpTeamManagement({
       .loadMembers(sessionId)
       .then(
         (members) => {
-          if (!cancelled) setView({ revision, runtimeRevision, members })
+          if (!cancelled) setView({ revision, members })
         },
         () => {
           if (!cancelled) setError(true)
@@ -193,20 +217,19 @@ export function AcpTeamManagement({
     return () => {
       cancelled = true
     }
-  }, [sessionId, revision, runtimeRevision, refresh, actions.loadMembers])
-  const metadataReady =
-    !error && !metadataLoading && view?.revision === revision && view.runtimeRevision === runtimeRevision
-  const members: ManagedMember[] = (view?.members ?? []).map((member) => {
-    const running = statusSnapshot.get(member.sessionId as SessionId)?.running ?? runtimeById.get(member.sessionId)
+  }, [sessionId, revision, refresh, actions.loadMembers])
+  const metadataReady = !error && !metadataLoading && view?.revision === revision
+  const members = (metadataReady ? view.members : []).map((member) => {
+    const running = runtime.get(member.sessionId as SessionId)
     return {
       ...member,
-      status: running === undefined ? member.status : running ? 'running' : 'inactive',
+      status: running === undefined ? member.status : running ? ('running' as const) : ('inactive' as const),
       runtimeKnown: running !== undefined,
     }
   })
   const interruptAccess = useSessionActionAccess(
     actions.sessionAccessSource,
-    members.map((member) => member.sessionId),
+    members.filter((member) => member.status === 'running' && member.runtimeKnown).map((member) => member.sessionId),
     'subagents/interruptByUser',
   )
   const interruptAll = async (): Promise<void> => {
@@ -214,7 +237,10 @@ export function AcpTeamManagement({
     interruptLock.current = true
     setInterrupting(true)
     setInterruptFeedback(null)
-    const current = () => alive.current && actions.isCurrent(sessionId)
+    const current = () =>
+      alive.current &&
+      actions.isCurrent(sessionId) &&
+      actions.sessionAccessSource(sessionId, 'dshAcp/teamMembers')?.getSnapshot() === true
     let membershipReadSucceeded = false
     try {
       const result = await interruptTeam({
@@ -244,393 +270,162 @@ export function AcpTeamManagement({
     }
   }
   const interruptError = interruptFeedback === 'unavailable' || (interruptFeedback?.failed ?? 0) > 0
-  const groups = Map.groupBy(members, (member) => member.profileId)
+
+  const running = members.some((m) => m.status === 'running' && m.runtimeKnown && interruptAccess.allows(m.sessionId))
+  const reload = () => setRefresh((value) => value + 1)
   return h(
-    Modal,
-    {
-      open: true,
-      title: t('teamManage'),
-      closeLabel: t('teamManageClose'),
-      onClose: closeManagement,
-      // The native catalog behind this Modal also listens for Escape on document.
-      // Its handler must not consume the foreground dialog's key first. Native
-      // menus already handle Escape during document capture and retain priority.
-      onKeyDownCapture: (event) => {
-        if (event.key !== 'Escape') return
-        const composing = composition.current?.guards(event.nativeEvent) ?? event.nativeEvent.isComposing
-        if (event.defaultPrevented || composing || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)
-          return
-        event.preventDefault()
-        event.stopPropagation()
-        if (!event.repeat) closeTopModal(event.currentTarget.ownerDocument)
-      },
-      className: css.dialog ?? '',
-      contentClassName: css.content ?? '',
-      footer: h(
-        'div',
-        { className: css.footer },
-        members.length > 0 || interruptFeedback !== null
-          ? h(
-              'div',
-              { className: css.interrupt },
-              members.length > 0
-                ? h(
-                    Button,
-                    {
-                      variant: 'ghost',
-                      disabled:
-                        interrupting ||
-                        !metadataReady ||
-                        !members.some(
-                          (member) =>
-                            member.status === 'running' &&
-                            member.runtimeKnown &&
-                            interruptAccess.allows(member.sessionId),
-                        ),
-                      title: t('teamInterruptHint'),
-                      onClick: () => void interruptAll(),
-                    },
-                    t(interrupting ? 'teamInterrupting' : 'teamInterruptAll'),
-                  )
-                : null,
-              interruptFeedback !== null
-                ? h(
-                    'p',
-                    { role: interruptError ? 'alert' : 'status', className: interruptError ? css.error : css.hint },
-                    interruptFeedback === 'unavailable'
-                      ? t('teamInterruptFailed')
-                      : teamActionSummary(t, interruptFeedback),
-                  )
-                : null,
-            )
-          : null,
-        h(
-          Button,
-          { variant: 'outline', disabled: metadataLoading, onClick: () => setRefresh((value) => value + 1) },
-          t('teamRefresh'),
-        ),
-        h(Button, { variant: 'outline', onClick: closeManagement }, t('teamManageClose')),
+    'div',
+    { className: css.actions, 'aria-busy': !metadataReady && !error },
+    error && h('button', { type: 'button', className: css.option, onClick: reload }, t('teamManageError')),
+    (running || interrupting) &&
+      h(
+        'button',
+        {
+          type: 'button',
+          className: css.option,
+          disabled: interrupting,
+          onClick: () => {
+            void interruptAll()
+          },
+          title: t('teamInterruptHint'),
+        },
+        t(interrupting ? 'teamInterrupting' : 'teamInterruptAll'),
       ),
-    },
-    h(
-      'div',
-      { 'data-acp-team-panel': '' },
-      metadataLoading ? h('p', { role: 'status', className: css.hint }, t('teamMetadataLoading')) : null,
-      error ? h('p', { role: 'alert', className: css.error }, t('teamManageError')) : null,
-      !metadataLoading && !error && members.length === 0
-        ? h('p', { className: css.hint }, t('teamMembersEmpty'))
+    interruptFeedback &&
+      h(
+        'p',
+        { role: interruptError ? 'alert' : 'status', className: interruptError ? css.error : css.hint },
+        interruptFeedback === 'unavailable' ? t('teamInterruptFailed') : teamActionSummary(t, interruptFeedback),
+      ),
+    members.map((member) =>
+      member.pendingModel && member.model && member.status === 'inactive' && member.modelWritable
+        ? h(RestoreMemberModel, {
+            key: member.sessionId,
+            lead: sessionId,
+            member,
+            t,
+            useSessionAccess,
+            reload,
+            reportFailure,
+            remote: actions.remote,
+            isCurrent: actions.isCurrent,
+            sessionAccessSource: actions.sessionAccessSource,
+          })
         : null,
-      ...[...groups].map(([profileId, grouped]) =>
-        h(ModeGroup, {
-          key: profileId ?? 'unknown',
-          lead: sessionId,
-          profileId,
-          members: grouped,
-          metadataCurrent: metadataReady,
-          t,
-          useSessionAccess,
-          ...actions,
-        }),
-      ),
     ),
   )
 }
 
-function ModeGroup({
-  lead,
-  profileId,
-  members,
-  metadataCurrent,
-  t,
+export function TeamInteractionSetting({
+  sessionId,
   remote,
-  streamFactory,
   isCurrent,
   useSessionAccess,
+  useProjection,
   sessionAccessSource,
-}: {
-  lead: SessionId
-  profileId: string | null
-  members: readonly ManagedMember[]
-  metadataCurrent: boolean
-  t: Copy
+  t,
+}: Pick<AcpTeamManagementActions, 'remote' | 'isCurrent' | 'sessionAccessSource'> & {
+  sessionId: SessionId
   useSessionAccess: GlobalStandardProps['useSessionAccess']
-} & AcpTeamManagementActions): ReactNode {
-  const modeAccess = useSessionActionAccess(
-    sessionAccessSource,
-    [lead, ...members.map((member) => member.sessionId)],
-    'dshAcp/setTeamMemberMode',
-  )
-  const modeAllowed = (id: string): boolean => modeAccess.allows(lead) && modeAccess.allows(id)
-  const [snapshots, setSnapshots] = useState<Record<string, AcpAgentSessionSnapshotView | null>>({})
-  const [menu, setMenu] = useState<string | null>(null)
-  const updateMenu = (value: string | null): void => setMenu(value)
-  const [busy, setBusy] = useState(false)
-  const locked = useRef(false)
-  const alive = useRef(true)
-  const [result, setResult] = useState<Awaited<ReturnType<typeof applyTeamMode>>>()
-  const ids = members.map((member) => member.sessionId).join('|')
+  useProjection: PaneProps['useProjection']
+  t: Copy
+}): ReactNode {
+  const teamEnabled = useProjection('agentTeam', (team) => team?.enabled)
+  const canRead = useSessionAccess(sessionId, 'dshAcp/teamInteraction')
+  const canWrite = useSessionAccess(sessionId, 'dshAcp/setTeamInteraction')
+  const [view, setView] = useState<AcpTeamInteractionView | null>()
+  const [failed, setFailed] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const epoch = useRef(0)
+  const writing = useRef(false)
   useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
-  }, [])
-  useEffect(() => {
-    let disposed = false
-    const streams = ids.split('|').map((id) =>
-      agentSessionStream(
-        remote,
-        streamFactory,
-        id,
-        (snapshot) => {
-          if (!disposed) setSnapshots((old) => ({ ...old, [id]: snapshot }))
-        },
-        () => {
-          if (!disposed)
-            setSnapshots((old) => ({
-              ...old,
-              [id]: old[id] ? { ...old[id], editable: false, modeWritable: false, freshness: 'stale' } : null,
-            }))
-        },
-      ),
+    const revision = ++epoch.current
+    setView(undefined)
+    setFailed(false)
+    setSaving(false)
+    if (!canRead) return
+    void remote.teamInteraction(sessionId).then(
+      (result) => {
+        if (epoch.current !== revision) return
+        if (result.ok) setView(result.value)
+        else setFailed(true)
+      },
+      () => {
+        if (epoch.current === revision) setFailed(true)
+      },
     )
-    streams.forEach((stream) => stream.start())
     return () => {
-      disposed = true
-      streams.forEach((stream) => {
-        void stream.dispose()
-      })
+      epoch.current++
     }
-  }, [ids, remote, streamFactory])
-  const editable = (member: ManagedMember) =>
-    modeAllowed(member.sessionId) &&
-    metadataCurrent &&
-    member.status === 'inactive' &&
-    member.runtimeKnown &&
-    snapshots[member.sessionId]?.profileId === profileId &&
-    snapshots[member.sessionId]?.modeWritable
-  const choices = (member: AcpTeamMemberView) => {
-    const snapshot = snapshots[member.sessionId]
-    return snapshot
-      ? teamModeChoices(snapshot).map((choice) => ({
-          ...choice,
-          current: snapshot.pendingModeId ? snapshot.pendingModeId === choice.id : choice.current,
-        }))
-      : []
-  }
-  const batchChoices = [
-    ...new Map(members.flatMap((member) => choices(member)).map((choice) => [choice.id, choice])).values(),
-  ]
-  const change = async (targets: readonly string[], mode: string): Promise<void> => {
-    if (locked.current || profileId === null || !metadataCurrent) return
-    locked.current = true
-    setBusy(true)
-    updateMenu(null)
-    setResult(undefined)
-    const unwrap = <T>(result: { ok: true; value: T } | { ok: false; error: { message: string } }): T => {
-      if (!result.ok) throw new Error(result.error.message)
-      return result.value
-    }
+  }, [sessionId, remote, canRead, attempt])
+  if (!canRead) return null
+  const save = async (value: AcpTeamInteractionView['interaction']) => {
+    if (
+      !view ||
+      writing.current ||
+      !isCurrent(sessionId) ||
+      sessionAccessSource(sessionId, 'dshAcp/teamInteraction')?.getSnapshot() !== true ||
+      sessionAccessSource(sessionId, 'dshAcp/setTeamInteraction')?.getSnapshot() !== true
+    )
+      return
+    const revision = ++epoch.current
+    writing.current = true
+    setSaving(true)
+    setFailed(false)
     try {
-      const result = await applyTeamMode({
-        targets,
-        profileId,
-        mode,
-        isCurrent: () => alive.current && isCurrent(lead),
-        canWrite: modeAllowed,
-        members: async () => unwrap(await remote.teamMembers(lead)),
-        snapshot: async (id) => unwrap(await remote.agentSessionSnapshot(id)),
-        write: async (id, value) => {
-          const snapshot = unwrap(
-            await remote.setTeamMemberMode(lead, id, value.kind === 'mode' ? value.id : String(value.value)),
-          )
-          if (alive.current) setSnapshots((old) => ({ ...old, [id]: snapshot }))
-        },
-      })
-      if (alive.current) setResult(result)
+      const result = await remote.setTeamInteraction(sessionId, value)
+      if (epoch.current !== revision || !isCurrent(sessionId)) return
+      if (result.ok) setView(result.value)
+      else setFailed(true)
+    } catch {
+      if (epoch.current === revision) setFailed(true)
     } finally {
-      locked.current = false
-      if (alive.current) setBusy(false)
+      writing.current = false
+      if (epoch.current === revision) setSaving(false)
     }
   }
-  const currentLabels = new Set(
-    members.map((member) =>
-      snapshots[member.sessionId]
-        ? teamModeLabel(snapshots[member.sessionId]!, t('teamModeUnknown'))
-        : t('teamModeUnknown'),
-    ),
-  )
-  const batchGroup: AgentControlGroup = {
-    kind: 'mode',
-    id: 'mode',
-    name: t('agentControlMode'),
-    current: currentLabels.size === 1 ? [...currentLabels][0]! : t('agentControlMixed'),
-    choices: batchChoices.map((choice) => ({
-      id: choice.id,
-      label: choice.name,
-      write: choice.write,
-      current: members.every((member) => choices(member).some((item) => item.id === choice.id && item.current)),
-      disabled:
-        busy ||
-        !members.some(
-          (member) => editable(member) && choices(member).some((item) => item.id === choice.id && !item.current),
-        ),
-    })),
-  }
+  const inheritedBackground = view?.interaction === null && view.defaultInteraction === 'team'
+  const hint =
+    inheritedBackground && teamEnabled !== true
+      ? teamEnabled === false
+        ? 'teamBackgroundLeadHint'
+        : 'delegationTeamHint'
+      : 'delegationInputHint'
   return h(
-    'section',
-    { 'data-acp-mode-group': profileId ?? 'unknown' },
-    h(
-      'div',
-      { className: css.groupHeader },
-      h('strong', null, profileId ?? t('teamProfileUnknown')),
-      h(AgentSessionMenu, {
-        groups: [batchGroup],
-        label: t('teamBatchMode'),
+    'div',
+    null,
+    view === undefined && !failed && h('p', { role: 'status', className: css.hint }, t('teamInteractionLoading')),
+    view &&
+      h(DelegationInput, {
         t,
-        open: menu === 'batch',
-        side: 'bottom',
-        align: 'end',
-        disabled: batchChoices.length === 0 || profileId === null || busy,
-        onOpenChange: (value) => updateMenu(value ? 'batch' : null),
-        onSelect: (choice) => {
-          void change(
-            members.map((member) => member.sessionId),
-            choice.write.kind === 'mode' ? choice.write.id : String(choice.write.value),
-          )
-        },
+        value: view.interaction,
+        inherited: view.defaultInteraction,
+        teamEnabled,
+        disabled: !canWrite || saving,
+        onChange: save,
       }),
-    ),
-    h(
-      'div',
-      { className: css.roster },
-      ...members.map((member) => {
-        const snapshot = snapshots[member.sessionId]
-        const modeNotice = snapshot?.pendingModeId
-          ? t('teamModePending', { mode: teamModeLabel({ ...snapshot, pendingModeId: null }, t('teamModeUnknown')) })
-          : null
-        const reported = snapshot?.configOptions?.find(
-          (option) =>
-            normalizeAcpConfigOptionKey(option.id) === 'model' ||
-            normalizeAcpConfigOptionKey(option.category ?? '') === 'model',
-        )
-        const model = member.model ?? (reported?.type === 'select' ? reported.currentValue : null)
-        return h(
-          'article',
-          { key: member.sessionId, className: css.member, 'data-acp-managed-member': member.name },
-          h(
-            'div',
-            { className: css.memberHeader },
-            h(StateDot, {
-              state: member.status === 'running' ? 'ongoing' : 'idle',
-            }),
-            h('span', { className: css.memberName }, member.name),
-            h(
-              'span',
-              { className: css.hint },
-              t(member.runtimeKnown ? `teamStatus${member.status}` : 'teamStatusunknown'),
-            ),
-          ),
-          h(
-            'div',
-            { className: css.settings },
-            h(
-              'div',
-              { className: css.settingRow },
-              h('span', { className: css.settingLabel }, t('teamModelLabel')),
-              h(
-                'div',
-                { className: css.settingValue },
-                h(TeamMemberModelControl, {
-                  lead,
-                  member,
-                  initialModel: model,
-                  sessionReady:
-                    metadataCurrent &&
-                    member.runtimeKnown &&
-                    snapshot != null &&
-                    snapshot.profileId === member.profileId,
-                  remote,
-                  t,
-                  isCurrent,
-                  useSessionAccess,
-                  sessionAccessSource,
-                }),
-              ),
-            ),
-            h(
-              'div',
-              { className: css.settingRow },
-              h('span', { className: css.settingLabel }, t('teamModeLabel')),
-              h(
-                'div',
-                { className: css.settingValue },
-                h(
-                  'div',
-                  { className: css.modeControl },
-                  h(AgentSessionMenu, {
-                    groups: snapshot ? teamSessionMenuGroups(snapshot, t, !busy && editable(member) === true) : [],
-                    ...(!editable(member)
-                      ? {
-                          footer: [
-                            {
-                              type: 'label' as const,
-                              id: 'read-only',
-                              text: t(member.status === 'running' ? 'agentControlRunning' : 'agentControlReadOnly'),
-                            },
-                          ],
-                        }
-                      : {}),
-                    label: snapshot ? agentControlLabel(snapshot, t) : t('teamModeUnknown'),
-                    t,
-                    open: menu === member.sessionId,
-                    side: 'bottom',
-                    align: 'end',
-                    disabled: !snapshot || choices(member).length === 0 || busy,
-                    onOpenChange: (value) => updateMenu(value ? member.sessionId : null),
-                    onSelect: (choice) => {
-                      void change(
-                        [member.sessionId],
-                        choice.write.kind === 'mode' ? choice.write.id : String(choice.write.value),
-                      )
-                    },
-                  }),
-                  h(
-                    'div',
-                    { className: css.settingNotice, 'data-member-mode-notice': '', role: 'status' },
-                    modeNotice ? h('span', { title: modeNotice, 'data-member-pending-mode': '' }, modeNotice) : null,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        )
-      }),
-    ),
-    result
-      ? h(
-          'p',
-          { role: result.failed > 0 ? 'alert' : 'status', className: result.failed > 0 ? css.error : css.hint },
-          teamActionSummary(t, result),
-        )
-      : null,
-    !result || (result.skipped === 0 && result.failed === 0)
-      ? null
-      : h(
-          'details',
-          { className: css.resultDetails },
-          h('summary', null, t('teamResultDetails')),
-          h(
-            'ul',
-            null,
-            ...result.members.map((result) =>
-              h(
-                'li',
-                { key: result.sessionId },
-                `${members.find((member) => member.sessionId === result.sessionId)?.name ?? result.sessionId}: ${t(`teamResult${result.reason}`)}`,
-              ),
-            ),
-          ),
+    view && h('p', { className: css.hint }, t(hint)),
+    failed &&
+      h(
+        'div',
+        { className: css.retry },
+        h('p', { role: 'alert', className: css.error }, t('teamInteractionFailed')),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: css.option,
+            onClick: () => {
+              if (
+                isCurrent(sessionId) &&
+                sessionAccessSource(sessionId, 'dshAcp/teamInteraction')?.getSnapshot() === true
+              )
+                setAttempt((value) => value + 1)
+            },
+          },
+          t('activity.retry'),
         ),
+      ),
   )
 }

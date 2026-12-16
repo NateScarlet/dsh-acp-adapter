@@ -25,6 +25,7 @@ import {
   validateAgentDraft,
 } from './logic.ts'
 import type { AcpProviderHealth, AcpScopeSnapshot, AgentDraft } from './logic.ts'
+import type { ApprovalReviewSelection, ReviewHighRiskAction } from '../../contract/approval-review.ts'
 import { acpProbeConfigKey } from '../../contract/agent-config.ts'
 import type { AcpRemoteLike } from './acp-remote.ts'
 import type { AcpPanelSnapshot, AcpPanelStoreActions, HealthState } from './stores/panel-store.ts'
@@ -117,17 +118,29 @@ export class AcpPanelController {
    *   面板按钮路径）；false/省略 = 只读缓存视图（面板打开路径，不 spawn probe）。
    */
   async refreshHealth(recheck = false): Promise<void> {
-    if (this.health.status === 'loading' || this.health.checkingAgentIds.length > 0) return
-    this.health = {
-      ...this.health,
-      status: 'loading',
-      message: undefined,
-      checkingAgentIds: [],
-      agentErrors: {},
+    if (this.disposed || this.health.status === 'loading' || this.health.checkingAgentIds.length > 0) return
+    // A passive progress read must not lock unrelated cards or replace a newer edit/check.
+    if (!recheck && this.health.status === 'ready' && this.health.rows.some((row) => row.checking))
+      return this.readHealth(false, this.health)
+    const checkingAgentIds = recheck ? Object.keys(this.scopeSnapshot.value?.agents ?? {}).sort() : []
+    this.health = { ...this.health, status: 'loading', message: undefined, checkingAgentIds, agentErrors: {} }
+    this.sink?.healthLoading(checkingAgentIds)
+    try {
+      await this.readHealth(recheck)
+    } finally {
+      this.changedDuringRead.clear()
+      for (const id of this.pendingChecks) {
+        this.pendingChecks.delete(id)
+        void this.refreshAgentHealth(id, 'saved')
+      }
     }
-    this.sink?.healthLoading()
+  }
+
+  private async readHealth(recheck: boolean, following?: HealthState): Promise<void> {
+    const stale = () => this.disposed || (following !== undefined && this.health !== following)
     try {
       const result = await this.remote.health(recheck ? { recheck: true } : undefined)
+      if (stale()) return
       if (!result.ok) {
         this.failHealth(result.error.message)
         return
@@ -146,20 +159,13 @@ export class AcpPanelController {
         fetchedAt,
         message: undefined,
         checkingAgentIds: [],
-        agentErrors: {},
+        agentErrors: following?.agentErrors ?? {},
         ...(hostVersion === undefined ? {} : { hostVersion }),
         ...(result.value?.localReviewUnavailable === true ? { localReviewUnavailable: true } : {}),
       }
       this.sink?.healthReady(this.health)
     } catch (error: unknown) {
-      this.failHealth(errorMessageOf(error))
-    } finally {
-      // A panel-wide read replaces all rows. Check Agents saved during it after it settles.
-      this.changedDuringRead.clear()
-      for (const id of this.pendingChecks) {
-        this.pendingChecks.delete(id)
-        void this.refreshAgentHealth(id)
-      }
+      if (!stale()) this.failHealth(errorMessageOf(error))
     }
   }
 
@@ -169,7 +175,7 @@ export class AcpPanelController {
    * the returned target row is merged, preventing out-of-order concurrent
    * responses from rolling another agent back to an older snapshot.
    */
-  async refreshAgentHealth(agentId: string): Promise<void> {
+  async refreshAgentHealth(agentId: string, source: 'manual' | 'saved' = 'manual'): Promise<void> {
     if (this.disposed || this.health.status === 'loading' || this.activeAgentChecks.has(agentId)) return
     const check = Symbol()
     this.activeAgentChecks.set(agentId, check)
@@ -180,7 +186,11 @@ export class AcpPanelController {
     }
     this.sink?.agentHealthLoading(agentId)
     try {
-      const result = await this.remote.health({ recheck: true, agentId })
+      const result = await this.remote.health({
+        recheck: true,
+        agentId,
+        ...(source === 'saved' && { afterSave: true }),
+      })
       if (this.activeAgentChecks.get(agentId) !== check) return
       if (!result.ok) {
         this.failAgentHealth(agentId, result.error.message)
@@ -234,13 +244,23 @@ export class AcpPanelController {
     // invalidate the catalog, but must not silently select another reviewer.
     if (previous?.openCodeReviewModel !== undefined)
       validation.config.openCodeReviewModel = previous.openCodeReviewModel
+    const { args, nativeFileTools, nativeFileWorkspaces, openCodeProjectTools, ...profile } = validation.config
+    const value = {
+      ...profile,
+      args: [...args],
+      ...(nativeFileTools && { nativeFileTools: [...nativeFileTools] }),
+      ...(nativeFileWorkspaces && { nativeFileWorkspaces: [...nativeFileWorkspaces] }),
+      ...(openCodeProjectTools && {
+        openCodeProjectTools: openCodeProjectTools.map(({ directory, tool }) => ({ directory, tool })),
+      }),
+    }
     const ops: AcpSettingsOp[] =
       editingId !== undefined && editingId !== id
         ? [
             { op: 'unset', path: ['agents', editingId] },
-            { op: 'set', path: ['agents', id], value: { ...validation.config, args: [...validation.config.args] } },
+            { op: 'set', path: ['agents', id], value },
           ]
-        : [{ op: 'set', path: ['agents', id], value: { ...validation.config, args: [...validation.config.args] } }]
+        : [{ op: 'set', path: ['agents', id], value }]
     const failure = await this.mutate(ops)
     if (failure === undefined && !this.disposed) {
       if (editingId !== undefined && editingId !== id) {
@@ -249,7 +269,7 @@ export class AcpPanelController {
       }
       if (editingId !== id || !previous || acpProbeConfigKey(previous) !== acpProbeConfigKey(validation.config)) {
         if (this.health.status === 'loading') this.pendingChecks.add(id)
-        else void this.refreshAgentHealth(id)
+        else void this.refreshAgentHealth(id, 'saved')
       }
     }
     return failure
@@ -270,18 +290,62 @@ export class AcpPanelController {
     return failure
   }
 
+  async setSessionTool(
+    name: 'createAgentSessionTool' | 'handoffHistoryTool',
+    enabled: boolean,
+  ): Promise<string | undefined> {
+    return this.mutate([{ op: 'set', path: [name], value: enabled }])
+  }
+
+  async setDelegationInteraction(
+    value: import('../../contract/delegation.ts').DelegationInteraction,
+  ): Promise<string | undefined> {
+    return this.mutate([{ op: 'set', path: ['delegationInteraction'], value }])
+  }
+
+  async setFollowParentMode(value: boolean): Promise<string | undefined> {
+    return this.mutate([{ op: 'set', path: ['followParentMode'], value }])
+  }
+
+  async setExpandAgentSettings(enabled: boolean): Promise<string | undefined> {
+    return this.mutate([{ op: 'set', path: ['expandAgentSettings'], value: enabled }])
+  }
+
+  async setLegacyAcpPreset(enabled: boolean | undefined): Promise<string | undefined> {
+    const path = ['legacyAcpPreset']
+    return this.mutate([enabled === undefined ? { op: 'unset', path } : { op: 'set', path, value: enabled }])
+  }
+
   async setAiApproval(enabled: boolean): Promise<string | undefined> {
-    return this.mutate([{ op: 'set', path: ['aiApproval'], value: enabled }])
+    return this.mutate(this.approvalToggleOps(enabled))
   }
 
-  async setDevinReviewModel(model: string): Promise<string | undefined> {
-    return this.mutate([{ op: 'set', path: ['devinReviewModel'], value: model }])
+  private approvalToggleOps(enabled: boolean): AcpSettingsOp[] {
+    const current = this.scopeSnapshot.value
+    const ops: AcpSettingsOp[] = [{ op: 'set', path: ['aiApproval'], value: enabled }]
+    if (current?.highRiskAction === undefined && (enabled || current?.aiApproval)) {
+      // Preserve the pre-upgrade human decision when an existing user disables and re-enables review.
+      ops.push({ op: 'set', path: ['highRiskAction'], value: current?.aiApproval ? 'ask' : 'deny' })
+    }
+    return ops
   }
 
-  async setOpenCodeReviewModel(id: string, model: string): Promise<string | undefined> {
-    if (!Object.hasOwn(this.scopeSnapshot.value?.agents ?? {}, id)) throw new TypeError('Unknown OpenCode profile')
-    const path = ['agents', id, 'openCodeReviewModel']
-    return this.mutate([model === '' ? { op: 'unset', path } : { op: 'set', path, value: model }])
+  async setHighRiskAction(action: ReviewHighRiskAction): Promise<string | undefined> {
+    if (!this.scopeSnapshot.value?.aiApproval) return this.refusedMessage()
+    return this.mutate([{ op: 'set', path: ['highRiskAction'], value: action }])
+  }
+
+  async selectReviewModel(selection: ApprovalReviewSelection, enable: boolean): Promise<string | undefined> {
+    const row = this.health.rows.find((item) => item.id === selection.profileId)
+    if (
+      !Object.hasOwn(this.scopeSnapshot.value?.agents ?? {}, selection.profileId) ||
+      row?.reviewIdentity !== selection.identity ||
+      !(row.devinReviewModels ?? row.openCodeReviewModels)?.some((entry) => entry.id === selection.model)
+    )
+      return this.refusedMessage()
+    const operations: AcpSettingsOp[] = [{ op: 'set', path: ['reviewSelection'], value: { ...selection } }]
+    if (enable) operations.push(...this.approvalToggleOps(true))
+    return this.mutate(operations)
   }
 
   /**

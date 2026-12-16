@@ -6,7 +6,7 @@
  */
 
 import type { AcpProcessExit, AcpProcessOptions } from '../../runtime/process/types.ts'
-import type * as acp from '@agentclientprotocol/sdk'
+import type * as acp from '@agentclientprotocol/sdk/unstable'
 
 /**
  * ACP 连接错误的结构化分类。
@@ -80,9 +80,8 @@ export interface AcpClientErrorDetails {
   correlationId?: string | undefined
 }
 
-/** Claude Agent ACP's draft native-subagent lifecycle.  The published ACP SDK
- * does not type these variants yet, but the official adapter emits them only
- * after bilateral capability negotiation. */
+/** Claude AIR's negotiated draft lifecycle uses different events and fields
+ * from ACP v1's standard subagent_update and session_message. */
 export type AcpSubagentSessionUpdate =
   | {
       readonly sessionUpdate: 'subagent_spawned'
@@ -103,7 +102,7 @@ export type AcpSubagentSessionUpdate =
       readonly _meta?: Record<string, unknown> | null
     }
 
-/** ACP notification plus the negotiated draft native-subagent variants. */
+/** ACP notification plus the negotiated draft variants. */
 export type AcpSessionNotification = Omit<acp.SessionNotification, 'update'> & {
   readonly update: acp.SessionNotification['update'] | AcpSubagentSessionUpdate
 }
@@ -144,6 +143,12 @@ export type ElicitationRequestHandler = (
 ) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>
 
 export interface AcpConnectionOptions extends AcpProcessOptions {
+  /** A candidate connection negotiates normally, but may use Host capabilities only after binding commit. */
+  hostOperationsAllowed?: () => boolean
+  /** Opt in after the caller has installed the identified-plan consumer. */
+  enablePlanUpdates?: boolean
+  /** Session runtimes consume cursor updates to identify exact historical fork positions. */
+  enableSessionCursors?: boolean
   /** Enable the private Claude-only draft native-subagent SDK extension. */
   enableClaudeDraftSubagents?: boolean
   /** One-shot host diagnostic when an optional private SDK seam is unavailable. */
@@ -170,48 +175,6 @@ export interface AcpConnectionOptions extends AcpProcessOptions {
   onPermissionRequest?: PermissionRequestHandler
   /** Form/url elicitation handler. If absent, the connection declines fail-closed. */
   onElicitationRequest?: ElicitationRequestHandler
-  /**
-   * Qwen Code private `_qwencode/start_turn` request: the Agent asks before it
-   * starts a turn on its own (background task completion). Absent = the method
-   * is not registered and Qwen falls back to running the turn unannounced.
-   */
-  onQwenTurnStart?: (params: QwenTurnStartParams) => QwenTurnStartResult | Promise<QwenTurnStartResult>
-  /** Qwen Code private `_qwencode/end_turn` notification closing such a turn. */
-  onQwenTurnEnd?: (params: QwenTurnEndParams) => void
-  /** Full active-work snapshots, only after Qwen explicitly negotiates session coverage. */
-  onQwenActiveWork?: (snapshot: QwenActiveWorkSnapshot) => void
-}
-
-/** Qwen v1 channel snapshot. Every session/hold must validate before it is consumed. */
-export interface QwenActiveWorkSnapshot {
-  readonly v: 1
-  readonly seq: number
-  readonly sessions: readonly {
-    readonly sessionId: string
-    /** Qwen execution owner released this turn; it does not encode a successful outcome. */
-    readonly finishedBackgroundTurnId?: string
-    readonly holds: readonly { readonly category: string; readonly id: string }[]
-  }[]
-}
-
-/** `_qwencode/start_turn` params (Qwen Code >= 0.25, background notification turns). */
-export interface QwenTurnStartParams {
-  readonly sessionId: string
-  readonly source: string
-  readonly turnId: string
-  readonly taskId?: string
-  readonly kind?: string
-  readonly toolUseId?: string
-  readonly label?: string
-}
-export interface QwenTurnStartResult {
-  readonly accepted: boolean
-}
-export interface QwenTurnEndParams {
-  readonly sessionId: string
-  readonly turnId: string
-  readonly reason?: string
-  readonly source?: string
 }
 
 /** Protocol-side structural face for the per-connection terminal host. */

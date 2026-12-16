@@ -120,6 +120,7 @@ export function activitiesForNotification(
             toolKind: detail.kind,
             toolName: detail.name,
             ...(toolSource === undefined ? {} : { toolSource }),
+            ...(toolCall?.hostProgramCalls && { hostProgramCalls: toolCall.hostProgramCalls }),
             ...(hostControlOutcome === undefined ? {} : { hostControlOutcome }),
             rawInput: detail.rawInput,
             rawOutput: detail.rawOutput,
@@ -139,9 +140,9 @@ export function activitiesForNotification(
     }
     return result
   }
-  if (type === 'plan' || type === 'plan_update') {
-    const entries = type === 'plan' && Array.isArray(update.entries) ? update.entries : undefined
-    const plan = type === 'plan_update' ? update.plan : entries
+  if (type === 'plan_update' || type === 'plan_removed') return [] // Owned by the session-scoped plan reducer.
+  if (type === 'plan') {
+    const plan = Array.isArray(update.entries) ? update.entries : undefined
     const planId =
       isPlainRecord(update._meta) && typeof update._meta.activityId === 'string' ? update._meta.activityId : 'session'
     const display = activityPresentation(plan, 'plan')
@@ -154,19 +155,6 @@ export function activitiesForNotification(
         presentation: 'Agent plan',
         rawDetail: activityRawDetail(plan),
         ...(display === undefined ? {} : { display }),
-      },
-    ]
-  }
-  if (type === 'plan_removed') {
-    const planId = typeof update.planId === 'string' ? update.planId : 'session'
-    return [
-      {
-        activityId: `plan:${planId}`,
-        kind: 'plan',
-        status: 'completed',
-        presentation: 'Agent plan',
-        display: { plan: [] },
-        rawDetail: activityRawDetail(update),
       },
     ]
   }
@@ -201,6 +189,7 @@ export function activitiesForNotification(
       },
     ]
   if (
+    type === 'cursor_update' ||
     type === 'agent_message_chunk' ||
     type === 'agent_thought_chunk' ||
     type === 'user_message_chunk' ||
@@ -244,7 +233,14 @@ function toolActivityRawDetail(
   detail: Record<string, unknown>,
   delegations: readonly ExternalDelegationLiveFact[],
 ): string {
-  if (delegations.length === 0) return activityRawDetail(detail)
+  if (delegations.length === 0) {
+    const raw = activityRawDetail(detail)
+    if (raw.length <= ACP_ACTIVITY_RAW_MAX || !detail.hostProgramCalls) return raw
+    // Clipping the serialized JSON would also discard every settled subcall.
+    const compact = { toolName: 'run_code', hostProgramCalls: detail.hostProgramCalls, detailsOmitted: true }
+    const withInput = activityRawDetail({ ...compact, rawInput: detail.rawInput })
+    return withInput.length <= ACP_ACTIVITY_RAW_MAX ? withInput : activityRawDetail(compact)
+  }
   const externalDelegationDetails = compactExternalDelegationDetails(delegations)
   const rawDetail = activityRawDetail({ ...detail, externalDelegations: externalDelegationDetails })
   if (rawDetail.length <= ACP_ACTIVITY_RAW_MAX) return rawDetail

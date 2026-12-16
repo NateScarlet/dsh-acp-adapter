@@ -9,19 +9,70 @@ import { it, expect, vi } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchAdapterWorld, root } from './scaffold.ts'
 import { expectCatalogMenuFits } from './catalog-menu.helpers.ts'
-import { backToPluginList, openAcpPluginDetail, openNativeSettings } from './plugin-panel.helpers.ts'
+import { backToPluginList, manageAgent, openAcpPluginDetail, openNativeSettings } from './plugin-panel.helpers.ts'
+
+it('focuses the invalid executable and explains where to put arguments in both narrow-screen locales', async () => {
+  const host = await launchAdapterWorld()
+  let browser: TestBrowser | undefined
+  try {
+    browser = await launchBrowser({ headless: true, channel: process.env.DSH_E2E_BROWSER_CHANNEL })
+    const page = await newEnglishPage(browser)
+    await page.goto(host.authenticatedUrl)
+    await connectFreshWorkspace(page, host.workspaceCwd)
+    const detail = await openAcpPluginDetail(page)
+    await page.setViewportSize({ width: 390, height: 844 })
+    for (const [locale, add, settings, save, cancel, error] of [
+      ['en', 'Add Agent', 'Connection settings', 'Save', 'Cancel', 'Enter each argument on its own line in Arguments.'],
+      ['zh', '添加 Agent', '连接设置', '保存', '取消', '在“启动参数”中每行填写一个参数。'],
+    ] as const) {
+      await host.ctx.settings.replace('locale', { preference: locale })
+      await detail.getByRole('button', { name: add, exact: true }).click()
+      await page
+        .getByRole('menuitem', { name: /^Codex/ })
+        .first()
+        .click()
+      const advanced = detail.getByRole('button', { name: settings, exact: true })
+      const executable = detail.locator('#dsh-acp-new-command')
+      await advanced.click()
+      await executable.fill('my-agent --acp')
+      await advanced.click()
+      await detail.getByRole('button', { name: save, exact: true }).click()
+      await expect.poll(() => executable.evaluate((node) => node === document.activeElement)).toBe(true)
+      expect(await advanced.getAttribute('aria-expanded')).toBe('true')
+      expect(await executable.getAttribute('aria-invalid')).toBe('true')
+      const description = required(await executable.getAttribute('aria-describedby'))
+      expect(await detail.locator(`[id="${description}"]`).innerText()).toContain(error)
+      const box = required(await executable.boundingBox())
+      expect(box.y).toBeGreaterThanOrEqual(0)
+      expect(box.y + box.height).toBeLessThanOrEqual(844)
+      if (process.env.DSH_E2E_SCREENSHOTS) {
+        mkdirSync(process.env.DSH_E2E_SCREENSHOTS, { recursive: true })
+        await page.screenshot({
+          path: join(process.env.DSH_E2E_SCREENSHOTS, `command-error-390-${locale}.png`),
+          animations: 'disabled',
+        })
+      }
+      await executable.fill('/opt/My Agent/bin/agent')
+      await expect.poll(() => executable.getAttribute('aria-invalid')).toBe(null)
+      await detail.getByRole('button', { name: cancel, exact: true }).click()
+    }
+  } finally {
+    await browser?.close()
+    await host.close()
+  }
+})
 
 it('adds catalog presets, preserves edited defaults, and runs a generic Agent through native UI', async () => {
   const host = await launchAdapterWorld()
   let browser!: TestBrowser
   try {
-    for (const [language, path, heading] of [
-      ['en-US', 'docs/plugin-detail.en.md', 'Get started'],
-      ['zh-CN', 'docs/plugin-detail.md', '开始使用'],
+    for (const [language, path, help] of [
+      ['en-US', 'docs/plugin-detail.en.md', 'Connect an Agent'],
+      ['zh-CN', 'docs/plugin-detail.md', '连接 Agent'],
     ] as const) {
       const document = await host.ctx.pluginManager.readBundleDetail('@zaimokuza/dsh-acp-adapter', language)
       expect(document).toMatchObject({ status: 'found', origin: 'locale', path })
-      if (document.status === 'found') expect(document.markdown).toContain(`## ${heading}\n`)
+      if (document.status === 'found') expect(document.markdown).toContain(`[${help}](`)
     }
     browser = await launchBrowser({ headless: true, channel: process.env.DSH_E2E_BROWSER_CHANNEL })
     const page = await newEnglishPage(browser)
@@ -33,8 +84,10 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     const health = vi.spyOn(host.ctx.get('dshAcp') as AcpRemoteService, 'health')
     // The Host also discovers models in the background. Count only checks requested by the panel.
     const checkedAgents = () => health.mock.calls.flatMap(([request]) => (request?.recheck ? [request.agentId] : []))
-    await detail.getByRole('heading', { name: 'Get started', exact: true }).waitFor()
-    expect(await detail.getByRole('heading', { name: '开始使用', exact: true }).count()).toBe(0)
+    await detail.getByRole('link', { name: 'Connect an Agent', exact: true }).waitFor()
+    await detail
+      .getByText('Install the Agent CLI on the computer running DSH and sign in if required.', { exact: true })
+      .waitFor()
     const addButton = detail.getByRole('button', { name: 'Add Agent', exact: true })
     await page.setViewportSize({ width: 390, height: 844 })
     await page.locator('[data-sidebar-collapsed="true"]').waitFor()
@@ -47,22 +100,31 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     await page.setViewportSize({ width: 1680, height: 1000 })
     await addButton.click()
     const menu = page.getByRole('menu')
-    await menu.getByText('Verified adapters · 6', { exact: true }).waitFor()
+    const testedNames = ['Devin', 'Codebuddy Code', 'Codex', 'Claude Agent', 'Google Antigravity', 'OpenCode']
+    const verifiedHeading = `Verified adapters · ${testedNames.length}`
+    await menu.getByText(verifiedHeading, { exact: true }).waitFor()
     await menu.getByText(/^Catalog entries · Unverified ·/).waitFor()
     expect(await detail.getByRole('textbox').count()).toBe(0)
     expect(await menu.getByRole('textbox').count()).toBe(0)
+    const search = page.getByRole('searchbox', { name: 'Search names or commands' })
+    await expect.poll(() => search.evaluate((el) => el === document.activeElement)).toBe(true)
+    await expectCatalogMenuFits(menu)
+    await search.fill('  AgY  ')
+    await expect
+      .poll(() => menu.getByRole('menuitem').allTextContents())
+      .toEqual(['Google Antigravity', 'Add manually'])
+    await expectCatalogMenuFits(menu)
+    await search.fill('no-such-cli')
+    await page.getByText('No matches. You can add an Agent manually.').waitFor()
+    await expectCatalogMenuFits(menu)
+    await page.getByRole('button', { name: 'Clear search', exact: true }).click()
+    await menu.getByText(verifiedHeading, { exact: true }).waitFor()
     const items = await menu.getByRole('menuitem').allTextContents()
-    expect(items.slice(0, 6).map((text) => text.split(' · ')[0])).toEqual([
-      'Devin',
-      'Codebuddy Code',
-      'Codex',
-      'Claude Agent',
-      'Google Antigravity',
-      'Qwen Code',
-    ])
+    expect(items.slice(0, testedNames.length).map((text) => text.split(' · ')[0])).toEqual(testedNames)
     const menuText = await menu.innerText()
-    expect(menuText.indexOf('Qwen Code')).toBeGreaterThan(menuText.indexOf('Verified adapters · 6'))
-    expect(menuText.indexOf('Qwen Code')).toBeLessThan(menuText.indexOf('Catalog entries · Unverified ·'))
+    expect(menuText.indexOf('OpenCode')).toBeGreaterThan(menuText.indexOf(verifiedHeading))
+    expect(menuText.indexOf('OpenCode')).toBeLessThan(menuText.indexOf('Catalog entries · Unverified ·'))
+    expect(menuText.indexOf('Qwen Code')).toBeGreaterThan(menuText.indexOf('Catalog entries · Unverified ·'))
     await menu.getByRole('menuitem', { name: 'Google Antigravity', exact: true }).waitFor()
     expect(items.some((text) => /^Kimi(?: CLI| Code)?(?: ·| \(Legacy\))/.test(text))).toBe(false)
     const evidence = join(root, '.local/rc1-catalog-menu')
@@ -71,16 +133,23 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     // A clipped CSS anchor hides the native portal even if its footer still holds focus.
     await menu.getByRole('menuitem').last().focus()
     const trigger = required(await addButton.boundingBox(), 'open catalog trigger')
+    await page.screenshot({
+      path: join(evidence, 'catalog-verified.png'),
+      clip: { x: trigger.x - 8, y: trigger.y - 8, width: trigger.width + 16, height: Math.min(478, 1000 - trigger.y) },
+      animations: 'disabled',
+    })
     await page.setViewportSize({ width: 1680, height: Math.floor(trigger.y) - 1 })
     await menu.waitFor({ state: 'detached' })
     expect(await addButton.getAttribute('aria-expanded')).toBe('false')
     expect(await addButton.evaluate((node) => node === document.activeElement)).toBe(true)
-    await page.keyboard.press('Tab')
+    expect(await detail.getByText('AI approval off', { exact: true }).count()).toBe(1)
+    await page.keyboard.press('Shift+Tab')
+    expect(await addButton.evaluate((node) => node === document.activeElement)).toBe(false)
     expect(
-      await detail
-        .getByRole('switch', { name: 'AI approval', exact: true })
-        .evaluate((node) => node === document.activeElement),
+      await page.locator(':focus').evaluate((node) => node.matches('a[href], button:enabled, [tabindex="0"]')),
     ).toBe(true)
+    await page.keyboard.press('Tab')
+    expect(await addButton.evaluate((node) => node === document.activeElement)).toBe(true)
     expect(await detail.getByRole('textbox').count()).toBe(0)
     for (const viewport of [
       { width: 1680, height: 1000 },
@@ -147,7 +216,12 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
       await detail.getByRole('button', { name: 'Add Agent', exact: true }).click()
       await page.getByRole('menuitem', { name }).click()
     }
-    await select(/^Claude Agent ·/)
+    await addButton.click()
+    expect(await search.inputValue()).toBe('')
+    await search.fill('claude-agent-acp')
+    await search.press('Enter')
+    await detail.getByLabel('Display name', { exact: true }).waitFor()
+    expect(await addButton.count()).toBe(0)
     await detail.getByRole('button', { name: 'Connection settings', exact: true }).click()
     expect(await detail.getByLabel('Executable', { exact: true }).inputValue()).toBe('claude-agent-acp')
     const guide = detail.getByRole('link', { name: 'View installation guide', exact: true })
@@ -232,7 +306,10 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
       .fill(`HOME=${host.workspaceCwd}\nFAST_AGENT_MODEL=my-choice\nMOCK_SCENARIO=regression`)
     await detail.getByRole('button', { name: 'Save', exact: true }).click()
     await page.getByRole('alert').filter({ hasText: 'Saved' }).waitFor()
-    await detail.locator('[data-dsh-acp-agent="my-fast"]').getByText('Check passed', { exact: true }).waitFor()
+    await detail
+      .locator('[data-dsh-acp-agent="my-fast"]')
+      .getByText('Connection check passed', { exact: true })
+      .waitFor()
     expect(checkedAgents()).toEqual(['my-fast'])
     const saved = (
       host.ctx.settings.describe().find((row) => row.ns === 'dsh-acp-adapter')?.value as {
@@ -242,7 +319,7 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     expect(saved.runtime).toBeUndefined()
     expect(saved.catalogId).toBe('fast-agent')
     expect(saved.env.FAST_AGENT_MODEL).toBe('my-choice')
-    await detail.getByRole('button', { name: 'Edit', exact: true }).click()
+    await manageAgent(detail, 'Edit')
     expect(await detail.getByLabel('Environment', { exact: true }).count()).toBe(0)
     await detail.getByRole('button', { name: /^Environment variables(?: \(\d+\))?$/ }).click()
     expect(await detail.getByLabel('Environment', { exact: true }).inputValue()).toContain('FAST_AGENT_MODEL=my-choice')
@@ -257,13 +334,15 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     await page.getByRole('menuitem', { name: '中文', exact: true }).click()
     await page.getByRole('button', { name: '关闭', exact: true }).click()
     detail = await openAcpPluginDetail(page, 'zh')
-    await detail.getByRole('heading', { name: '开始使用', exact: true }).waitFor()
-    expect(await detail.getByRole('heading', { name: 'Get started', exact: true }).count()).toBe(0)
+    await detail.getByRole('link', { name: '连接 Agent', exact: true }).waitFor()
+    expect(await detail.getByText('在运行 DSH 的电脑上安装 Agent CLI，按需登录。', { exact: true }).count()).toBe(0)
     await detail.getByRole('button', { name: '添加 Agent', exact: true }).click()
-    await page.getByRole('menu').getByText('已验证适配 · 6', { exact: true }).waitFor()
+    const chineseVerifiedHeading = `已验证适配 · ${testedNames.length}`
+    await page.getByRole('menu').getByText(chineseVerifiedHeading, { exact: true }).waitFor()
     const chineseMenuText = await page.getByRole('menu').innerText()
-    expect(chineseMenuText.indexOf('Qwen Code')).toBeGreaterThan(chineseMenuText.indexOf('已验证适配 · 6'))
-    expect(chineseMenuText.indexOf('Qwen Code')).toBeLessThan(chineseMenuText.indexOf('目录收录 · 未验证 ·'))
+    expect(chineseMenuText.indexOf('OpenCode')).toBeGreaterThan(chineseMenuText.indexOf(chineseVerifiedHeading))
+    expect(chineseMenuText.indexOf('OpenCode')).toBeLessThan(chineseMenuText.indexOf('目录收录 · 未验证 ·'))
+    expect(chineseMenuText.indexOf('Qwen Code')).toBeGreaterThan(chineseMenuText.indexOf('目录收录 · 未验证 ·'))
     await page
       .getByRole('menu')
       .getByText(/^目录收录 · 未验证 ·/)
@@ -287,6 +366,9 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     await detail.getByRole('button', { name: '保存', exact: true }).click()
     const launchError = detail.getByRole('alert').filter({ hasText: cacheKey })
     await launchError.waitFor()
+    await detail.getByRole('button', { name: '修改命令', exact: true }).click()
+    expect(await detail.getByLabel('可执行命令', { exact: true }).inputValue()).toBe(longCommand)
+    await detail.getByRole('button', { name: '取消', exact: true }).click()
     expect(await launchError.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
     await page.setViewportSize({ width: 1680, height: 1000 })
     await detail.getByRole('button', { name: '添加 Agent', exact: true }).click()
@@ -320,17 +402,17 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
     expect(checkedAgents()).toEqual(['my-fast', 'antigravity-acp', 'manual-agent'])
     writeFileSync(authFile, 'authenticated')
     await manual.getByRole('button', { name: '重新检查', exact: true }).click()
-    await manual.getByText('检查通过', { exact: true }).waitFor()
+    await manual.getByText('连接检查通过', { exact: true }).waitFor()
     expect(checkedAgents()).toEqual(['my-fast', 'antigravity-acp', 'manual-agent', 'manual-agent'])
     const signedOut = join(host.workspaceCwd, 'replacement-login-state')
     writeFileSync(signedOut, 'signed-out')
-    await manual.getByRole('button', { name: '编辑', exact: true }).click()
+    await manageAgent(manual, '编辑')
     await detail.getByRole('button', { name: /^环境变量(?:（\d+）)?$/ }).click()
     const env = detail.getByLabel('环境变量', { exact: true })
     await env.fill((await env.inputValue()).replace(authFile, signedOut))
     await detail.getByRole('button', { name: '保存', exact: true }).click()
     await manual.getByText('上次检查未通过', { exact: true }).waitFor()
-    expect(await manual.getByText('检查通过', { exact: true }).count()).toBe(0)
+    expect(await manual.getByText('连接检查通过', { exact: true }).count()).toBe(0)
     expect(checkedAgents()).toEqual(['my-fast', 'antigravity-acp', 'manual-agent', 'manual-agent', 'manual-agent'])
     await backToPluginList(detail, 'zh')
     const currentSettings = await openNativeSettings(page, 'zh')
@@ -357,12 +439,31 @@ it('adds catalog presets, preserves edited defaults, and runs a generic Agent th
       ).data.reason.kind,
     ).toBe('completed')
     detail = await openAcpPluginDetail(page)
-    await detail.getByRole('heading', { name: 'Get started', exact: true }).waitFor()
-    expect(await detail.getByRole('heading', { name: '开始使用', exact: true }).count()).toBe(0)
+    await detail.getByRole('link', { name: 'Connect an Agent', exact: true }).waitFor()
+    expect(
+      await detail
+        .getByText('Install the Agent CLI on the computer running DSH and sign in if required.', { exact: true })
+        .count(),
+    ).toBe(0)
     const profile = page.locator('[data-dsh-acp-agent="my-fast"]')
-    await profile.getByRole('button', { name: 'Delete', exact: true }).first().click()
-    await profile.getByText(/^Delete Agent ".+"\? It will no longer be available in the model menu\.$/).waitFor()
-    await profile.getByRole('button', { name: 'Delete', exact: true }).last().click()
+    await manageAgent(profile, 'Delete')
+    await profile
+      .getByText(/^Delete Agent ".+"\? It will be removed from the model menu\. Chat history is kept\.$/)
+      .waitFor()
+    expect(
+      await profile
+        .getByRole('button', { name: 'Cancel', exact: true })
+        .evaluate((button) => button === button.ownerDocument.activeElement),
+    ).toBe(true)
+    await page.keyboard.press('Escape')
+    expect(
+      await profile
+        .getByRole('button', { name: /^Manage / })
+        .evaluate((button) => button === button.ownerDocument.activeElement),
+    ).toBe(true)
+    await page.keyboard.press('Enter')
+    await page.getByRole('menuitem', { name: 'Delete', exact: true }).press('Enter')
+    await profile.getByRole('button', { name: 'Confirm deletion', exact: true }).click()
     await page.getByRole('alert').filter({ hasText: 'Deleted' }).waitFor()
     await backToPluginList(detail)
     await page.getByRole('alert').filter({ hasText: 'Deleted' }).waitFor()

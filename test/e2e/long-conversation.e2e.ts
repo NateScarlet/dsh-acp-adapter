@@ -1,14 +1,12 @@
-import * as PtcExecutorPlugin from '@deepseek-ai/dsh-tool-executor-ptc'
-import * as NativeExecutorPlugin from '@deepseek-ai/dsh-tool-executor-native'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { CDPSession, Page } from 'playwright'
+import type { CDPSession, Locator, Page } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { LlmAdapter, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
+import { connectFreshWorkspace, requireBuilt, writeComposerDraft } from '#host-support'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import type { TestBrowser } from './browser.ts'
 import { launchAdapterWorld, root } from './scaffold.ts'
@@ -29,10 +27,19 @@ declare global {
   }
 }
 
+// The runtime recognizes inspection and image values by class identity. Mount the same
+// registry modules the native preset uses, from the scaffold's running installation.
+const PtcRegistry = requireBuilt(
+  '@deepseek-ai/dsh-tool-registry-ptc',
+) as typeof import('@deepseek-ai/dsh-tool-registry-ptc')
+const NativeRegistry = requireBuilt(
+  '@deepseek-ai/dsh-tool-registry-native',
+) as typeof import('@deepseek-ai/dsh-tool-registry-native')
+
 const DEBUG_TURNS = 12
 const LONG_MODE = process.env.DSH_E2E_LONG_FLOW === '1'
 const TURN_COUNT = LONG_MODE ? LONG_CONVERSATION_TURNS : DEBUG_TURNS
-const EVIDENCE = join(root, '.local/long-flow-comparison-2026-10-03')
+const EVIDENCE = process.env.DSH_E2E_LONG_FLOW_EVIDENCE ?? join(root, '.local/long-flow-comparison-2026-10-03')
 const MOCK_LOG = join(EVIDENCE, 'acp-agent.log')
 const NATIVE_RELEASE = join(EVIDENCE, 'native-control-release-last')
 const ACP_RELEASE = join(EVIDENCE, 'acp-devin-release-last')
@@ -104,6 +111,13 @@ function latestUserText(
       .map((block) => block.text ?? '')
       .join('\n') ?? ''
   )
+}
+
+async function enterLongPrompt(page: Page, composer: Locator, text: string): Promise<void> {
+  await writeComposerDraft(page, composer, '')
+  await composer.press('End')
+  await page.keyboard.insertText(text)
+  await expect.poll(() => composer.innerText(), { timeout: 15_000 }).toBe(text)
 }
 
 async function waitForRelease(path: string): Promise<void> {
@@ -190,7 +204,7 @@ function toolArgs(kind: LongTurnKind, workspaceFile = LONG_FLOW_FILE) {
   if (kind === 'present') return { files: [{ path: LONG_FLOW_DELIVERY, description: 'Long conversation artifact' }] }
   if (kind === 'run-code')
     return {
-      code: `await tools.read({"file_path": "${workspaceFile}"})\nreturn await tools.edit({"file_path": "${workspaceFile}", "old_string": "LONG_FLOW_007_EDITED", "new_string": "LONG_FLOW_008_PTC_EDITED"})`,
+      code: `await tools.read({"file_path": "${workspaceFile}"})\ninspect(await tools.edit({"file_path": "${workspaceFile}", "old_string": "LONG_FLOW_007_EDITED", "new_string": "LONG_FLOW_008_PTC_EDITED"}))`,
       description: 'Read the fixture and make the requested single edit',
     }
   return { marker: 'LONG_FLOW_005' }
@@ -296,7 +310,7 @@ describe('long conversation native renderer comparison', () => {
     mkdirSync(EVIDENCE, { recursive: true })
     host = await startupPhase(
       'host launch',
-      () => launchAdapterWorld({ renderProbe: true, toolExecutor: 'native' }),
+      () => launchAdapterWorld({ renderProbe: true }),
       (lateHost) => lateHost.close(),
     )
     await startupPhase('ACP settings', () =>
@@ -533,6 +547,7 @@ describe('long conversation native renderer comparison', () => {
     const renderDuringTail: RunEvidence['renderDuringTail'] = {}
     const tailStreamingBaseline: Record<string, { mounted: boolean; count: number }> = {}
     let recentHistoryKey: string | undefined
+    let verifyProgramRow: ((tag: string) => Promise<void>) | undefined
     const toolKinds: RunEvidence['toolKinds'] = {}
     const limitations: string[] = []
     const performanceBaseline: RunEvidence['performanceBaseline'] = await (async () => {
@@ -574,6 +589,7 @@ describe('long conversation native renderer comparison', () => {
     }
 
     for (let index = 1; index <= turnCount; index++) {
+      const turnEventOffset = allEvents.length
       reportPhase(index, 'draft')
       const spec = longTurnSpec(index, turnCount)
       if (spec.kind === 'run-code') {
@@ -583,20 +599,19 @@ describe('long conversation native renderer comparison', () => {
         // replaces native tools, then the same session resumes native calls.
         await releaseNativeExecutor?.()
         releaseNativeExecutor = undefined
-        const executorOwner = await agent.ctx.plugin(PtcExecutorPlugin, {})
+        const registryOwner = await agent.ctx.plugin(PtcRegistry, {})
         releaseToolPresentation = async () => {
-          await executorOwner.dispose()
+          await registryOwner.dispose()
           // Alpha.2 intentionally keeps an unloaded selection unavailable.
           // Restore a real native owner instead of falling through to an ancestor.
-          const nativeOwner = await agent.ctx.plugin(NativeExecutorPlugin)
+          const nativeOwner = await agent.ctx.plugin(NativeRegistry)
           releaseNativeExecutor = nativeOwner.dispose
         }
       }
       const prompt = `E2E_LONG_CONVERSATION turn=${index} total=${turnCount} kind=${spec.kind} ${spec.marker}; preserve earlier requirements and summarize this step.`
       const composer = conversation.locator('[data-composer-input][contenteditable="true"]')
       await composer.waitFor({ state: 'visible' })
-      await writeComposerDraft(page, composer, prompt)
-      await expect.poll(() => composer.innerText(), { timeout: 15_000 }).toBe(prompt)
+      await enterLongPrompt(page, composer, prompt)
       const sendButton = conversation.getByRole('button', { name: /^(Send message|发送消息)$/ })
       await expect.poll(() => sendButton.isEnabled(), { timeout: 15_000 }).toBe(true)
       const settled = observeTurnEnd(host, sessionId, 30_000)
@@ -779,26 +794,22 @@ describe('long conversation native renderer comparison', () => {
         }
         if (spec.kind === 'run-code') expect(presentedTools).toEqual(['run_code'])
         else expect(presentedTools).not.toContain('run_code')
-        const turnToggle = page.locator(`[data-turn-process="${index}"]`)
-        if ((await turnToggle.count()) > 0 && (await turnToggle.getAttribute('aria-expanded')) === 'false') {
-          await turnToggle.click()
-          await expect.poll(() => turnToggle.getAttribute('aria-expanded')).toBe('true')
-        }
-        const row = page.locator(`[data-chat-call-id$="${callId}"]`)
-        if ((await row.count()) === 0) {
-          const ids = await page
-            .locator('[data-chat-call-id]')
-            .evaluateAll((elements) => elements.map((element) => (element as HTMLElement).dataset.chatCallId))
-          throw new Error(
-            `${provider} did not render a row keyed to tool id ${callId} at turn ${index}; rendered ids: ${JSON.stringify(ids)}`,
-          )
-        }
+        const row = conversation.locator(`[data-chat-call-id$="${callId}"]`)
+        const turnToggle = conversation.locator(`[data-turn-process="${index}"]`)
         const process = row.locator('xpath=ancestor::*[@data-step-process][1]')
         const processToggle = process.locator(':scope > div > button').first()
-        if ((await processToggle.count()) > 0 && (await processToggle.getAttribute('aria-expanded')) === 'false') {
-          await processToggle.click()
-          await expect.poll(() => processToggle.getAttribute('aria-expanded')).toBe('true')
+        const revealTool = async () => {
+          // After reload the reply can precede its activity window. Only inspect
+          // the optional disclosures once this exact call has been mounted.
+          await row.waitFor({ state: 'attached' })
+          for (const toggle of [turnToggle, processToggle]) {
+            if ((await toggle.count()) === 0 || (await toggle.getAttribute('aria-expanded')) !== 'false') continue
+            await toggle.click()
+            await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('true')
+          }
+          await row.waitFor({ state: 'visible' })
         }
+        await revealTool()
         const visible = await row.isVisible()
         toolKinds[spec.kind] = {
           visible,
@@ -813,9 +824,52 @@ describe('long conversation native renderer comparison', () => {
           expect(readFileSync(join(workspace, LONG_FLOW_FILE), 'utf8')).toContain('LONG_FLOW_SEED')
         if (spec.kind === 'edit')
           expect(readFileSync(join(workspace, LONG_FLOW_FILE), 'utf8')).toContain('LONG_FLOW_007_EDITED')
+        if (provider === acpProvider && (spec.kind === 'edit' || spec.kind === 'run-code')) {
+          const changes = allEvents
+            .slice(turnEventOffset)
+            .filter((event) => String(event.type) === 'plugin:dsh-acp-adapter/tool-files')
+          expect(changes.map((event) => event.data)).toEqual([{ turn: index, files: [LONG_FLOW_FILE] }])
+          expect(changes[0]?.ignorable).toBe(true)
+          expect(callEvents).toHaveLength(0)
+          expect(resultEvents).toHaveLength(0)
+        }
         if (spec.kind === 'run-code') {
           const bytes = readFileSync(join(workspace, LONG_FLOW_FILE), 'utf8')
           expect(bytes).toContain('LONG_FLOW_008_PTC_EDITED')
+          const children = allEvents.slice(turnEventOffset).filter((event) => event.type === 'tool/ptc-dispatch')
+          expect(children.map((event) => event.data.name)).toEqual(['read', 'edit'])
+          expect(new Set(children.map((event) => event.data.rootCallId)).size).toBe(1)
+          verifyProgramRow = async (tag) => {
+            await revealTool()
+            const header = row.locator('[data-program-call] [data-disclosure-row]').first()
+            await expect.poll(() => header.textContent()).toContain('×2')
+            const expand = (await header.getAttribute('aria-expanded')) === 'false'
+            if (expand) await header.click()
+            const ids = () =>
+              row
+                .locator('[data-subcalls] [data-chat-call-id]')
+                .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-chat-call-id')))
+            await expect.poll(ids).toEqual(children.map((event) => event.data.subCallId))
+            const labels = () => row.locator('[data-subcalls] [data-chat-call-id]').allTextContents()
+            await expect.poll(labels).toEqual(children.map(() => expect.stringContaining(LONG_FLOW_FILE)))
+            const summaries = page.locator('[data-acp-tool-files]')
+            if (provider === acpProvider) {
+              await expect
+                .poll(() =>
+                  summaries.evaluateAll((nodes) =>
+                    nodes.map((node) => [node.getAttribute('data-acp-tool-files'), node.textContent]),
+                  ),
+                )
+                .toEqual(['7', '8'].map((turn) => [turn, expect.stringContaining(LONG_FLOW_FILE)]))
+            } else {
+              expect(await summaries.count()).toBe(0)
+            }
+            await row.scrollIntoViewIfNeeded()
+            await capture(tag)
+            if (expand) await header.click()
+            expect(await row.count()).toBe(1)
+          }
+          await verifyProgramRow('ptc-expanded')
         }
       }
 
@@ -864,10 +918,6 @@ describe('long conversation native renderer comparison', () => {
       limitations.push(
         'Native run_code executed without a tool/ptc-dispatch or tool/ptc-dispatch-start Session event; PTC subcall visibility remains a Host-side gap.',
       )
-    if (provider === acpProvider && toolKinds['run-code']?.visible === true)
-      limitations.push(
-        'ACP run_code returned through the real MCP bridge, but nested tool/ptc-dispatch Session events are unavailable on this ACP activity path.',
-      )
     if (
       provider === acpProvider &&
       !sessionEvents.some((event) => event.type === 'tool/call' || event.type === 'tool/result')
@@ -880,7 +930,7 @@ describe('long conversation native renderer comparison', () => {
       !sessionEvents.some((event) => String(event.type) === 'workspace/changes')
     )
       limitations.push(
-        'Real read/edit executions are checked against workspace bytes; workspace-change history is unavailable through the current official Host recorder interface.',
+        'Real edits are checked against workspace bytes. The turn-local ACP file list is not a native workspace/changes diff or a Git net change.',
       )
     const artifacts: RunEvidence = {
       provider,
@@ -895,11 +945,7 @@ describe('long conversation native renderer comparison', () => {
       events: sessionEvents,
       performanceBaseline,
     }
-    if (turnCount < LONG_CONVERSATION_TURNS) {
-      await page.evaluate(() => window.__LONG_FLOW_METRICS__?.observer?.disconnect())
-      return artifacts
-    }
-
+    if (!verifyProgramRow) throw new Error('The PTC turn did not record a verifiable program row')
     reportPhase(turnCount, 'history-reload')
     await page.reload({ waitUntil: 'load' })
     await expect.poll(() => conversation.count(), { timeout: 30_000 }).toBe(1)
@@ -909,18 +955,26 @@ describe('long conversation native renderer comparison', () => {
       .last()
       .waitFor({ timeout: 30_000 })
 
+    if (turnCount < LONG_CONVERSATION_TURNS) {
+      await verifyProgramRow('ptc-reloaded')
+      return artifacts
+    }
     reportPhase(turnCount, 'history-pagination')
-    await page.getByRole('button', { name: 'Load earlier', exact: true }).waitFor()
-    let previous = await page.locator('[data-chat-flow-kind="user"]').count()
+    const users = conversation.locator('[data-chat-flow-kind="user"]')
+    const earlier = conversation
+      .locator('[data-chat-history="idle"]')
+      .getByRole('button', { name: 'Load earlier', exact: true })
+    let previous = await users.count()
     let pages = 0
     while (previous < turnCount && pages++ < 12) {
-      await page.getByRole('button', { name: 'Load earlier', exact: true }).click()
-      await expect
-        .poll(() => page.locator('[data-chat-flow-kind="user"]').count(), { timeout: 20_000 })
-        .toBeGreaterThan(previous)
-      previous = await page.locator('[data-chat-flow-kind="user"]').count()
+      // A prepend can move the button between pointer down and up. Activate
+      // the idle control by keyboard and require a fresh page on every press.
+      await earlier.press('Enter', { timeout: 20_000 })
+      await expect.poll(() => users.count(), { timeout: 20_000 }).toBeGreaterThan(previous)
+      previous = await users.count()
     }
     expect(previous).toBe(turnCount)
+    await verifyProgramRow('ptc-reloaded')
     reportPhase(turnCount, 'history-navigation')
     const navigation = page.getByRole('navigation', { name: 'Turn navigation', exact: true })
     const railScroller = navigation.locator(':scope > div').first()
@@ -987,8 +1041,7 @@ describe('long conversation native renderer comparison', () => {
     reportPhase(turnCount + 1, 'history-continuation-draft')
     const continuationPrompt = `E2E_LONG_CONVERSATION turn=${turnCount + 1} total=${turnCount} kind=${extra.kind} ${extra.marker} resume=history-read; continue after reviewing turn one.`
     const composer = conversation.locator('[data-composer-input][contenteditable="true"]')
-    await writeComposerDraft(page, composer, continuationPrompt)
-    await expect.poll(() => composer.innerText(), { timeout: 15_000 }).toBe(continuationPrompt)
+    await enterLongPrompt(page, composer, continuationPrompt)
     const sendButton = conversation.getByRole('button', { name: /^(Send message|发送消息)$/ })
     await expect.poll(() => sendButton.isEnabled(), { timeout: 15_000 }).toBe(true)
     const continued = observeTurnEnd(host, sessionId, 30_000)

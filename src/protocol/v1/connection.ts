@@ -1,17 +1,15 @@
 import { hasModelSpecificConfiguration } from '../../agents/compatibility.ts'
+import { codexMessageForkMeta } from '../../agents/codex.ts'
+import type { AcpHistoryForkPoint } from '../../contract/fork-point.ts'
 /**
  * ACP 协议连接（自 acp-client.ts 切出的协议半；进程半——spawn、stdio 泵、
  * stderr 环、拆除梯子、托管范围清理——见 src/runtime/process/agent-process.ts）：
  * `client()` app、v1 initialize 协商、typed 会话方法 RPC、能力记录、probe、
  * 错误七分类。
  *
- * - 传输：`@agentclientprotocol/sdk` 1.5.1 的 `client()` API + `ndJsonStream`
- * （自 @deprecated 的 `ClientSideConnection` 迁入：handler 按方法名经
- *   `onRequest`/`onNotification` 注册，`connect(stream)` 拿长连接，向外 RPC 走
- * `conn.agent.request('<method>', params)`）。SDK 1.5.1 对无效 JSON 输入回送
- *   JSON-RPC parse error；未知 `_vendor` 通知仍被忽略，畸形行后的协议请求仍可用。
- *   连接关闭时挂起请求以
- *   `Error('ACP connection closed')` reject 且已流出 chunk 不丢。
+ * - 传输采用 ACP SDK 的 v1 client 和 ndJsonStream。显式选择带有 session/fork
+ *   与 turn usage 的 v1 入口，按 Agent 声明的能力发送请求。未知厂商通知、
+ *   畸形 NDJSON 和关闭时最后一条通知均由真实子进程契约测试覆盖。
  * - 结构化 spawn 规格（{@link AcpConnectionSpec}）：`spawnPlan` 承载已校验的
  *   原生访问启动参数，`wrapArgv` 是宿主进程层的可选包装插口；两者互斥，
  *   解析出的最终 argv/env 交给 `AcpAgentProcess`。
@@ -54,14 +52,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { clearTimeout, setTimeout } from 'node:timers'
-import * as acp from '@agentclientprotocol/sdk'
+import * as acp from '@agentclientprotocol/sdk/unstable'
 import { AcpAgentProcess } from '../../runtime/process/agent-process.ts'
 import { processWarningReporter } from '../../runtime/process/warnings.ts'
 import { ACP_SUBPROCESS_UNAVAILABLE_MESSAGE } from '../../runtime/process/subprocess.ts'
 import type { AcpConnectionSpec, AcpProcessExit } from '../../runtime/process/types.ts'
-import { redactSecretText } from '../../contract/redaction.ts'
+
 import { acpConfigOptionsSnapshot, advertisesIndependentModelControls, isModelConfigOption } from './config-options.ts'
-import { AcpClientError, AcpDisconnectedError } from './errors.ts'
+import { publicAcpErrorMessage, AcpClientError, AcpDisconnectedError } from './errors.ts'
 import type {
   AcpSessionNotification,
   AcpConnectionOptions,
@@ -72,9 +70,6 @@ import type {
   AcpRpcOptions,
   ElicitationRequestHandler,
   PermissionRequestHandler,
-  QwenTurnEndParams,
-  QwenTurnStartParams,
-  QwenActiveWorkSnapshot,
   SessionUpdateListener,
 } from './types.ts'
 
@@ -108,87 +103,8 @@ export class AcpSteeringRequestError extends Error {
 
 const CLAUDE_NATIVE_SUBAGENT_CAPABILITY = 'nativeSubagentSessions'
 
-function qwenTurnStartParams(value: unknown): QwenTurnStartParams | undefined {
-  if (!record(value) || typeof value.sessionId !== 'string' || typeof value.turnId !== 'string') return undefined
-  const text = (key: string): string | undefined =>
-    typeof value[key] === 'string' ? (value[key] as string) : undefined
-  const optional = (key: string): Record<string, string> => {
-    const v = text(key)
-    return v === undefined ? {} : { [key]: v }
-  }
-  return {
-    sessionId: value.sessionId,
-    turnId: value.turnId,
-    source: text('source') ?? '',
-    ...optional('taskId'),
-    ...optional('kind'),
-    ...optional('toolUseId'),
-    ...optional('label'),
-  }
-}
-
-function qwenTurnEndParams(value: unknown): QwenTurnEndParams | undefined {
-  if (!record(value) || typeof value.sessionId !== 'string' || typeof value.turnId !== 'string') return undefined
-  return {
-    sessionId: value.sessionId,
-    turnId: value.turnId,
-    ...(typeof value.reason === 'string' ? { reason: value.reason } : {}),
-    ...(typeof value.source === 'string' ? { source: value.source } : {}),
-  }
-}
-
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-const QWEN_ACTIVE_WORK_META = 'qwen.daemon.activeWorkHeartbeat'
-const QWEN_ACTIVE_WORK_CATEGORIES = new Set(['agent', 'notification', 'shell', 'session', 'workflow', 'tool'])
-
-function qwenActiveWorkSnapshot(value: unknown): QwenActiveWorkSnapshot | undefined {
-  if (
-    !record(value) ||
-    value.v !== 1 ||
-    !Number.isSafeInteger(value.seq) ||
-    (value.seq as number) < 1 ||
-    !Array.isArray(value.sessions) ||
-    value.sessions.length > 1024
-  )
-    return undefined
-  const sessions: QwenActiveWorkSnapshot['sessions'][number][] = []
-  const seen = new Set<string>()
-  for (const session of value.sessions) {
-    if (
-      !record(session) ||
-      typeof session.sessionId !== 'string' ||
-      session.sessionId === '' ||
-      seen.has(session.sessionId) ||
-      !Array.isArray(session.holds) ||
-      session.holds.length > 1024
-    )
-      return undefined
-    const holds: { category: string; id: string }[] = []
-    for (const hold of session.holds) {
-      if (
-        !record(hold) ||
-        typeof hold.category !== 'string' ||
-        !QWEN_ACTIVE_WORK_CATEGORIES.has(hold.category) ||
-        typeof hold.id !== 'string' ||
-        hold.id === ''
-      )
-        return undefined
-      holds.push({ category: hold.category, id: hold.id })
-    }
-    seen.add(session.sessionId)
-    const finished = session.finishedBackgroundTurnId
-    if (finished !== undefined && (typeof finished !== 'string' || finished === '' || finished.length > 256))
-      return undefined
-    sessions.push({
-      sessionId: session.sessionId,
-      holds,
-      ...(finished === undefined ? {} : { finishedBackgroundTurnId: finished }),
-    })
-  }
-  return { v: 1, seq: value.seq as number, sessions }
 }
 
 /** Preserve standard ACP notifications plus the two negotiated Claude native
@@ -229,56 +145,7 @@ interface SdkHandlerView {
   describe(): string
 }
 
-/** Keep update/terminal callbacks at the same SDK dispatch depth. The SDK
- * traverses handlers concurrently per message, so a later update otherwise
- * overtakes an earlier terminal while that terminal skips the update handler.
- * Reuse both SDK-generated handlers, including standard ACP validation. This
- * private SDK 1.5.1 seam is exact-pinned and covered by subprocess wire tests. */
-function registerOrderedQwenNotifications(
-  app: acp.ClientApp,
-  deliver: (notification: acp.SessionNotification) => void,
-  end: (params: QwenTurnEndParams) => void,
-): void {
-  const internals = app as unknown as { readonly builder?: { readonly handlers?: SdkHandlerView[] } }
-  const handlers = internals.builder?.handlers
-  if (!Array.isArray(handlers))
-    throw new AcpClientError('protocol-error', 'ACP SDK cannot preserve Qwen automatic-turn notification order')
-  const first = handlers.length
-  app.onNotification('session/update', ({ params }) => deliver(params))
-  app.onNotification(
-    '_qwencode/end_turn',
-    (params: unknown) => qwenTurnEndParams(params),
-    ({ params }) => {
-      if (params === undefined) return
-      try {
-        end(params)
-      } catch {
-        /* notification handlers must not poison the stream */
-      }
-    },
-  )
-  const updates = handlers[first]
-  const terminal = handlers[first + 1]
-  if (
-    handlers.length !== first + 2 ||
-    updates === undefined ||
-    terminal === undefined ||
-    updates === terminal ||
-    typeof updates.handleMessage !== 'function' ||
-    typeof terminal.handleMessage !== 'function'
-  )
-    throw new AcpClientError('protocol-error', 'ACP SDK cannot preserve Qwen automatic-turn notification order')
-  handlers.splice(first, 2, {
-    handleMessage(message, context) {
-      return record(message) && message.kind === 'notification' && message.method === '_qwencode/end_turn'
-        ? terminal.handleMessage(message, context)
-        : updates.handleMessage(message, context)
-    },
-    describe: () => 'dsh-acp-qwen-ordered-notifications',
-  })
-}
-
-/** SDK 1.5.1 installs a closed-union session router before public app
+/** The SDK installs a closed-union session router before public app
  * handlers. Preempt only the two negotiated Claude draft variants; every
  * standard ACP update continues through the SDK's own generated validator.
  * The dependency is exact-pinned and the structural contract is covered by a
@@ -291,7 +158,7 @@ function prependDraftSubagentHandler(
   const internals = app as unknown as { readonly builder?: { readonly handlers?: SdkHandlerView[] } }
   const handlers = internals.builder?.handlers
   // This is a private SDK seam.  A missing seam must not make a standard ACP
-  // connection unusable; it only disables the optional Claude draft surface.
+  // connection unusable; it disables the optional Claude draft surface.
   if (!Array.isArray(handlers)) return false
   handlers.unshift({
     handleMessage(message: unknown): unknown {
@@ -332,7 +199,21 @@ const DEVIN_RESOURCE_EXHAUSTED_CODE = -32011
 const CONNECTION_CLOSED_MESSAGE = 'ACP connection closed'
 
 function isConnectionClosedError(error: unknown): boolean {
-  return error instanceof Error && error.message.includes(CONNECTION_CLOSED_MESSAGE)
+  return error instanceof Error && !(error instanceof acp.RequestError) && error.message === CONNECTION_CLOSED_MESSAGE
+}
+
+/** Devin explicitly identifies a lock held by another client with a retryable structured error. */
+export function isRetryableAcpSessionLock(error: unknown): boolean {
+  if (!(error instanceof acp.RequestError) || error.code !== -32015) return false
+  const data = error.data
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'cognition.ai/errorKind' in data &&
+    data['cognition.ai/errorKind'] === 'session_locked' &&
+    'cognition.ai/retryable' in data &&
+    data['cognition.ai/retryable'] === true
+  )
 }
 
 /** Some real Agents wrap a definitive OAuth rejection in JSON-RPC -32603
@@ -515,8 +396,7 @@ function markProbePhase(error: unknown, probePhase: AcpProbePhase): AcpClientErr
       probePhase,
     })
   }
-  const message = error instanceof Error ? error.message : String(error)
-  return new AcpClientError('protocol-error', `ACP probe ${probePhase} failed: ${message}`, {
+  return new AcpClientError('protocol-error', `ACP probe ${probePhase} failed without a valid response`, {
     cause: error,
     probePhase,
   })
@@ -539,15 +419,11 @@ export class AcpClientConnection {
   private readonly onElicitationRequest: ElicitationRequestHandler | undefined
   private readonly fileSystemHandlers: AcpConnectionOptions['fileSystemHandlers']
   private readonly terminalHandlers: AcpConnectionOptions['terminalHandlers']
+  private readonly hostOperationsAllowed: () => boolean
+  private readonly enablePlanUpdates: boolean
+  private readonly enableSessionCursors: boolean
   private readonly enableClaudeDraftSubagents: boolean
   private readonly onCapabilityDegraded: AcpConnectionOptions['onCapabilityDegraded']
-  private readonly onQwenTurnStart: AcpConnectionOptions['onQwenTurnStart']
-  private readonly onQwenTurnEnd: AcpConnectionOptions['onQwenTurnEnd']
-  private readonly onQwenActiveWork: AcpConnectionOptions['onQwenActiveWork']
-  private qwenWorkSnapshot: QwenActiveWorkSnapshot | undefined
-  /** Sessions running an Agent-initiated turn (Qwen background/cron) that the
-   * host has adopted; permission requests and host operations are valid there too. */
-  private readonly agentTurnSessionIds = new Set<string>()
   private readonly onProcessWarn: NonNullable<AcpConnectionOptions['onProcessWarn']>
   private readonly activeSessionIds = new Set<string>()
   /** Known session ids currently being restored. Some Agents consult host FS
@@ -563,6 +439,7 @@ export class AcpClientConnection {
   /** Sessions whose `session/prompt` RPC is currently in flight. Permission
    * requests are valid only inside this exact turn boundary. */
   private readonly activePromptSessionIds = new Set<string>()
+  private readonly pendingPermissionChecks = new Map<string | undefined, number>()
   private readonly updateListeners = new Set<SessionUpdateListener>()
   private initializePromise: Promise<acp.InitializeResponse> | undefined
   private connectionClosePromise: Promise<void> | undefined
@@ -619,11 +496,11 @@ export class AcpClientConnection {
     this.onElicitationRequest = options.onElicitationRequest
     this.fileSystemHandlers = options.fileSystemHandlers
     this.terminalHandlers = options.terminalHandlers
+    this.hostOperationsAllowed = options.hostOperationsAllowed ?? (() => true)
+    this.enablePlanUpdates = options.enablePlanUpdates === true
+    this.enableSessionCursors = options.enableSessionCursors === true
     this.enableClaudeDraftSubagents = options.enableClaudeDraftSubagents === true
     this.onCapabilityDegraded = options.onCapabilityDegraded
-    this.onQwenTurnStart = options.onQwenTurnStart
-    this.onQwenTurnEnd = options.onQwenTurnEnd
-    this.onQwenActiveWork = options.onQwenActiveWork
     this.onProcessWarn = processWarningReporter(options.onProcessWarn)
     if (options.onSessionUpdate !== undefined) this.updateListeners.add(options.onSessionUpdate)
     // Validate the pinned SDK dispatch seam before acquiring a child process.
@@ -665,31 +542,14 @@ export class AcpClientConnection {
     return this.process.exited
   }
 
+  /** Resolves when the provider settles the process, including failed launches without an exit fact. */
+  get processSettled(): Promise<AcpProcessExit> {
+    return this.process.exitPromise
+  }
+
   /** Rejects once the Agent process fails or exits; never resolves. */
   get failed(): Promise<never> {
     return this.connectionFailure
-  }
-
-  /** Negotiated reporting cadence; absent means session activity is not covered. */
-  get qwenActiveWorkIntervalMs(): number | undefined {
-    if (this.onQwenActiveWork === undefined || this.agentInfo?.name !== 'qwen-code') return undefined
-    const capability = this.negotiated?._meta?.[QWEN_ACTIVE_WORK_META]
-    if (
-      !record(capability) ||
-      capability.v !== 1 ||
-      !Array.isArray(capability.categories) ||
-      !capability.categories.includes('session') ||
-      typeof capability.intervalMs !== 'number' ||
-      !Number.isSafeInteger(capability.intervalMs) ||
-      capability.intervalMs < 5000 ||
-      capability.intervalMs > 60_000
-    )
-      return undefined
-    return capability.intervalMs
-  }
-
-  get qwenActiveWorkSnapshot(): QwenActiveWorkSnapshot | undefined {
-    return this.qwenWorkSnapshot
   }
 
   /** Managed-range exit evidence, separate from merely starting close(). */
@@ -697,9 +557,35 @@ export class AcpClientConnection {
     return this.process.isCleanupConfirmed
   }
 
+  async confirmExit(): Promise<boolean> {
+    return await this.process.confirmExit()
+  }
+
   /** close 是否已发起。 */
   get isClosed(): boolean {
     return this.process.isClosed
+  }
+
+  /** Read the live RPC lifetimes without polling the Agent or retaining request content. */
+  diagnosticWaitStage(sessionId: string) {
+    if (!this.isTransportAvailable) return
+    if (this.stagingSessionIds.has(sessionId)) return 'reconnect' as const
+    if (this.pendingPromptHostOperations.get(sessionId)?.size) return 'tool' as const
+    if (!this.activePromptSessionIds.has(sessionId)) return
+    if (this.pendingPermissionChecks.has(sessionId)) return 'permission' as const
+    if (this.pendingPermissionChecks.has(undefined)) return undefined
+    return 'agent' as const
+  }
+
+  private async observePermissionCheck<T>(sessionId: string | undefined, check: () => T | Promise<T>): Promise<T> {
+    this.pendingPermissionChecks.set(sessionId, (this.pendingPermissionChecks.get(sessionId) ?? 0) + 1)
+    try {
+      return await check()
+    } finally {
+      const remaining = this.pendingPermissionChecks.get(sessionId)! - 1
+      if (remaining) this.pendingPermissionChecks.set(sessionId, remaining)
+      else this.pendingPermissionChecks.delete(sessionId)
+    }
   }
 
   /** Current transport facts, including idle process exit and provider failure. */
@@ -881,21 +767,21 @@ export class AcpClientConnection {
    */
   async forkSession(
     sessionId: string,
-    params: { cwd?: string; mcpServers?: readonly acp.McpServer[] } = {},
+    params: { cwd?: string; mcpServers?: readonly acp.McpServer[]; historyForkPoint?: AcpHistoryForkPoint } = {},
     options: AcpRpcOptions = {},
   ): Promise<acp.ForkSessionResponse> {
     const response = await this.rpc<acp.ForkSessionResponse>(
       'session/fork',
-      async (agent) => {
-        const request = {
+      (agent) =>
+        agent.request('session/fork', {
           sessionId,
           cwd: params.cwd ?? this.spec.cwd,
           mcpServers: [...(params.mcpServers ?? [])],
-        } satisfies acp.ForkSessionRequest
-        // SDK 1.5.1 still declares unstable_forkSession, but the ESM runtime
-        // ClientContext returned by client().connect() does not install it.
-        return await agent.request<acp.ForkSessionResponse, acp.ForkSessionRequest>('session/fork', request)
-      },
+          ...(params.historyForkPoint?.kind === 'cursor' ? { cursorId: params.historyForkPoint.cursorId } : {}),
+          ...(params.historyForkPoint?.kind === 'codex-message'
+            ? { _meta: codexMessageForkMeta(params.historyForkPoint.messageId) }
+            : {}),
+        } satisfies acp.ForkSessionRequest),
       options,
       DEFAULT_SESSION_SETUP_TIMEOUT_MS,
     )
@@ -998,7 +884,11 @@ export class AcpClientConnection {
     sessionId: string,
     prompt: acp.ContentBlock[],
     onUpdate?: SessionUpdateListener,
-    options: AcpRpcOptions & { readonly beforeDispatch?: () => void; readonly beforeDispatchSignal?: AbortSignal } = {},
+    options: AcpRpcOptions & {
+      readonly beforeDispatch?: () => void
+      readonly beforeDispatchSignal?: AbortSignal
+      readonly onRequestAttempt?: () => void
+    } = {},
   ): Promise<acp.PromptResponse> {
     await this.drainPromptHostOperations(sessionId, options.beforeDispatchSignal)
     options.beforeDispatch?.()
@@ -1009,7 +899,11 @@ export class AcpClientConnection {
     try {
       settledResponse = await this.rpc(
         'session/prompt',
-        (agent) => agent.request('session/prompt', { sessionId, prompt }),
+        (agent) => {
+          const response = agent.request('session/prompt', { sessionId, prompt })
+          options.onRequestAttempt?.()
+          return response
+        },
         options,
       )
       // 远端轮次已结束：立即关闭权限/宿主操作边界，避免迟到通知开启新代次；
@@ -1067,39 +961,6 @@ export class AcpClientConnection {
     } finally {
       signal.removeEventListener('abort', stop)
     }
-  }
-
-  /** An autonomous turn has the same admitted native FS/terminal tail as a wire prompt. */
-  async drainAgentTurnHostOperations(sessionId: string): Promise<void> {
-    await this.drainPromptHostOperations(sessionId)
-  }
-
-  /** Actual admitted work in this session, independent of provider liveness claims. */
-  hasPendingAgentTurnHostOperations(sessionId: string): boolean {
-    return (this.pendingPromptHostOperations.get(sessionId)?.size ?? 0) > 0
-  }
-
-  /** Mark an adopted Agent-initiated turn: it owns permission requests and
-   * reopens the Host-operation generation like a prompt does. */
-  setAgentTurnActive(sessionId: string, active: boolean): void {
-    if (active) {
-      this.agentTurnSessionIds.add(sessionId)
-      this.terminalPromptSessionIds.delete(sessionId)
-      return
-    }
-    this.agentTurnSessionIds.delete(sessionId)
-    if (this.activeSessionIds.has(sessionId) && !this.activePromptSessionIds.has(sessionId))
-      this.terminalPromptSessionIds.add(sessionId)
-  }
-
-  /** Agent-private extension request (e.g. Qwen `qwen/status/session/tasks`). */
-  async extRequest(method: string, params: Record<string, unknown>, options: AcpRpcOptions = {}): Promise<unknown> {
-    return await this.rpc(
-      method,
-      (agent) => agent.request(method as never, params as never),
-      options,
-      DEFAULT_SESSION_WRITE_TIMEOUT_MS,
-    )
   }
 
   /** 发送 `session/cancel` 通知。 */
@@ -1203,8 +1064,7 @@ export class AcpClientConnection {
       }
       const initialConfigOptions = session.configOptions ?? pushedConfigOptions.get(session.sessionId)
       let modelConfigOptions: Record<string, readonly acp.SessionConfigOption[]> | undefined
-      // Qwen Code and CodeBuddy expose model-specific reasoning choices. Their
-      // initialize identity also enables discovery for manually configured profiles.
+      // A named CodeBuddy peer exposes per-model controls even on manually configured profiles.
       const probeByLaunch = probeModelConfigOptions === 'if-anonymous' && init.agentInfo == null
       if (probeModelConfigOptions === true || probeByLaunch || hasModelSpecificConfiguration(init.agentInfo?.name)) {
         const sessionCaps = init.agentCapabilities?.sessionCapabilities
@@ -1261,14 +1121,15 @@ export class AcpClientConnection {
           this.conn.agent.request('initialize', {
             protocolVersion: acp.PROTOCOL_VERSION,
             clientCapabilities: {
+              ...(this.enablePlanUpdates ? { plan: {} } : {}),
               // The provider composition implements only ACP form elicitation.
               // Never advertise URL support without a safe host opener seam.
               ...(this.onElicitationRequest === undefined ? {} : { elicitation: { form: {} } }),
               ...(this.fileSystemHandlers === undefined ? {} : { fs: { readTextFile: true, writeTextFile: true } }),
               ...(this.terminalHandlers === undefined ? {} : { terminal: true }),
-              // The released SDK does not yet type the draft canonical
-              // `subagents` field. Claude Agent ACP documents this AIR
-              // extension as the interoperable capability signal meanwhile.
+              ...(this.enableSessionCursors ? { session: { cursors: {} } } : {}),
+              // Claude AIR uses its own lifecycle. Standard ACP subagents
+              // also require session messages and child request ownership.
               ...(this.enableClaudeDraftSubagents
                 ? {
                     _meta: {
@@ -1283,24 +1144,17 @@ export class AcpClientConnection {
                 : {}),
             },
             clientInfo: this.clientInfo,
-            ...(this.onQwenActiveWork === undefined
-              ? {}
-              : {
-                  // A request for optional vendor reporting, never a standard client capability.
-                  _meta: {
-                    [QWEN_ACTIVE_WORK_META]: {
-                      v: 1,
-                      intervalMs: 5000,
-                      categories: ['session', 'notification', 'shell'],
-                    },
-                  },
-                }),
           }),
           this.process.failureArm,
         ]),
         options.signal,
         timeoutMs,
       )
+      if (response.protocolVersion !== acp.PROTOCOL_VERSION)
+        throw new AcpClientError(
+          'protocol-error',
+          `Unsupported ACP protocol version ${response.protocolVersion}. This client supports ${acp.PROTOCOL_VERSION}.`,
+        )
       this.negotiated = response
       return response
     } catch (error: unknown) {
@@ -1324,46 +1178,7 @@ export class AcpClientConnection {
         'Claude draft subagent notifications are unavailable with this ACP SDK; continuing with standard ACP capabilities',
       )
     }
-    const deliver = (params: acp.SessionNotification) => this.deliverSessionNotification(params)
-    if (this.onQwenTurnEnd === undefined) app.onNotification('session/update', ({ params }) => deliver(params))
-    else registerOrderedQwenNotifications(app, deliver, this.onQwenTurnEnd)
-    // Qwen Code announces background-notification turns with a private
-    // request it waits on for at most ~2 s. Unregistered (no host seam) keeps
-    // the SDK's -32601 answer, which Qwen treats as "run it anyway".
-    const turnStart = this.onQwenTurnStart
-    if (turnStart !== undefined) {
-      app.onRequest(
-        '_qwencode/start_turn',
-        (params: unknown) => qwenTurnStartParams(params),
-        async ({ params }) => {
-          if (params === undefined || !this.activeSessionIds.has(params.sessionId)) return { accepted: false }
-          try {
-            return { accepted: (await turnStart(params)).accepted === true }
-          } catch (error) {
-            // A deliberate method-not-found keeps Qwen's unannounced fallback.
-            if (error instanceof acp.RequestError) throw error
-            return { accepted: false }
-          }
-        },
-      )
-    }
-    if (this.onQwenActiveWork !== undefined) {
-      app.onNotification(
-        'qwen/notify/channel/active-work',
-        (params: unknown) => qwenActiveWorkSnapshot(params),
-        ({ params }) => {
-          if (
-            params === undefined ||
-            this.isClosed ||
-            this.qwenActiveWorkIntervalMs === undefined ||
-            params.seq <= (this.qwenWorkSnapshot?.seq ?? 0)
-          )
-            return
-          this.qwenWorkSnapshot = params
-          this.onQwenActiveWork?.(params)
-        },
-      )
-    }
+    app.onNotification('session/update', ({ params }) => this.deliverSessionNotification(params))
     return (
       app
         .onRequest('session/request_permission', ({ params }) => {
@@ -1371,8 +1186,9 @@ export class AcpClientConnection {
           // channel. Fail closed for initialize/idle requests and for a session
           // id that this connection does not own.
           if (
+            !this.hostOperationsAllowed() ||
             !this.activeSessionIds.has(params.sessionId) ||
-            (!this.activePromptSessionIds.has(params.sessionId) && !this.agentTurnSessionIds.has(params.sessionId))
+            !this.activePromptSessionIds.has(params.sessionId)
           ) {
             return { outcome: { outcome: 'cancelled' } }
           }
@@ -1381,7 +1197,7 @@ export class AcpClientConnection {
             // 审批桥接入前 fail closed（对齐 sdk-contract 先例）
             return { outcome: { outcome: 'cancelled' } }
           }
-          return handler(params)
+          return this.observePermissionCheck(params.sessionId, () => handler(params))
         })
         // Elicitation is handled only when the full host broker + Remote + UI seam
         // is present; otherwise the standard decline response remains fail-closed.
@@ -1391,14 +1207,16 @@ export class AcpClientConnection {
           // request-scoped variants (requestId only) remain eligible for the
           // currently bound connection.
           const sessionId = 'sessionId' in params && typeof params.sessionId === 'string' ? params.sessionId : undefined
-          if (sessionId !== undefined && !this.activeSessionIds.has(sessionId)) return { action: 'decline' }
+          if (!this.hostOperationsAllowed() || (sessionId !== undefined && !this.activeSessionIds.has(sessionId)))
+            return { action: 'decline' }
           const handler = this.onElicitationRequest
           if (handler === undefined) return { action: 'decline' }
-          return handler(params)
+          return this.observePermissionCheck(sessionId, () => handler(params))
         })
         .onRequest('fs/read_text_file', ({ params }) => {
           const handler = this.fileSystemHandlers?.readTextFile
-          if (handler === undefined) throw new Error('ACP fs/read_text_file is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP fs/read_text_file is not available')
           const staging = this.stagingSessionIds.has(params.sessionId)
           if (
             (!this.activeSessionIds.has(params.sessionId) && !staging) ||
@@ -1411,7 +1229,8 @@ export class AcpClientConnection {
         })
         .onRequest('fs/write_text_file', ({ params }) => {
           const handler = this.fileSystemHandlers?.writeTextFile
-          if (handler === undefined) throw new Error('ACP fs/write_text_file is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP fs/write_text_file is not available')
           const staging = this.stagingSessionIds.has(params.sessionId)
           if (
             (!this.activeSessionIds.has(params.sessionId) && !staging) ||
@@ -1425,7 +1244,8 @@ export class AcpClientConnection {
         })
         .onRequest('terminal/create', ({ params }) => {
           const handler = this.terminalHandlers?.createTerminal
-          if (handler === undefined) throw new Error('ACP terminal/create is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP terminal/create is not available')
           if (
             this.stagingSessionIds.has(params.sessionId) ||
             !this.activeSessionIds.has(params.sessionId) ||
@@ -1436,14 +1256,16 @@ export class AcpClientConnection {
         })
         .onRequest('terminal/output', ({ params }) => {
           const handler = this.terminalHandlers?.terminalOutput
-          if (handler === undefined) throw new Error('ACP terminal/output is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP terminal/output is not available')
           if (!this.activeSessionIds.has(params.sessionId))
             throw new Error(`ACP terminal/output rejected: session ${params.sessionId} is not owned by this connection`)
           return handler(params)
         })
         .onRequest('terminal/wait_for_exit', ({ params }) => {
           const handler = this.terminalHandlers?.waitForExit
-          if (handler === undefined) throw new Error('ACP terminal/wait_for_exit is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP terminal/wait_for_exit is not available')
           if (!this.activeSessionIds.has(params.sessionId))
             throw new Error(
               `ACP terminal/wait_for_exit rejected: session ${params.sessionId} is not owned by this connection`,
@@ -1452,14 +1274,16 @@ export class AcpClientConnection {
         })
         .onRequest('terminal/kill', ({ params }) => {
           const handler = this.terminalHandlers?.killTerminal
-          if (handler === undefined) throw new Error('ACP terminal/kill is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP terminal/kill is not available')
           if (!this.activeSessionIds.has(params.sessionId))
             throw new Error(`ACP terminal/kill rejected: session ${params.sessionId} is not owned by this connection`)
           return handler(params)
         })
         .onRequest('terminal/release', ({ params }) => {
           const handler = this.terminalHandlers?.releaseTerminal
-          if (handler === undefined) throw new Error('ACP terminal/release is not available')
+          if (!this.hostOperationsAllowed() || handler === undefined)
+            throw new Error('ACP terminal/release is not available')
           if (!this.activeSessionIds.has(params.sessionId))
             throw new Error(
               `ACP terminal/release rejected: session ${params.sessionId} is not owned by this connection`,
@@ -1652,13 +1476,13 @@ export class AcpClientConnection {
       if (isResourceExhaustion(error)) {
         return new AcpClientError(
           'resource-exhausted',
-          `ACP agent "${this.command}" reported resource exhaustion during ${operation}: ${redactSecretText(error.message)} (JSON-RPC code ${String(error.code)})`,
+          `ACP agent "${this.command}" reported resource exhaustion during ${operation}: ${publicAcpErrorMessage(error.message).slice(0, 768)} (JSON-RPC code ${String(error.code)})`,
           { cause: error },
         )
       }
       return new AcpClientError(
         'protocol-error',
-        `ACP agent "${this.command}" rejected ${operation}: ${error.message} (JSON-RPC code ${String(error.code)})`,
+        `ACP agent "${this.command}" rejected ${operation}${isRetryableAcpSessionLock(error) ? ': session_locked' : ''} (JSON-RPC code ${String(error.code)})`,
         { cause: error },
       )
     }
@@ -1678,8 +1502,7 @@ export class AcpClientConnection {
         )
       return new AcpDisconnectedError(details)
     }
-    const message = error instanceof Error ? error.message : String(error)
-    return new AcpClientError('protocol-error', `ACP ${operation} failed: ${message}`, { cause: error })
+    return new AcpClientError('protocol-error', `ACP ${operation} failed without a valid response`, { cause: error })
   }
 
   private spawnFailureMessage(): string {

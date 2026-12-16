@@ -1,4 +1,6 @@
 /** Browser-safe profile contract and identity rules. */
+import type { NativeFileToolName } from './delegation.ts'
+import type { OpenCodeProjectTool } from './opencode-project-tools.ts'
 /**
  * Settings namespace storing the ACP agent list.
  * 当前设置区段与包名一致。旧 `dsh-acp` settings 由
@@ -15,6 +17,14 @@ const ACP_ROUTE_PREFIX = 'acp-'
  * and route id suffixes — kept to the settings-namespace alphabet on purpose.
  */
 export const ACP_AGENT_ID_PATTERN = /^[a-z][a-z0-9-]*$/
+
+/** An executable is passed as a single argv[0]. POSIX and Windows paths can contain spaces and punctuation. */
+export function validExecutableCommand(command: string): boolean {
+  if (!command || /[\u0000-\u001f\u007f]/.test(command)) return false
+  // Rooted POSIX, Windows (drive or UNC), and explicit ./ or ../ paths may be entered from either client OS.
+  if (/^(?:[\\/]|[a-zA-Z]:[\\/]|\.{1,2}[\\/])/.test(command)) return true
+  return !/[\s|&;<>()$`"']/.test(command)
+}
 
 /** Derive the LLM route id for one agent id. */
 export function acpRouteId(agentId: string): string {
@@ -52,6 +62,13 @@ export interface AcpStubAgentConfig {
   catalogId?: string
   /** Optional review model when AI approval is enabled. By default, use the confirmed session model. */
   openCodeReviewModel?: string
+  /** DSH tools explicitly allowed for the listed local OpenCode projects. */
+  openCodeProjectTools?: readonly OpenCodeProjectTool[]
+  /** Exact native mode ID requested for fresh delegated sessions of this profile. */
+  delegatedMode?: string
+  nativeFileTools?: readonly NativeFileToolName[]
+  /** Exact local workspace directories whose native file operations the user enabled. */
+  nativeFileWorkspaces?: readonly string[]
 }
 
 /** One ACP agent's stored configuration (the `dsh-acp-adapter` settings per-id value). */

@@ -3,10 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type * as acp from '@agentclientprotocol/sdk'
-import { AcpSessionRuntime, type AcpSessionRuntimeOptions } from '../../../src/runtime/session/session-runtime.ts'
+import {
+  AcpSessionRuntime,
+  type AcpPromptOptions,
+  type AcpSessionRuntimeOptions,
+} from '../../../src/runtime/session/session-runtime.ts'
 import type { SubprocessSeam } from '../../../src/runtime/process/subprocess.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
-import { createAcpNativePermissionHandler } from '../../../src/domain/policy/permissions.ts'
+import { createAcpNativePermissionHandler, discardPermissionResponse } from '../../../src/domain/policy/permissions.ts'
 import { createPermissionCheckAudit } from '../../../src/domain/policy/events.ts'
 import type { AcpMcpLease } from '../../../src/runtime/session/mcp-lease.ts'
 import { Context } from '@deepseek-ai/cordis'
@@ -33,27 +37,34 @@ afterEach(async () => {
 function createRuntime(
   onPermissionRequest: NonNullable<AcpSessionRuntimeOptions['onPermissionRequest']>,
   mode:
+    | { request: Partial<acp.ToolCallUpdate>; changes?: readonly Partial<acp.ToolCallUpdate>[] }
     | 'raw-input'
+    | 'generic-metadata'
     | 'opencode-child'
     | 'content-json'
     | 'content-json-prefixed'
     | 'content-json-unrelated'
     | 'content-json-late'
-    | 'renamed-tool'
-    | 'reverted-input'
     | 'devin-mcp-bare-name'
+    | 'devin-mcp-uncorrelated'
+    | 'devin-mcp-verified'
     | 'bridge-tool' = 'raw-input',
   previousStatus: 'in_progress' | 'completed' = 'in_progress',
   mcpLease?: AcpMcpLease,
   onPermissionCheck?: AcpSessionRuntimeOptions['onPermissionCheck'],
   cancelGraceMs = 5_000,
-  echoPermissionResult: boolean | 'capture-prompts' = false,
+  echoPermissionResult: boolean | 'capture-prompts' | 'cancel-on-deny' = false,
   verifyReviewOrigin?: () => Promise<boolean>,
 ): AcpSessionRuntime {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-runtime-permission-snapshot-'))
   roots.push(root)
+  const race = typeof mode === 'object' ? mode : undefined
+  const devin = typeof mode === 'string' && mode.startsWith('devin-mcp-')
+  const peer = devin
+    ? { name: 'affogato', title: 'Devin Agent', version: '3000.16.16' }
+    : { name: mode === 'opencode-child' ? 'OpenCode' : 'permission-snapshot', version: '1' }
   const initialInput =
-    mode === 'raw-input' || mode === 'reverted-input' || mode === 'devin-mcp-bare-name' || mode === 'bridge-tool'
+    race || mode === 'raw-input' || devin || mode === 'bridge-tool'
       ? `rawInput:{command:'printf SNAPSHOT_OK'},`
       : `content:[{type:'content',content:{type:'text',text:'{\\"command\\":\\"printf SNAPSHOT_OK\\"}'}}],`
   const permissionCallId =
@@ -62,43 +73,59 @@ function createRuntime(
       : mode === 'content-json-unrelated'
         ? 'permission-only-id'
         : 'shared-call'
-  const child =
-    mode === 'opencode-child' ? ",_meta:{'opencode/child-session':{id:'child',parentID:'root',depth:1}}" : ''
+  const permissionMeta =
+    mode === 'opencode-child'
+      ? ",_meta:{'opencode/child-session':{id:'child',parentID:'root',depth:1}}"
+      : mode === 'devin-mcp-uncorrelated' || mode === 'devin-mcp-verified'
+        ? ",_meta:{'cognition.ai/permissionRule':'mcp__dsh__present'}"
+        : mode === 'generic-metadata'
+          ? ",_meta:{toolName:'ask_user_question',interactionKind:'question'}"
+          : ''
+  const updateMeta =
+    mode === 'devin-mcp-verified'
+      ? ",_meta:{'cognition.ai/toolName':'mcp__dsh__present','cognition.ai/eventType':'mcp_tool_call'}"
+      : ''
   const permissionKind = mode === 'raw-input' ? '' : `,kind:'execute'`
   const updateSessionId = 'permission-snapshot-session'
-  const updateTitle = mode === 'devin-mcp-bare-name' ? 'Calling jira_get_issue from dsh' : 'Run visible command'
+  const updateTitle = mode === 'devin-mcp-bare-name' ? 'Calling present from dsh' : 'Run visible command'
   const updateName =
     mode === 'devin-mcp-bare-name'
-      ? 'jira_get_issue'
-      : mode === 'bridge-tool'
-        ? `mcp__${mcpLease!.servers[0]!.name}__present`
-        : 'terminal'
-  const updates = `send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call',toolCallId:'shared-call',title:'${updateTitle}',name:'${updateName}',kind:'execute',status:'pending',${initialInput}locations:[{path:'/tmp/snapshot'}]}}});send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call_update',toolCallId:'shared-call',title:null,status:'${previousStatus}',rawOutput:{phase:'awaiting-permission'}}}});`
+      ? 'present'
+      : mode === 'devin-mcp-verified'
+        ? 'mcp__dsh__present'
+        : mode === 'bridge-tool'
+          ? `mcp__${mcpLease!.servers[0]!.name}__present`
+          : 'terminal'
+  const updates = `send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call',toolCallId:'shared-call',title:'${updateTitle}',name:'${updateName}',kind:'execute',status:'pending'${updateMeta},${initialInput}locations:[{path:'/tmp/snapshot'}]}}});send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call_update',toolCallId:'shared-call',title:null,status:'${previousStatus}',rawOutput:{phase:'awaiting-permission'}}}});`
   const firstPrompt =
     mode === 'content-json-late'
       ? `permission(permissionId);setTimeout(()=>{${updates}},40);`
-      : `${updates}permission(permissionId);` +
-        (mode === 'renamed-tool'
-          ? `setTimeout(()=>send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call_update',toolCallId:'shared-call',title:'Different operation'}}}),40);`
-          : mode === 'reverted-input'
-            ? `setTimeout(()=>{for(const command of ['printf SNAPSHOT_OK', 'printf REQUESTED'])send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call_update',toolCallId:'shared-call',rawInput:{command}}}})},40);`
-            : '')
-  const requestContent =
-    mode === 'reverted-input'
-      ? ",rawInput:{command:'printf REQUESTED'}"
-      : mode === 'raw-input'
-        ? ''
-        : `,content:[{type:'content',content:{type:'text',text:'Requesting approval to run the visible command'}}]`
+      : `${updates}permission(permissionId);`
+  // Release these wire updates only when the approval or audit has actually started.
+  const pendingChanges = race?.changes?.length
+    ? `const waiting = setInterval(() => {
+        if (!require('node:fs').existsSync('advance')) return
+        clearInterval(waiting)
+        for (const change of ${JSON.stringify(race.changes)})
+          send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'tool_call_update',toolCallId:'shared-call',...change}}})
+      }, 5)`
+    : ''
+  const requestContent = race
+    ? `,...${JSON.stringify(race.request)}`
+    : mode === 'raw-input'
+      ? ''
+      : `,content:[{type:'content',content:{type:'text',text:'Requesting approval to run the visible command'}}]`
   const capturePrompt =
-    echoPermissionResult === 'capture-prompts'
+    race || echoPermissionResult === 'capture-prompts'
       ? `require('node:fs').appendFileSync('prompts.jsonl',JSON.stringify(m.params.prompt)+'\\n');`
       : ''
+  const replyMeta = mode === 'generic-metadata' ? ",_meta:{source:'background_task_completed'}" : ''
   const permissionEcho =
-    echoPermissionResult === true
-      ? `send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(m.result)}}}});`
+    race || echoPermissionResult === true || mode === 'generic-metadata'
+      ? `send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'${updateSessionId}',update:{sessionUpdate:'agent_message_chunk'${replyMeta},content:{type:'text',text:JSON.stringify(m.result)}}}});`
       : ''
   const denyOption =
-    echoPermissionResult === 'capture-prompts' ? ",{optionId:'deny',name:'Deny',kind:'reject_once'}" : ''
+    race || typeof echoPermissionResult === 'string' ? ",{optionId:'deny',name:'Deny',kind:'reject_once'}" : ''
   const retryFirstDenial =
     echoPermissionResult === 'capture-prompts'
       ? `if (m.id === 101 && m.result?.outcome?.optionId === 'deny') {
@@ -113,7 +140,7 @@ function createRuntime(
     const send = m => process.stdout.write(JSON.stringify(m) + '\\n')
     const permission = (id, callId = '${permissionCallId}') => send({
       jsonrpc: '2.0', id, method: 'session/request_permission',
-      params: { sessionId: 'permission-snapshot-session', toolCall: {toolCallId: callId${permissionKind}${requestContent}${child}},
+      params: { sessionId: 'permission-snapshot-session', toolCall: {toolCallId: callId${permissionKind}${requestContent}${permissionMeta}},
         options: [{optionId:'allow',name:'Allow',kind:'allow_once'}${denyOption}] }
     })
     process.stdin.on('data', d => {
@@ -125,17 +152,19 @@ function createRuntime(
         if (!line.trim()) continue
         const m = JSON.parse(line)
         if (m.method === 'initialize')
-          send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentInfo:{name:'${mode === 'opencode-child' ? 'OpenCode' : 'permission-snapshot'}',version:'1'},agentCapabilities:{}}})
+          send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentInfo:${JSON.stringify(peer)},agentCapabilities:{}}})
         else if (m.method === 'session/new') send({jsonrpc:'2.0',id:m.id,result:{sessionId:'permission-snapshot-session'}})
         else if (m.method === 'session/prompt') {
           ${capturePrompt}
           const permissionId = 100 + ++promptSeq
           promptIds.set(permissionId, m.id)
-          if (promptSeq === 1) { ${firstPrompt} } else permission(permissionId)
+          if (promptSeq === 1) { ${firstPrompt} ${pendingChanges} }
+          else if (${!!race}) send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})
+          else permission(permissionId)
         } else if (promptIds.has(m.id)) {
           ${retryFirstDenial}
           ${permissionEcho}
-          send({jsonrpc:'2.0',id:promptIds.get(m.id),result:{stopReason:'end_turn'}})
+          send({jsonrpc:'2.0',id:promptIds.get(m.id),result:{stopReason:${echoPermissionResult === 'cancel-on-deny' ? "(m.result?.outcome?.optionId === 'deny' ? 'cancelled' : 'end_turn')" : "'end_turn'"}}})
         }
       }
     })
@@ -164,7 +193,35 @@ function createRuntime(
   return runtime
 }
 
-async function permissionBridge() {
+function permissionRace(changes: readonly Partial<acp.ToolCallUpdate>[]) {
+  const observed = Promise.withResolvers<void>()
+  const advance = vi.fn(async () => {
+    fs.writeFileSync(path.join(roots.at(-1)!, 'advance'), '')
+    await observed.promise
+  })
+  async function reply(runtime: AcpSessionRuntime, options?: AcpPromptOptions) {
+    const received: string[] = []
+    let remaining = changes.length
+    await runtime.prompt(
+      PROMPT,
+      ({ update }) => {
+        if (update.sessionUpdate === 'tool_call_update' && advance.mock.calls.length && --remaining === 0)
+          observed.resolve()
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
+          received.push(update.content.text)
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      options,
+    )
+    return JSON.parse(received.join('')).outcome
+  }
+  return { advance, reply }
+}
+
+async function permissionBridge(profile?: 'devin') {
   const agent = { id: 'permission-snapshot-session', inbox: { nextStep: [], nextTurn: [] }, inject: vi.fn() }
   const definitions = new Map(
     ['present', 'todo_write'].map((name) => [
@@ -178,9 +235,7 @@ async function permissionBridge() {
   )
   const hidden = new Set<string>()
   const tools = {
-    schemas: () => [...definitions.values()].filter((definition) => !hidden.has(definition.name)),
     get: (name: string) => (hidden.has(name) ? undefined : definitions.get(name)),
-    executable: (name: string) => (hidden.has(name) ? undefined : definitions.get(name)),
     execute: fakeToolBatch(async () => ({ content: [{ type: 'text', text: 'done' }] })),
   }
   const services: Record<string, unknown> = { tools, agents: { get: () => agent } }
@@ -197,7 +252,7 @@ async function permissionBridge() {
       return () => listeners.delete(name)
     },
   } as unknown as Context
-  const lease = (await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, undefined, [
+  const lease = (await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, profile, [
     ...definitions.values(),
   ]))!
   bridgeCleanups.push(() => lease.close())
@@ -211,6 +266,172 @@ async function permissionBridge() {
 }
 
 describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
+  it('keeps standard permissions and in-turn replies when an ordinary peer adds question and task metadata', async () => {
+    const handler = vi.fn<NonNullable<AcpSessionRuntimeOptions['onPermissionRequest']>>(async () => ({
+      outcome: { outcome: 'selected', optionId: 'allow' },
+    }))
+    const runtime = createRuntime(handler, 'generic-metadata')
+    const replies: string[] = []
+    const response = await runtime.prompt(PROMPT, ({ update }) => {
+      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
+        replies.push(update.content.text)
+    })
+
+    expect(response.stopReason).toBe('end_turn')
+    expect(handler).toHaveBeenCalledOnce()
+    expect(handler.mock.calls[0]![0].toolCall._meta).toMatchObject({
+      toolName: 'ask_user_question',
+      interactionKind: 'question',
+    })
+    expect(replies.map((text) => JSON.parse(text))).toEqual([{ outcome: { outcome: 'selected', optionId: 'allow' } }])
+  })
+
+  it('reports a peer-cancelled first turn only after its exact AI rejection, and drops the prompt feedback', async () => {
+    const explanation = 'Leave the document unchanged.'
+    const terminal = vi.fn()
+    let count = 0
+    const runtime = createRuntime(
+      async (request, _signal, feedback, context) => {
+        count++
+        const ids = {
+          requestId: 'permission-1',
+          toolCallId: request.toolCall.toolCallId,
+          agentSessionId: request.sessionId,
+        }
+        context?.onRecorded?.({
+          ...ids,
+          phase: 'ai-review-result',
+          attemptId: 'attempt',
+          model: 'fixture',
+          policyVersion: 'test',
+          operationHash: 'hash',
+          durationMs: 50,
+          status: 'not_high',
+          taskScope: 'conflicts',
+          reason: explanation,
+        })
+        context?.onRecorded?.({
+          ...ids,
+          phase: 'decided',
+          decisionVia: 'devin-ai',
+          optionId: 'deny',
+          outcome: 'selected',
+          selectedOptionKind: 'reject_once',
+        })
+        feedback?.({
+          selectedOptionId: 'deny',
+          text: explanation,
+          isCurrentOwner: () => true,
+        })
+        return { outcome: { outcome: 'selected', optionId: count === 1 ? 'deny' : 'allow' } }
+      },
+      'raw-input',
+      'in_progress',
+      undefined,
+      undefined,
+      5000,
+      'cancel-on-deny',
+    )
+    const send = () =>
+      runtime.prompt(PROMPT, () => {}, undefined, undefined, undefined, undefined, {
+        onReviewReply: terminal,
+        reviewInput: () => ({ task: () => 'Inspect only.' }),
+      })
+    expect(await send()).toMatchObject({ stopReason: 'cancelled' })
+    expect(terminal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reply: 'reject_once', reason: explanation }),
+    )
+    expect(await send()).toMatchObject({ stopReason: 'end_turn' })
+    expect(terminal).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['selected', 'model-withdrawn', 'scope-withdrawn', 'owner-changed', 'closed', 'stopped'] as const)(
+    'sends the AI alternative in the next independent prompt only for the delivered refusal (%s)',
+    async (delivery) => {
+      let owner = {}
+      const controller = new AbortController()
+      const input = { task: () => 'Inspect only.' }
+      const alternative = 'Read the file and report the proposed correction.'
+      const results: string[] = []
+      const wireCalls: string[] = []
+      const visible = vi.fn(() => {
+        throw new Error('presentation is unavailable')
+      })
+      const runtime = createRuntime(
+        async (request, signal, feedback, context) => {
+          wireCalls.push(request.toolCall.toolCallId)
+          if (!context || !feedback || request.toolCall.toolCallId !== 'shared-call')
+            return { outcome: { outcome: 'cancelled' } }
+          let available = true
+          const response = await createAcpNativePermissionHandler({
+            getAgent: () => owner,
+            requestCurrent: context.current,
+            onPolicyDenial: feedback,
+            permissionProfile: 'devin',
+            audit: {
+              append: async ({ data }) => {
+                results.push(data.phase)
+                context.onRecorded?.(data)
+              },
+            },
+            riskReviewer: {
+              actor: 'devin',
+              agent: 'devin',
+              actorProfileId: 'actor',
+              reviewProfileId: 'review',
+              model: 'model',
+              policyVersion: 'test',
+              highRiskAction: 'deny',
+              modelAvailable: () => available,
+              review: async () => ({
+                risk: 'not_high',
+                authorization: 'conflicts',
+                reason: 'The task is read-only.',
+                alternative,
+              }),
+            },
+          })(request, signal)
+          if (delivery === 'scope-withdrawn') return discardPermissionResponse(response)
+          if (delivery === 'model-withdrawn') available = false
+          if (delivery === 'stopped') controller.abort()
+          return response
+        },
+        'raw-input',
+        'in_progress',
+        undefined,
+        undefined,
+        5000,
+        'capture-prompts',
+      )
+      await runtime.prompt(PROMPT, () => {}, controller.signal, undefined, undefined, undefined, {
+        reviewInput: () => input,
+        onReviewReply: visible,
+      })
+      const delivered = delivery === 'selected' || delivery === 'owner-changed' || delivery === 'closed'
+      if (delivered) {
+        expect(visible).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ reason: 'The task is read-only.', alternative, toolCallId: 'shared-call' }),
+        )
+      } else expect(visible).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ reply: 'withdrawn' }))
+      if (delivery === 'closed') await runtime.close()
+      if (delivery === 'owner-changed') owner = {}
+      // The Agent's retry in the selected case receives no extra user message.
+      await runtime.prompt(PROMPT, () => {})
+      await runtime.prompt(PROMPT, () => {})
+      const prompts = fs
+        .readFileSync(path.join(roots.at(-1)!, 'prompts.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as acp.ContentBlock[])
+      expect(prompts).toEqual([
+        PROMPT,
+        delivery === 'selected' ? [{ type: 'text', text: expect.stringContaining(alternative) }, ...PROMPT] : PROMPT,
+        PROMPT,
+      ])
+      expect(results.includes('decision-withdrawn')).toBe(!delivered)
+      expect(wireCalls.includes('retried-call')).toBe(delivered)
+    },
+  )
   it.each([
     'same',
     'reject-before-dispatch',
@@ -304,7 +525,9 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
       const shown = Promise.withResolvers<AbortSignal | undefined>()
       const answer = Promise.withResolvers<acp.RequestPermissionResponse>()
       const runtime = createRuntime(
-        (_request, signal) => {
+        (_request, signal, _feedback, review, verifiedToolName) => {
+          expect(review).toBeUndefined()
+          expect(verifiedToolName).toBe('present')
           shown.resolve(signal)
           return answer.promise
         },
@@ -786,16 +1009,180 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     })
     expect(shown[0]?.toolCallId).toBe(checked[0]?.toolCallId)
   })
-  it('invalidates a pending AI decision when the Agent changes only the reviewed title', async () => {
-    const input = { task: () => 'Check the current files' }
-    const runtime = createRuntime(async (_request, _signal, _deny, review) => {
-      expect(review?.current()).toBe(true)
-      await vi.waitFor(() => expect(review?.current()).toBe(false))
-      return { outcome: { outcome: 'cancelled' } }
-    }, 'renamed-tool')
-    await runtime.prompt(PROMPT, () => undefined, undefined, undefined, undefined, undefined, {
-      reviewInput: () => input,
+  it('delivers the original human choice after the parent task evidence changes on an otherwise live request', async () => {
+    let parentCurrent = true
+    const task = () => 'Inspect the child task'
+    const input = { task, capture: () => ({ task, current: () => parentCurrent }) }
+    const received: string[] = []
+    const phases: string[] = []
+    const owner = {}
+    const runtime = createRuntime(
+      async (request, signal, _feedback, context) =>
+        createAcpNativePermissionHandler({
+          humanReviewOnly: true,
+          getAgent: () => (context?.current() ? owner : undefined),
+          audit: {
+            append: async (row) => {
+              phases.push(row.data.phase)
+            },
+          },
+          permissionQuestions: {
+            ask: async ({ questions }) => {
+              parentCurrent = false
+              return { answers: [{ id: questions[0]!.id, selected: ['Allow'] }] }
+            },
+          },
+        })(request, signal),
+      'raw-input',
+      'in_progress',
+      undefined,
+      undefined,
+      5_000,
+      true,
+    )
+    await runtime.prompt(
+      PROMPT,
+      ({ update }) => {
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
+          received.push(update.content.text)
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { reviewInput: () => input },
+    )
+    expect(JSON.parse(received.join(''))).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(phases).toEqual(['asked', 'decided'])
+  })
+
+  const original = { rawInput: { command: 'printf REQUESTED' } }
+  const changed = { rawInput: { command: 'printf CHANGED' } }
+  const progress = { status: 'in_progress', rawOutput: { phase: 'waiting' } } as const
+  it.each([
+    ['human', 'changed', [changed]],
+    ['human', 'restored', [changed, original]],
+    ['human', 'completed', [{ status: 'completed' }]],
+    ['human', 'progress', [progress]],
+    ['policy', 'changed', [changed]],
+    ['policy', 'progress', [progress]],
+    ['audit', 'failed', [{ status: 'failed' }]],
+  ] as const)('revalidates the %s answer without an AI review context (%s)', async (via, scenario, changes) => {
+    const { advance, reply } = permissionRace(changes)
+    const owner = {}
+    const phases: string[] = []
+    const active = vi.fn()
+    const handler = createAcpNativePermissionHandler({
+      getAgent: () => owner,
+      approval: {
+        ...(via === 'policy' && {
+          evaluateBinary: async () => {
+            await advance()
+            return 'allow-once' as const
+          },
+        }),
+        request: async ({ signal }) => {
+          if (via === 'human') {
+            await advance()
+            active(!signal?.aborted)
+          }
+          return 'allowed-once'
+        },
+      },
+      audit: {
+        append: async ({ data }) => {
+          phases.push(data.phase)
+          if (via === 'audit' && data.phase === 'decided') await advance()
+        },
+      },
     })
+    const runtime = createRuntime(handler, { request: original, changes })
+    expect(await reply(runtime)).toEqual(
+      scenario === 'progress' ? { outcome: 'selected', optionId: 'allow' } : { outcome: 'cancelled' },
+    )
+    expect(advance).toHaveBeenCalledOnce()
+    if (via === 'human') await vi.waitFor(() => expect(active).toHaveBeenCalledWith(scenario === 'progress'))
+    if (via === 'audit') await vi.waitFor(() => expect(phases).toContain('decision-withdrawn'))
+  })
+
+  it.each(['request', 'snapshot'] as const)('never opens a card for a terminal %s', async (source) => {
+    const shown = vi.fn(async () => ({ outcome: { outcome: 'selected' as const, optionId: 'allow' } }))
+    const runtime = createRuntime(
+      shown,
+      { request: { status: source === 'request' ? 'failed' : 'in_progress' } },
+      source === 'snapshot' ? 'completed' : 'in_progress',
+    )
+    expect(await permissionRace([]).reply(runtime)).toEqual({ outcome: 'cancelled' })
+    expect(shown).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['changed', { rawInput: { input: '*** Begin Patch\n*** End Patch' } }],
+    ['completed', { status: 'completed' }],
+    ['progress', progress],
+  ] as const)(
+    'rechecks the patch before rejecting and sending next-turn feedback after a %s update during audit',
+    async (scenario, change) => {
+      const changes = [change]
+      const { advance, reply } = permissionRace(changes)
+      const signal = new AbortController().signal
+      const shown = vi.fn(async () => ({ outcome: { outcome: 'cancelled' as const } }))
+      const checks: string[] = []
+      const runtime = createRuntime(
+        shown,
+        { request: { name: 'mcp__dsh__apply_patch', rawInput: { input: '*** Begin Patch\n' } }, changes },
+        'in_progress',
+        {
+          signal,
+          servers: [],
+          beginPrompt() {},
+          endPrompt() {},
+          async close() {},
+          inspectPermission: () => ({ reason: 'approval-required', verifiedToolName: 'apply_patch' }),
+          permissionSignal: () => signal,
+          validatePermissionDecision: () => true,
+          invalidPatchFeedback: () => ({ text: 'Invalid patch at line 1', isCurrentOwner: () => true }),
+        },
+        async (check) => {
+          checks.push(check.reason)
+          await advance()
+        },
+      )
+      const current = scenario === 'progress'
+      const outcome = await reply(runtime)
+      expect(checks).toEqual(['invalid-patch'])
+      expect(shown).not.toHaveBeenCalled()
+      await runtime.prompt(PROMPT, () => {})
+      const prompts = fs
+        .readFileSync(path.join(roots.at(-1)!, 'prompts.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+      expect(prompts).toHaveLength(2)
+      expect({ outcome, queued: prompts[1]!.includes('Invalid patch at line 1') }).toEqual({
+        outcome: current ? { outcome: 'selected', optionId: 'deny' } : { outcome: 'cancelled' },
+        queued: current,
+      })
+    },
+  )
+
+  it.each([
+    ['a title change', [{ title: 'Different operation' }]],
+    ['a change back to the original input', [{ rawInput: { command: 'printf SNAPSHOT_OK' } }, original]],
+  ] as const)('invalidates a pending AI decision after %s', async (_name, changes) => {
+    const { advance, reply } = permissionRace(changes)
+    const input = { task: () => 'Check the current files' }
+    const observed = vi.fn()
+    const runtime = createRuntime(
+      async (_request, _signal, _deny, review) => {
+        observed(review?.current(), review?.toolCall.rawInput)
+        await advance()
+        observed(review?.current())
+        return { outcome: { outcome: 'cancelled' } }
+      },
+      { request: original, changes },
+    )
+    await reply(runtime, { reviewInput: () => input })
+    await vi.waitFor(() => expect(observed.mock.calls).toEqual([[true, original.rawInput], [false]]))
   })
 
   it('binds origin verification to the actual connection and checks again after reconnecting', async () => {
@@ -820,11 +1207,15 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     const input = { task: () => 'Read file' }
     const prompt = () =>
       runtime.prompt(PROMPT, () => undefined, undefined, undefined, undefined, undefined, { reviewInput: () => input })
+    expect(runtime.approvalReviewConnection).toBeUndefined()
     await prompt()
+    expect(runtime.approvalReviewConnection?.originVerified).toBe(true)
     await prompt()
     expect(check).toHaveBeenCalledTimes(1)
     await runtime.close()
+    expect(runtime.approvalReviewConnection).toBeUndefined()
     await prompt()
+    expect(runtime.approvalReviewConnection?.originVerified).toBe(false)
     expect(check).toHaveBeenCalledTimes(2)
     expect(origins).toEqual([expect.any(String), origins[0], undefined])
   })
@@ -836,19 +1227,6 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
       expect(review?.current()).toBe(true)
       return { outcome: { outcome: 'cancelled' } }
     }, 'opencode-child')
-    await runtime.prompt(PROMPT, () => undefined, undefined, undefined, undefined, undefined, {
-      reviewInput: () => input,
-    })
-  })
-
-  it('keeps a permission invalid after a streamed argument overrides the request and then changes back', async () => {
-    const input = { task: () => 'Check the current files' }
-    const runtime = createRuntime(async (_request, _signal, _deny, review) => {
-      expect(review?.toolCall.rawInput).toEqual({ command: 'printf REQUESTED' })
-      expect(review?.current()).toBe(true)
-      await vi.waitFor(() => expect(review?.current()).toBe(false))
-      return { outcome: { outcome: 'cancelled' } }
-    }, 'reverted-input')
     await runtime.prompt(PROMPT, () => undefined, undefined, undefined, undefined, undefined, {
       reviewInput: () => input,
     })
@@ -868,45 +1246,42 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     })
   })
 
-  it('preserves Devin bare native name plus complete DSH title when enriching an id-only permission request', async () => {
-    const checked: acp.ToolCallUpdate[] = []
-    let nativeRequests = 0
-    const lease: AcpMcpLease = {
-      signal: new AbortController().signal,
-      servers: [],
-      beginPrompt() {},
-      endPrompt() {},
-      async close() {},
-      inspectPermission(request) {
-        checked.push(request.toolCall)
-        return {
-          reason: 'approval-required',
-          toolName: 'jira_get_issue',
-          identitySource: 'devin-title',
-        }
-      },
-    }
-    const runtime = createRuntime(
-      async () => {
-        nativeRequests++
-        return { outcome: { outcome: 'cancelled' } }
-      },
-      'devin-mcp-bare-name',
-      'in_progress',
-      lease,
-    )
-
-    await runtime.prompt(PROMPT, () => undefined)
-
-    expect(nativeRequests).toBe(1)
-    expect(checked[0]).toMatchObject({
-      toolCallId: 'shared-call',
-      name: 'jira_get_issue',
-      title: 'Calling jira_get_issue from dsh',
-      kind: 'execute',
-      rawInput: { command: 'printf SNAPSHOT_OK' },
-    })
-  })
+  it.each([
+    ['devin-mcp-bare-name', 'live'],
+    ['devin-mcp-bare-name', 'absent'],
+    ['devin-mcp-uncorrelated', 'live'],
+    ['devin-mcp-verified', 'absent'],
+    ['devin-mcp-verified', 'without-inspection'],
+    ['devin-mcp-verified', 'live'],
+  ] as const)(
+    'requires current bridge evidence before AI review on the same Devin release (%s, %s)',
+    async (mode, bridgeState) => {
+      const lease = bridgeState === 'absent' ? undefined : (await permissionBridge('devin')).lease
+      if (lease && bridgeState === 'without-inspection') delete lease.inspectPermission
+      const handler = vi.fn<NonNullable<AcpSessionRuntimeOptions['onPermissionRequest']>>(async () => ({
+        outcome: { outcome: 'cancelled' },
+      }))
+      const runtime = createRuntime(handler, mode, 'in_progress', lease)
+      const input = { task: () => 'Review this document' }
+      await runtime.prompt(PROMPT, () => undefined, undefined, undefined, undefined, undefined, {
+        reviewInput: () => input,
+      })
+      expect(handler).toHaveBeenCalledOnce()
+      const [, , , review, verifiedToolName] = handler.mock.calls[0]!
+      expect(review?.agent).toMatchObject({ name: 'affogato', title: 'Devin Agent', version: '3000.16.16' })
+      const verified = mode === 'devin-mcp-verified' && bridgeState === 'live'
+      expect(review?.humanOnly).toBe(!verified)
+      expect(verifiedToolName).toBe(verified ? 'present' : undefined)
+      if (mode === 'devin-mcp-bare-name')
+        expect(review?.toolCall).toMatchObject({
+          toolCallId: 'shared-call',
+          name: 'present',
+          title: 'Calling present from dsh',
+          kind: 'execute',
+          rawInput: { command: 'printf SNAPSHOT_OK' },
+        })
+    },
+  )
   it('enriches an id-only permission from sparse current-prompt updates without leaking into the next prompt', async () => {
     const requests: acp.RequestPermissionRequest[] = []
     const runtime = createRuntime(async (params) => {

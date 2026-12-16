@@ -2,6 +2,7 @@
 // panel settings, health response decoding, bound sessions, and error text.
 
 import { execFileSync } from 'node:child_process'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import {
   ACP_AGENT_ID_PATTERN,
@@ -29,7 +30,7 @@ import {
   type AgentDraft,
 } from '../../../src/client/data/logic.ts'
 import registrySnapshot from '../../../assets/registry/registry.json' with { type: 'json' }
-import { ACP_CATALOG_ENTRIES, catalogEntryOf } from '../../../src/client/data/catalog.ts'
+import { catalogEntries, catalogEntryOf } from '../../../src/client/data/catalog.ts'
 
 const devinConfig: AcpAgentConfig = {
   name: 'Devin',
@@ -166,22 +167,17 @@ describe('settings identifiers and catalog defaults', () => {
   })
 
   it('lists verified Agents first and builds valid drafts from the bundled registry', () => {
-    expect(ACP_CATALOG_ENTRIES.slice(0, 6).map((entry) => entry.id)).toEqual([
-      'devin',
-      'codebuddy-code',
-      'codex-acp',
-      'claude-acp',
-      'antigravity-acp',
-      'qwen-code',
-    ])
-    expect(ACP_CATALOG_ENTRIES.slice(0, 6).every((entry) => entry.verification === 'adapter-tested')).toBe(true)
-    expect(ACP_CATALOG_ENTRIES.slice(6).every((entry) => entry.verification === 'unverified')).toBe(true)
-    const testedIds = ACP_CATALOG_ENTRIES.slice(0, 6).map((entry) => entry.id)
+    const testedIds = ['devin', 'codebuddy-code', 'codex-acp', 'claude-acp', 'antigravity-acp', 'opencode']
+    const tested = catalogEntries().slice(0, testedIds.length)
+    const other = catalogEntries().slice(testedIds.length)
+    expect(tested.map((entry) => entry.id)).toEqual(testedIds)
+    expect(tested.every((entry) => entry.verification === 'adapter-tested')).toBe(true)
+    expect(other.every((entry) => entry.verification === 'unverified')).toBe(true)
     const otherIds = registrySnapshot.agents
       .map((agent) => agent.id)
       .filter((id) => id !== 'kimi' && id !== 'kimi-code' && !testedIds.includes(id))
-    expect(ACP_CATALOG_ENTRIES.slice(6).map((entry) => entry.id)).toEqual(otherIds)
-    for (const entry of ACP_CATALOG_ENTRIES) {
+    expect(other.map((entry) => entry.id)).toEqual(otherIds)
+    for (const entry of catalogEntries()) {
       expect(ACP_AGENT_ID_PATTERN.test(entry.id), entry.id).toBe(true)
       const draft = draftFromCatalogEntry(entry.id)
       expect(draft, entry.id).toBeDefined()
@@ -198,6 +194,9 @@ describe('settings identifiers and catalog defaults', () => {
   })
 
   it('seeds distribution args/env only for new profiles and leaves platform commands manual', () => {
+    const openCode = draftFromCatalogEntry('opencode')
+    expect(openCode).toMatchObject({ command: 'opencode', argsText: 'acp' })
+    expect(openCode?.runtime).toBeUndefined()
     expect(draftFromCatalogEntry('minion-code')?.argsText).toBe('acp')
     expect(draftFromCatalogEntry('fast-agent')).toMatchObject({ argsText: '-x', envText: 'FAST_AGENT_MODEL=codexplan' })
     expect(draftFromCatalogEntry('vtcode')).toMatchObject({
@@ -237,7 +236,7 @@ describe('settings identifiers and catalog defaults', () => {
 
   it('uses bare catalog commands and keeps Anthropic credential names out of launch arguments', () => {
     const forbidden = /[\s|&;<>()$`"'\\]/
-    for (const entry of ACP_CATALOG_ENTRIES) {
+    for (const entry of catalogEntries()) {
       expect(forbidden.test(entry.command), `${entry.id}: ${entry.command}`).toBe(false)
       expect(entry.command.startsWith('npx') || entry.command.startsWith('uvx'), entry.id).toBe(false)
       expect(JSON.stringify(entry.args), entry.id).not.toContain('ANTHROPIC_AUTH_TOKEN')
@@ -420,6 +419,15 @@ describe('validateAgentDraft', () => {
     })
   })
 
+  it.each(['my-agent --acp', '"C:\\Agent Tools\\agent.exe"', 'agent\n--acp', 'agent|other'])(
+    'rejects an invalid executable in the command field before saving: %j',
+    (command) => {
+      const validation = validateAgentDraft(validDraft({ command }), {}, undefined)
+      expect(validation).toMatchObject({ command: { key: 'errorCommandFormat' } })
+      expect(validation.config).toBeUndefined()
+    },
+  )
+
   it.each([
     String.raw`C:\Program Files\Agent Tools\agent.exe`,
     String.raw`\\server\Agent Tools\agent.exe`,
@@ -538,7 +546,7 @@ describe('草稿种子：emptyDraft / draftFromCatalogEntry / draftFromAgent', (
   )
 
   it('draftFromCatalogEntry 普通条目：sidecar 预填 command/args、无 runtime、无 loginHint', () => {
-    const entry = ACP_CATALOG_ENTRIES.find((candidate) => candidate.runtime === undefined)
+    const entry = catalogEntries().find((candidate) => candidate.runtime === undefined)
     expect(entry).toBeDefined()
     if (entry === undefined) return
     const draft = draftFromCatalogEntry(entry.id)
@@ -782,6 +790,21 @@ describe('panelSettingsOf', () => {
 })
 
 describe('decodeHealthResponse', () => {
+  it('accepts plain health responses across isolated document realms and rejects inherited rows', () => {
+    const response = runInNewContext('JSON.parse(body)', { body: JSON.stringify({ providers: [okRow] }) })
+    expect(decodeHealthResponse(response)).toEqual([okRow])
+    expect(decodeHealthResponse(runInNewContext('({ providers: [] })'))).toEqual([])
+    expect(decodeHealthResponse(runInNewContext('new (class Response { providers = [] })()'))).toBeUndefined()
+    expect(decodeHealthResponse(Object.create({ providers: [] }))).toBeUndefined()
+    expect(decodeHealthResponse(Object.create(Object.create(null), { providers: { value: [] } }))).toBeUndefined()
+    expect(decodeHealthResponse({ providers: [Object.create(okRow)] })).toBeUndefined()
+  })
+
+  it('reads older health rows without making their CLI version a source of review models', () => {
+    const priorHost = { ...okRow, reviewVersionUnsupported: true }
+    expect(decodeHealthResponse({ providers: [priorHost] })).toEqual([okRow])
+  })
+
   it('preserves the typed retirement diagnostic without inventing a failed probe', () => {
     const retired = { ...neverRow, state: 'unavailable', unavailableReason: 'agent-retired' }
     expect(decodeHealthResponse({ providers: [retired] })).toEqual([retired])
@@ -1016,4 +1039,48 @@ describe('catalog identity survives profile customization', () => {
     }
     expect(effectiveRuntimeOf('my-custom', copiedKnownCatalog)).toBeUndefined()
   })
+})
+
+it('round trips native file and member settings through the editor and validates exact workspace paths', () => {
+  const original = {
+    ...devinConfig,
+    delegatedMode: 'smart',
+    nativeFileTools: ['read', 'edit'] as const,
+    nativeFileWorkspaces: ['/tmp/acp project'],
+  }
+  const draft = draftFromAgent('devin', original)
+  expect(validateAgentDraft(draft, { devin: original }, 'devin').config).toMatchObject(original)
+  expect(validateAgentDraft({ ...draft, nativeFileWorkspacesText: 'project' }, {}, 'devin')).toMatchObject({
+    nativeFileWorkspaces: { key: 'errorNativeFileWorkspace' },
+  })
+  const cleared = validateAgentDraft(
+    { ...draft, delegatedMode: '', nativeFileTools: [], nativeFileWorkspacesText: '' },
+    {},
+    'devin',
+  )
+  expect(cleared.config).toBeDefined()
+  for (const key of ['delegatedMode', 'nativeFileTools', 'nativeFileWorkspaces'])
+    expect(cleared.config).not.toHaveProperty(key)
+})
+
+it('keeps project tool grants editable when a launcher changes and removes the last rule on save', () => {
+  const base = { name: 'OpenCode', command: 'opencode', args: ['acp'], env: {} }
+  const rows = [
+    { directory: '/project', tool: 'todo_write' },
+    { directory: '/other', tool: 'grep' },
+  ]
+  const draft = draftFromAgent('oc', { ...base, openCodeProjectTools: rows })
+  const validate = (patch: Partial<typeof draft>) => validateAgentDraft({ ...draft, ...patch }, {}, 'oc')
+  expect(validate({}).config).toMatchObject({ openCodeProjectTools: rows })
+  expect(validate({ command: 'custom-wrapper' }).openCodeProjectTools?.key).toBe('errorOpenCodeProjectLauncher')
+  expect(validate({ openCodeProjectTools: [{ directory: '/project', tool: 'a*' }] }).openCodeProjectTools?.key).toBe(
+    'errorOpenCodeProjectTool',
+  )
+  expect(validate({ openCodeProjectTools: [rows[0]!, { directory: '.', tool: 'grep' }] }).openCodeProjectTools).toEqual(
+    {
+      key: 'errorOpenCodeProjectDirectory',
+      params: { row: 2 },
+    },
+  )
+  expect(validate({ command: 'opencode', openCodeProjectTools: [] }).config).toEqual(base)
 })

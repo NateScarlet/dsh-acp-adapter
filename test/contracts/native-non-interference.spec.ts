@@ -1,3 +1,4 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Config, acpSettingsSchema } from '../../src/host/composition/config.ts'
 import { readFileSync } from 'node:fs'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -5,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { apply } from '../../src/host/composition/index.ts'
@@ -55,6 +56,7 @@ describe('native DSH non-interference contract', () => {
     const home = mkdtempSync(`${tmpdir()}/dsh-acp-native-`)
     const context = new Context()
     await context.plugin(SessionStore)
+    await context.plugin(MemorySessionDataService)
     await context.plugin(SessionProjectionRegistry)
     context.provide('dshHomePath', (...segments: string[]) => [home, ...segments].join('/'))
     context.provide('llm', {

@@ -3,7 +3,7 @@ import { SessionCreateError } from '@deepseek-ai/dsh-api-session-controller/clie
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { AcpOwnedRoutesView } from '../../../src/contract/remote.ts'
 import { ACP_AGENT_MANAGED_MODEL_ID, ACP_CURRENT_CONFIG_MODEL_ID } from '../../../src/contract/model-selection.ts'
-import { ACP_IN_PLACE_MODEL_SWITCH_PRESETS } from '../../../src/contract/model-transition.ts'
+const inPlaceModelSwitchPresets = ['acp-adapter', 'standard', 'cordis', 'ptc', 'minimal'] as const
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import {
   CrossBackendCoordinator,
@@ -177,7 +177,11 @@ it('requires an explicit handoff choice after this window selects a different ba
   expect(f.sessions.create).not.toHaveBeenCalled()
   const key = coordinator.getSnapshot().pending!.ticket.key
   await coordinator.beginHandoff(key, 'en')
-  expect(begin).toHaveBeenCalledExactlyOnceWith('session-1', { kind: 'begin', id: key, locale: 'en', target })
+  expect(begin).toHaveBeenCalledExactlyOnceWith(
+    'session-1',
+    { kind: 'begin', id: key, locale: 'en', target },
+    undefined,
+  )
   expect(f.select).toHaveBeenCalledExactlyOnceWith({ sessionId: 'session-1', ...source })
   expect(coordinator.getSnapshot().pending).toBeNull()
   unwatch()
@@ -207,8 +211,11 @@ it('consumes one local picker action even if the directory republishes pending b
   const stop = coordinator.start()
   const directory = observable<{ status: string; pending: Selection | null }>({ status: 'ready', pending: null })
   const unwatch = coordinator.watchPicker('session-1', directory as never)
+  const releaseSecondOccurrence = coordinator.watchPicker('session-1', directory as never)
   try {
     directory.set({ status: 'selecting', pending: target })
+    // Closing one presentation must not erase the picker intent from the remaining pane.
+    releaseSecondOccurrence()
     f.projection.set({ lastUsed: source, next: target })
     directory.set({ status: 'selecting', pending: { ...target } })
     directory.set({ status: 'ready', pending: null })
@@ -642,14 +649,14 @@ describe('cross-backend coordinator', () => {
   it('switches in place for the dedicated and native presets, but exits for unknown presets and unconfirmed model identities', () => {
     const route = { provider: 'acp-codex', model: 'a' }
     const next = { ...route, model: 'b' }
-    for (const preset of ACP_IN_PLACE_MODEL_SWITCH_PRESETS)
+    for (const preset of inPlaceModelSwitchPresets)
       expect(
         shouldConfirmBackendTransition(
           { lastUsed: route, next, blank: false, preset, canSwitchSessionModel: true },
           owns,
         ),
       ).toBe(false)
-    for (const preset of ACP_IN_PLACE_MODEL_SWITCH_PRESETS.filter((value) => value !== 'acp-adapter'))
+    for (const preset of inPlaceModelSwitchPresets.filter((value) => value !== 'acp-adapter'))
       expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(true)
     for (const preset of [undefined, 'custom'])
       expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(true)
@@ -735,7 +742,7 @@ describe('cross-backend coordinator', () => {
     stop()
   })
 
-  it('keeps the handoff for an ordinary Teams child even when its Agent supports main-session switches', async () => {
+  it('leaves selection on a native Teams child to its authorized member controller', async () => {
     const source = { provider: 'acp-buddy', model: 'small' }
     const target = { ...source, model: 'large' }
     const f = fixture({
@@ -746,8 +753,8 @@ describe('cross-backend coordinator', () => {
     const stop = f.coordinator.start()
     f.projection.set({ lastUsed: source, next: target })
     await settle()
-    expect(f.coordinator.getSnapshot().pending?.reason).toBe('model-switch')
-    expect(f.select).toHaveBeenCalledWith({ sessionId: 'session-1', ...source })
+    expect(f.coordinator.getSnapshot().pending).toBeNull()
+    expect(f.select).not.toHaveBeenCalled()
     stop()
   })
 

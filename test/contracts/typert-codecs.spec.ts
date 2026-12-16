@@ -73,13 +73,61 @@ describe('generated RPC codecs from the published factory generator', () => {
     })
 
     it(`${face}: transports explicit account credit access alongside decimal balances`, () => {
-      const codec = descriptors.find((d) => d.method === 'accountUsage')!.result.create()
+      const account = descriptors.find((d) => d.method === 'accountUsage')!
+      const codec = account.result.create()
+      const peek = account.parameters[2]!.codec.create()
+      expect(peek.parse(true)).toBe(true)
+      expect(() => peek.parse('true')).toThrow()
+      const automatic = account.parameters[3]!.codec.create()
+      expect(automatic.parse(undefined)).toBeUndefined()
+      expect(automatic.parse(true)).toBe(true)
+      expect(automatic.parse(false)).toBe(false)
+      expect(() => automatic.parse('true')).toThrow()
       const base = { status: 'ready', provider: 'codex', checkedAt: 1, plan: 'Business', windows: [] }
       for (const credits of ['0', '1.25', { kind: 'unlimited' }, { kind: 'available' }, null]) {
         const view = { ...base, credits }
         expect(codec.parse(view)).toEqual(view)
       }
       expect(() => codec.parse({ ...base, credits: { kind: 'unknown' } })).toThrow()
+      for (const reason of ['quota-failed', 'quota-not-reported']) {
+        const partial = { ...base, status: 'partial', credits: null, reason }
+        expect(codec.parse(partial)).toEqual(partial)
+      }
+      const stale = { ...base, status: 'partial', reason: 'quota-failed', credits: '0', stale: true }
+      expect(codec.parse(stale)).toEqual(stale)
+      expect(() => codec.parse({ ...stale, stale: 'true' })).toThrow()
+      expect(() => codec.parse({ ...base, credits: null, reason: 'raw CLI diagnostic' })).toThrow()
+    })
+
+    it(`${face}: carries the current command directory and its connection identity through both session reads`, () => {
+      const snapshot = {
+        sessionId: 'session',
+        profileId: 'agent',
+        freshness: 'live',
+        editable: false,
+        configOptions: null,
+        modes: null,
+        currentModeId: null,
+        contextUsage: null,
+        note: null,
+        nativeCommands: {
+          connectionId: 'connection',
+          commands: [{ name: 'plan', description: 'Plan', inputHint: 'topic' }],
+        },
+      }
+      expect(
+        descriptors
+          .find((d) => d.method === 'agentSessionSnapshot')!
+          .result.create()
+          .parse(snapshot),
+      ).toEqual(snapshot)
+      const frame = { type: 'changed', snapshot }
+      expect(
+        descriptors
+          .find((d) => d.method === 'agentSessionFollow')!
+          .result.create()
+          .parse(frame),
+      ).toEqual(frame)
     })
   }
 })

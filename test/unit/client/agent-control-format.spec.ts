@@ -1,14 +1,19 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   agentControlFooter,
+  expandedAgentControlGroups,
   agentControlLabel,
   agentControlMenuGroups,
+  agentControlSummary,
+  showAgentToggleName,
   formatContextTokenCount,
   lastSuccessfulModelChoice,
   primaryAgentControlGroup,
   firstTurnIntentKey,
 } from '../../../src/client/ui/agent-session-controls.ts'
 import type { AcpAgentSessionSnapshotView } from '../../../src/client/data/acp-remote.ts'
+import { createComposerReview } from '../../../src/client/data/stores/composer-review.ts'
+import { ApprovalReviewBadge } from '../../../src/client/ui/ApprovalReviewBadge.ts'
 import { en, zh } from '../../../src/client/ui/locales.ts'
 import {
   beginFirstTurnIntent,
@@ -32,27 +37,155 @@ const snapshot = (overrides: Partial<AcpAgentSessionSnapshotView> = {}): AcpAgen
 })
 
 describe('ACP Agent control presentation', () => {
+  it('shows the selected secondary value, follows Agent resets and never borrows another model’s speed', () => {
+    const model = {
+      type: 'select' as const,
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      currentValue: 'luna',
+      options: [],
+    }
+    const speed = {
+      type: 'select' as const,
+      id: 'speed',
+      name: 'Speed',
+      category: 'model_config',
+      currentValue: 'fast',
+      options: [
+        { value: 'standard', name: 'Standard' },
+        { value: 'fast', name: 'Fast' },
+      ],
+    }
+    const input = snapshot({ configOptions: [model, speed] })
+    const summarize = (value: AcpAgentSessionSnapshotView, target = 'luna') => {
+      const groups = agentControlMenuGroups(value, t, target)
+      return agentControlSummary(groups, primaryAgentControlGroup(groups), [], 'config:speed')
+    }
+    expect(summarize(input)).toMatchObject({ visible: { current: 'Fast' }, details: ['Speed · Fast'], more: 0 })
+    expect(summarize(input, 'flash').visible).toBeUndefined()
+    expect(
+      summarize({ ...input, configOptions: [model, { ...speed, currentValue: 'standard' }] }).visible?.current,
+    ).toBe('Standard')
+    expect(summarize({ ...input, configOptions: [model] }).visible).toBeUndefined()
+    const groups = agentControlMenuGroups(input, t, 'luna')
+    const primary = primaryAgentControlGroup(groups)
+    expect(showAgentToggleName(groups.find(({ id }) => id === 'config:speed')!)).toBe(false)
+    const fast = agentControlMenuGroups(
+      snapshot({
+        configOptions: [
+          {
+            ...speed,
+            id: 'fast-mode',
+            name: 'Fast mode',
+            currentValue: 'disabled',
+            options: [
+              { value: 'enabled', name: 'On' },
+              { value: 'disabled', name: 'Off' },
+            ],
+          },
+        ],
+      }),
+      t,
+    ).find(({ id }) => id === 'config:fast-mode')!
+    expect(showAgentToggleName(fast)).toBe(true)
+    expect(agentControlSummary(groups, primary, expandedAgentControlGroups(groups, primary)).visible).toBeUndefined()
+  })
+
+  it.each([
+    ['codex', ['collaboration_mode', 'fast-mode']],
+    ['claude', ['fast']],
+    ['codebuddy', ['sandbox', 'multitask']],
+    ['devin', ['speed']],
+    ['opencode', []],
+    ['antigravity', []],
+  ] as const)('keeps %s control groups available in compact mode', (profileId, ids) => {
+    const groups = agentControlMenuGroups(
+      snapshot({ profileId, configOptions: ids.map((id) => ({ type: 'boolean', id, name: id, currentValue: false })) }),
+      (key) => zh[key],
+    )
+    const summary = agentControlSummary(groups, primaryAgentControlGroup(groups), [], ids[0] && 'config:' + ids[0])
+    expect(summary.details).toEqual(ids.map((id) => id + ' · ' + zh.agentControlOff))
+    expect(summary.more).toBe(Math.max(0, ids.length - 1))
+    expect(summary.visible?.name).toBe(ids[0])
+    expect(summary.visible?.current).toBe(ids.length ? zh.agentControlOff : undefined)
+  })
+
+  it('expands reported settings without duplicating the primary control or leaving an empty menu', () => {
+    const settings = ['mode', 'one', 'two', 'three'].map((id) => ({
+      kind: 'config' as const,
+      id,
+      name: id,
+      current: 'on',
+      choices: [
+        { id, label: 'On', current: true, disabled: false, write: { kind: 'config' as const, id, value: 'on' } },
+      ],
+    }))
+    const [first] = settings
+    expect(expandedAgentControlGroups(settings, first).map((group) => group.id)).toEqual(['one', 'two'])
+    expect(expandedAgentControlGroups(settings).map((group) => group.id)).toEqual(['mode'])
+    expect(expandedAgentControlGroups(settings.slice(0, 1))).toEqual([])
+    expect(expandedAgentControlGroups([{ ...first!, choices: [] }, ...settings.slice(1, 2)])).toEqual([])
+  })
+  it.each([en, zh])('distinguishes unsupported sessions from a temporarily unavailable reviewer', (copy) => {
+    for (const [view, label] of [
+      [{ state: 'ready', model: 'test' }, copy.reviewBadgeReady],
+      [{ state: 'reviewing', model: 'test' }, copy.reviewBadgeReviewing],
+      [{ state: 'manual', reason: 'agent' }, copy.reviewBadgeUnsupported],
+      [{ state: 'manual', reason: 'environment' }, copy.reviewBadgeUnsupported],
+      [{ state: 'manual', reason: 'reconnect' }, copy.reviewBadgeUnavailable],
+      [{ state: 'manual', reason: 'version', version: '2.99.0' }, copy.reviewBadgeUnavailable],
+    ] as const) {
+      const action = () => {}
+      const interactive = ApprovalReviewBadge({ view, t: (key) => copy[key], onOpen: action })
+      expect(interactive.props).toMatchObject({
+        openOnClick: true,
+        children: { props: { 'aria-haspopup': 'dialog', onClick: action } },
+      })
+      const badge = ApprovalReviewBadge({ view, t: (key) => copy[key] })
+      expect(badge.props).toMatchObject({
+        label,
+        openOnClick: true,
+        children: { type: 'button', props: { type: 'button', 'aria-label': label } },
+      })
+    }
+  })
+
+  it('keeps review status with its session when another view of that session changes or unmounts', () => {
+    const session = createComposerReview()
+    const otherSession = createComposerReview()
+    const ready = { state: 'ready', model: 'reviewer' } as const
+    const releaseFirst = session.publish('acp-local', ready)
+    const releaseSecond = session.publish('acp-other', { state: 'manual', reason: 'agent' })
+    expect(otherSession.store.getSnapshot()).toBeNull()
+    releaseSecond()
+    expect(session.store.getSnapshot()).toEqual({ provider: 'acp-local', view: ready })
+    const releaseCurrent = session.publish('acp-local', { state: 'model-unavailable' })
+    releaseFirst()
+    expect(session.store.getSnapshot()?.view.state).toBe('model-unavailable')
+    releaseCurrent()
+    expect(session.store.getSnapshot()).toBeNull()
+  })
+
   it('isolates a relay viewer’s pending send to its admitted share on the same mount', () => {
     const sessionId = 'same-session'
-    const base = 'https://relay.example/mount/'
-    const key = () => firstTurnIntentKey(sessionId, 'acp-agent', base + '?shareId=untrusted&token=private')
-    const owner = key()
-    const view = (shareId: string) =>
-      vi.stubGlobal('__DSH_LIVESHARE_VIEWER__', { basePath: '/mount', shareId, sessionId })
-    view('first-share')
-    const first = key()
+    const key = (shareId?: string) =>
+      firstTurnIntentKey(
+        sessionId,
+        'acp-agent',
+        'https://relay.example/mount/?shareId=untrusted&token=private',
+        shareId ? { basePath: '/mount', shareId, sessionId } : undefined,
+      )
+    const first = key('first-share')
     const intent = beginFirstTurnIntent(first, 0, { kind: 'mode', id: 'plan' })
     try {
-      expect(readFirstTurnIntent(owner)).toBeNull()
-      expect(first).not.toMatch(/untrusted|private/)
-      view('other-share')
       expect(readFirstTurnIntent(key())).toBeNull()
-      finishFirstTurnIntent(key(), intent)
-      view('first-share')
-      expect(readFirstTurnIntent(key())).toBe(intent)
+      expect(first).not.toMatch(/untrusted|private/)
+      expect(readFirstTurnIntent(key('other-share'))).toBeNull()
+      finishFirstTurnIntent(key('other-share'), intent)
+      expect(readFirstTurnIntent(key('first-share'))).toBe(intent)
     } finally {
       finishFirstTurnIntent(first, intent)
-      vi.unstubAllGlobals()
     }
   })
   it('keeps pending sends separate across same-origin Host mounts and reuses them on a reconnect', () => {
@@ -129,6 +262,56 @@ describe('ACP Agent control presentation', () => {
       ),
     ).toBeUndefined()
   })
+  it('retains the advertised legacy modes when a different option uses the id mode', () => {
+    const unrelated = [
+      { id: 'mode', category: 'model', type: 'select' as const, name: 'Model', currentValue: 'm', options: [] },
+      { id: 'mode', category: 'display', type: 'boolean' as const, name: 'Show details', currentValue: false },
+    ]
+    for (const option of unrelated) {
+      const groups = agentControlMenuGroups(snapshot({ configOptions: [option] }), t)
+      expect(primaryAgentControlGroup(groups)).toMatchObject({ id: 'mode', current: 'Plan' })
+      expect(groups.map((group) => group.kind)).toEqual(option.type === 'boolean' ? ['mode', 'config'] : ['mode'])
+    }
+  })
+
+  it('enables only exact deferred mode writes and keeps other cold settings read-only', () => {
+    const value = snapshot({
+      freshness: 'stale',
+      editable: false,
+      modeWritable: true,
+      configOptions: [
+        {
+          type: 'select',
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          currentValue: 'plan',
+          options: [{ value: 'plan', name: 'Auto review' }],
+        },
+        {
+          type: 'select',
+          id: 'theme',
+          name: 'Theme',
+          currentValue: 'plan',
+          options: [{ value: 'plan', name: 'Dark' }],
+        },
+        { type: 'boolean', id: 'flag', name: 'Flag', currentValue: true },
+      ],
+    })
+    const groups = agentControlMenuGroups(value, t)
+    expect(groups.map((group) => group.choices.map((choice) => choice.disabled))).toEqual([
+      [false],
+      [true],
+      [true, true],
+    ])
+    expect(agentControlLabel(value, t)).toBe('agentControlTitle:{} · Auto review')
+    expect(
+      agentControlMenuGroups({ ...value, modeWritable: false }, t).every((group) =>
+        group.choices.every((choice) => choice.disabled),
+      ),
+    ).toBe(true)
+  })
+
   it('leaves model and reasoning in the native picker, including on old Agent-managed conversations', () => {
     const value = snapshot({
       managedModel: { optionId: 'engine', confirmed: 'large' },
@@ -353,6 +536,7 @@ describe('ACP Agent control presentation', () => {
       group: 'Work modes',
       description: 'Plan before acting',
     })
+    expect(showAgentToggleName(groups[2]!)).toBe(true)
     expect(groups[2]?.choices).toMatchObject([
       { label: 'Off', current: true, write: { kind: 'config', id: 'fast', value: false } },
       { label: 'On', current: false, write: { kind: 'config', id: 'fast', value: true } },

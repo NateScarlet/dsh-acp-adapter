@@ -1,10 +1,12 @@
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage, LlmAdapter, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PostToolDecision } from '@deepseek-ai/dsh-tools'
@@ -106,13 +108,14 @@ async function createHarness(sessionId: string) {
   const fibers: Fiber[] = [
     await ctx.plugin(LlmRuntime),
     await ctx.plugin(SessionStore),
+    await ctx.plugin(MemorySessionDataService),
     await ctx.plugin(SessionProjectionRegistry),
     await ctx.plugin(SystemPrompt, {}),
     await ctx.plugin(ToolRuntime),
     await ctx.plugin(AgentRegistry),
-    await ctx.plugin(AgentLoop, { agents: [] }),
+    await ctx.plugin(AgentLoop),
   ]
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   cleanup.push(async () => {
     for (const fiber of fibers.reverse()) await fiber.dispose()
   })

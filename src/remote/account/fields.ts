@@ -2,6 +2,7 @@ import type { AcpAccountUsageView, AcpAccountWindow } from '../../contract/accou
 
 export type AccountFields = Pick<AcpAccountUsageView, 'plan' | 'credits' | 'windows'> & {
   readonly signInRequired?: true
+  readonly reason?: NonNullable<AcpAccountUsageView['reason']>
 }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -32,13 +33,24 @@ function codexCredits(value: unknown): AccountFields['credits'] {
   return typeof balance === 'string' && /^\d{1,20}(?:\.\d{1,12})?$/.test(balance) ? balance : { kind: 'available' }
 }
 
+function codexPlan(value: unknown): string | null {
+  const plan = label(value)
+  return plan?.toLowerCase() === 'unknown' ? null : plan
+}
+
 export function codexFields(accountResult: unknown, limitsResult: unknown): AccountFields {
   const result = record(accountResult)
   if (result.account === null && result.requiresOpenaiAuth === true)
     return { signInRequired: true, plan: null, credits: null, windows: [] }
   const account = record(result.account)
+  if (account.type === 'apiKey') return { plan: null, credits: null, windows: [], reason: 'codex-api-key' }
   if (account.type !== 'chatgpt') return { plan: null, credits: null, windows: [] }
+  const plan = codexPlan(account.planType)
   const response = record(limitsResult)
+  const hasSnapshot = [response.rateLimits, response.rateLimitsByLimitId].some(
+    (value) => value !== null && typeof value === 'object' && !Array.isArray(value),
+  )
+  if (!hasSnapshot) return { plan, credits: null, windows: [], reason: 'quota-failed' }
   const limits = record(response.rateLimits)
   // Some app servers report credits on the legacy snapshot and quota windows on its metered entry.
   const defaultId = typeof limits.limitId === 'string' ? limits.limitId : 'codex'
@@ -50,6 +62,7 @@ export function codexFields(accountResult: unknown, limitsResult: unknown): Acco
     limitName: limits.limitName ?? metered.limitName,
     primary: limits.primary ?? metered.primary,
     secondary: limits.secondary ?? metered.secondary,
+    individualLimit: limits.individualLimit ?? metered.individualLimit,
   })
   const seen = new Set([defaultId])
   for (const id of Object.keys(additional).sort()) {
@@ -60,10 +73,18 @@ export function codexFields(accountResult: unknown, limitsResult: unknown): Acco
     windows.push(...codexWindows(snapshot, seen.size - 1))
   }
   return {
-    plan: label(account.planType),
+    // account/read can lag a plan change. Only the default quota snapshot can supersede it.
+    plan: codexPlan(limits.planType) ?? codexPlan(metered.planType) ?? plan,
     credits: codexCredits(limits.credits ?? metered.credits),
     windows,
+    ...(!windows.length && { reason: 'quota-not-reported' as const }),
   }
+}
+
+function resetTime(seconds: unknown): number | null {
+  return typeof seconds === 'number' && seconds > 0 && Number.isSafeInteger(seconds * 1000) && seconds * 1000 <= 8.64e15
+    ? seconds * 1000
+    : null
 }
 
 function codexWindows(snapshot: Record<string, unknown>, index = 0): AcpAccountWindow[] {
@@ -79,13 +100,26 @@ function codexWindows(snapshot: Record<string, unknown>, index = 0): AcpAccountW
       ...(index > 0 || name !== null ? { bucketName: name } : {}),
       remainingPercent: 100 - bucket.usedPercent,
       minutes: typeof minutes === 'number' && Number.isSafeInteger(minutes) && minutes > 0 ? minutes : null,
-      resetsAt:
-        typeof seconds === 'number' && seconds > 0 && Number.isSafeInteger(seconds * 1000) && seconds * 1000 <= 8.64e15
-          ? seconds * 1000
-          : null,
+      resetsAt: resetTime(seconds),
+    })
+  }
+  const seat = record(snapshot.individualLimit)
+  if (percent(seat.remainingPercent, 100)) {
+    windows.push({
+      key: index === 0 ? 'individualLimit' : `individualLimit:${index}`,
+      ...(index > 0 || name !== null ? { bucketName: name } : {}),
+      scope: 'seat',
+      minutes: null,
+      remainingPercent: seat.remainingPercent,
+      resetsAt: resetTime(seat.resetsAt),
     })
   }
   return windows
+}
+
+function agyPercent(fraction: number): number {
+  // Preserve a small positive allowance instead of rounding it down to an explicit zero.
+  return Math.round(fraction * 10000) / 100 || fraction * 100
 }
 
 export function agyFields(payload: unknown): AccountFields {
@@ -98,11 +132,68 @@ export function agyFields(payload: unknown): AccountFields {
     windows.push({
       key,
       minutes: null,
-      remainingPercent: Math.round(bucket.remaining_fraction * 10000) / 100,
+      remainingPercent: agyPercent(bucket.remaining_fraction),
       resetsAt: Number.isFinite(reset) ? reset : null,
     })
   }
   return { plan: label(snapshot.plan_tier), credits: null, windows }
+}
+
+/** Headless agy returns the structured slash-command result alongside human-readable output. */
+export function agyUsageFields(payload: unknown): AccountFields {
+  const reply = record(payload)
+  const command = record(reply.command)
+  const data = record(command.data)
+  if (reply.status !== 'SUCCESS' || command.name !== 'usage' || !Array.isArray(data.groups))
+    throw new Error('Invalid Antigravity usage response')
+  const windows: AcpAccountWindow[] = []
+  const seen = new Set<string>()
+  for (const group of data.groups) {
+    const { buckets } = record(group)
+    if (!Array.isArray(buckets)) continue
+    for (const entry of buckets) {
+      const bucket = record(entry)
+      const key = bucket.id
+      if (typeof key !== 'string' || !/^[\w.-]{1,80}$/.test(key) || seen.has(key)) continue
+      const reset = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN
+      const times = {
+        minutes: bucket.window === '5h' ? 300 : bucket.window === 'weekly' ? 10080 : null,
+        resetsAt: Number.isFinite(reset) && reset > 0 ? reset : null,
+      }
+      if (percent(bucket.remaining_fraction, 1))
+        windows.push({ key, ...times, remainingPercent: agyPercent(bucket.remaining_fraction) })
+      else if (
+        typeof bucket.remaining_amount === 'number' &&
+        Number.isSafeInteger(bucket.remaining_amount) &&
+        bucket.remaining_amount >= 0
+      )
+        windows.push({ key, ...times, remainingPercent: null, remainingCount: bucket.remaining_amount })
+      else continue
+      seen.add(key)
+      if (windows.length === 32) break
+    }
+    if (windows.length === 32) break
+  }
+  return {
+    plan: label(data.plan_tier),
+    credits: null,
+    windows,
+    ...(!windows.length && { reason: 'quota-not-reported' as const }),
+  }
+}
+
+export function agyUsageFailure(diagnostic: string): AccountFields {
+  const empty = { plan: null, credits: null, windows: [] }
+  if (/eligibility check failed:.*not (?:currently )?available in your location/i.test(diagnostic))
+    return { ...empty, reason: 'location' }
+  if (/eligibility check failed:.*not eligible/i.test(diagnostic)) return { ...empty, reason: 'ineligible' }
+  if (
+    /api[ -]key/i.test(diagnostic) &&
+    /(?:not (?:available|supported)|unsupported|unavailable|AI Studio)/i.test(diagnostic)
+  )
+    return { ...empty, reason: 'api-key' }
+  if (/please sign in to view account usage/i.test(diagnostic)) return { ...empty, signInRequired: true }
+  return empty
 }
 
 export function hasAccountFields(fields: AccountFields): boolean {

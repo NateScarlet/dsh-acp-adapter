@@ -13,23 +13,42 @@
  * @module @zaimokuza/dsh-acp-adapter/contract/remote
  */
 
-export type AcpAccountProvider = 'codex' | 'devin' | 'antigravity'
+export type AcpAccountProvider = 'codex' | 'devin' | 'antigravity' | 'claude' | 'opencode'
+
+export type { AcpStorageView } from './storage.ts'
+export type { AcpReviewHistoryEntry, AcpReviewHistoryResponse } from './review-history.ts'
 export type { AcpCreatedAgentSession } from './created-agent-session.ts'
 export type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from './handoff.ts'
 
-export interface AcpAccountWindow {
+export type AcpAccountWindow = {
+  readonly scope?: 'seat'
   readonly key: string
   /** Public metered quota name, when Codex reports a named or additional bucket. */
   readonly bucketName?: string | null
   readonly minutes: number | null
-  readonly remainingPercent: number
   /** Unix milliseconds. */
   readonly resetsAt: number | null
-}
+} & (
+  | { readonly remainingPercent: number; readonly remainingCount?: never }
+  | { readonly remainingPercent: null; readonly remainingCount: number }
+)
 
 export interface AcpAccountUsageView {
-  readonly status: 'ready' | 'available' | 'unavailable' | 'unsupported' | 'signin-required'
+  /** The previous verified snapshot survived a temporary transport failure. checkedAt is still the original time. */
+  readonly stale?: true
+  /** Unless stale is set, partial reads retain only fields reported by this query. */
+  readonly status: 'ready' | 'partial' | 'available' | 'unavailable' | 'unsupported' | 'signin-required'
   readonly provider: AcpAccountProvider | null
+  readonly reason?:
+    | 'local-only'
+    | 'cli-upgrade'
+    | 'location'
+    | 'ineligible'
+    | 'api-key'
+    | 'codex-api-key'
+    | 'quota-failed'
+    | 'quota-not-reported'
+    | 'window-expired'
   readonly checkedAt: number | null
   readonly plan: string | null
   /** A decimal balance in provider units, or the explicit access reported in place of a balance. */
@@ -56,6 +75,7 @@ export interface AcpNativeForkErrorDetails {
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
+    'dsh-acp/handoff-budget': { readonly revision: number }
     'dsh-acp/config': AcpRemoteErrorDetails
     'dsh-acp/not-installed': AcpRemoteErrorDetails
     'dsh-acp/auth-required': AcpRemoteErrorDetails
@@ -189,8 +209,10 @@ export type AcpProbePhaseView = 'initialize' | 'session'
  * **密钥边界** 只回显 command/args/loginHint，env 永不在响应里（钉版）。
  */
 export interface AcpProviderHealth {
-  /** A successful probe identified a local review candidate with an unsupported CLI version. */
+  /** @deprecated Older Hosts may report a version-specific restriction. */
   readonly reviewVersionUnsupported?: true
+  /** Verified launch configuration for an explicit review selection. Settings managers only. */
+  readonly reviewIdentity?: string
   /** Available review models from a verified local peer. */
   readonly openCodeReviewModels?: readonly { readonly id: string; readonly name: string }[]
   readonly devinReviewModels?: readonly { readonly id: string; readonly name: string }[]
@@ -206,6 +228,8 @@ export interface AcpProviderHealth {
   readonly version: string | null
   /** 五态状态（派生规则见 src/domain/session/agent-state.ts）。 */
   readonly state: AcpAgentConfigState
+  /** Same configuration is being probed. State and diagnostics describe the last completed check. */
+  readonly checking?: true
   /** Configuration refusal is not a protocol probe or process failure. */
   readonly unavailableReason?: 'agent-retired'
   /**
@@ -309,6 +333,7 @@ export type AcpAuditSummaryCode =
   | 'restore.reused'
   | 'restore.resumed'
   | 'restore.loaded'
+  | 'restore.history'
   | 'replay.unavailable'
   | 'degradation.recorded'
   | 'filesystem.operation'
@@ -333,8 +358,24 @@ export interface AcpAuditTimelineEntry {
 
 export type AcpDiagnosticView = 'issues' | 'operations' | 'technical'
 
+export interface AcpAuditTimelineRequest {
+  readonly afterSeq?: number
+  readonly limit?: number
+  readonly view?: AcpDiagnosticView
+  /** Filtered views may scan from the newest durable record. Export and live readers default to ascending. */
+  readonly newestFirst?: boolean
+  /** Exclusive upper cursor for newest-first reads. */
+  readonly beforeSeq?: number
+  /** Start a bounded export at the latest records instead of the first stored record. */
+  readonly recent?: boolean
+  readonly captureSnapshot?: boolean
+  readonly snapshotHead?: number
+}
+
 /** Cursor-paged ACP audit ledger. Cursor is the last scanned per-session seq, including filtered-out records. */
 export interface AcpAuditTimelinePage {
+  /** Present on the opening page of an explicitly requested recent export. */
+  readonly omittedEarlier?: boolean
   readonly sessionId: string
   readonly entries: readonly AcpAuditTimelineEntry[]
   /** Fixed durable high-water mark used by every page in one export. */
@@ -351,19 +392,28 @@ export interface AcpAuditTimelinePage {
 
 /** Host-projected ACP activity journal row. This is not a DSH tool call and
  * never authorizes execution; it is an observable Agent activity record. */
-export type AcpActivityKindView = 'tool' | 'plan' | 'terminal' | 'diff' | 'resource' | 'delegated' | 'other'
+export type AcpActivityKindView =
+  'tool' | 'plan' | 'terminal' | 'diff' | 'resource' | 'delegated' | 'review-decline' | 'review-decision' | 'other'
 export type AcpActivityStatusView = 'running' | 'completed' | 'failed' | 'cancelled' | 'unfinished'
 export interface AcpActivityView {
   /** Large detail is fetched on expansion, at this exact revision. */
   readonly detailDeferred?: boolean
   /** Small file metadata for a stable collapsed tool summary. No file contents. */
   readonly detailPaths?: readonly string[]
+  readonly detailOperation?: 'write' | 'edit'
   /** Complete, normalized display fields. Independent from bounded raw diagnostics. */
   readonly display?: {
     readonly diffs?:
       readonly { readonly path: string; readonly oldText: string | null; readonly newText: string }[] | undefined
     readonly plan?:
-      readonly { readonly content: string; readonly status: 'pending' | 'in_progress' | 'completed' }[] | undefined
+      | readonly {
+          readonly content: string
+          readonly status: 'pending' | 'in_progress' | 'completed'
+          readonly priority?: 'low' | 'medium' | 'high' | undefined
+        }[]
+      | undefined
+    readonly planPath?: string | undefined
+    readonly planMarkdown?: string | undefined
     readonly unavailable?: 'too-large' | 'invalid' | undefined
   }
   readonly contentIndex?: number
@@ -389,7 +439,43 @@ export interface AcpActivitySnapshotView {
   readonly activities: readonly AcpActivityView[]
   readonly head: number
 }
+export interface AcpActivityWindowRequest {
+  readonly ownerDshSessionId: string
+  readonly promptAnchorMessageId: string
+  readonly afterActivitySeq?: number
+  /** Last returned activity ID disambiguates equal first-seen sequences in legacy data. */
+  readonly afterActivityId?: string
+  readonly limit?: number
+  readonly snapshotHead?: number
+}
+/** Current activity rows at a fixed watermark, ordered by first-seen sequence and ID. */
+export interface AcpActivityWindowPageView {
+  readonly sessionId: string
+  readonly activities: readonly AcpActivityView[]
+  readonly head: number
+  readonly nextActivitySeq: number | null
+}
+/** Bound host work and response size when many conversation nodes mount together. */
+export const ACP_ACTIVITY_WINDOW_BATCH_LIMIT = 16
+export interface AcpActivityWindowsRequest {
+  readonly ownerDshSessionId: string
+  readonly promptAnchorMessageIds: readonly string[]
+}
+export interface AcpActivityWindowsView {
+  readonly sessionId: string
+  readonly head: number
+  readonly windows: readonly {
+    readonly promptAnchorMessageId: string
+    readonly activities: readonly AcpActivityView[]
+    readonly nextActivitySeq: number | null
+  }[]
+}
+
 export interface AcpActivityPageView {
+  /** Physically scanned but unreadable revisions in a support snapshot. */
+  readonly unreadableRecords?: number
+  /** Present on the opening page of an explicitly requested recent export. */
+  readonly omittedEarlier?: boolean
   readonly sessionId: string
   readonly activities: readonly AcpActivityView[]
   readonly head: number
@@ -449,6 +535,8 @@ export interface AcpLiveSessionContinuity {
 export interface AcpHealthRequest {
   readonly recheck?: boolean
   readonly agentId?: string
+  /** Saving a launch config may already have triggered catalog discovery for the new configuration. */
+  readonly afterSave?: true
 }
 
 /** A committed ACP binding proves session ownership even after its registration
@@ -471,6 +559,8 @@ export type AcpRecoveryKind =
 export interface AcpRecoveryView {
   readonly dshSessionId: string
   readonly kind: AcpRecoveryKind
+  /** Live operation observed when diagnostics were read. A pending policy check can have several answerers. */
+  readonly waitStage?: 'agent' | 'tool' | 'reconnect' | 'permission'
   /** Volatile local settlement progress; omitted for stable recovery states. */
   readonly localStatus?: 'finishing-tools' | 'saving-results' | 'storage-error'
   readonly cause: string | null
@@ -479,6 +569,8 @@ export interface AcpRecoveryView {
   readonly acpSessionId: string | null
   readonly generation: number | null
   readonly interruptedTurnId: string | null
+  /** Proven DSH message owning the current uncertain dispatch, if retained. */
+  readonly interruptedMessageId?: string
   readonly lastAttemptAt: number | null
   readonly lastUserAction: string | null
   readonly updatedAt: number
@@ -513,6 +605,12 @@ export interface AcpAgentModeView {
   readonly description?: string | null
 }
 
+/** A whole-list announcement from this connected conversation's Agent. Never restored from disk or discovery. */
+export interface AcpNativeCommandDirectory {
+  readonly connectionId: string
+  readonly commands: readonly { readonly name: string; readonly description: string; readonly inputHint?: string }[]
+}
+
 /** A composer requesting pre-binding discovery must name its selected route. */
 export interface AcpSessionControlsTarget {
   readonly sessionId: string
@@ -521,7 +619,22 @@ export interface AcpSessionControlsTarget {
   readonly preselectionRevision?: number
 }
 
+/** Current eligibility and activity for this connection, independent of past audit events. */
+type ReviewAvailability =
+  | { readonly state: 'ready' | 'reviewing'; readonly model: string }
+  | { readonly state: 'manual'; readonly reason: 'agent' | 'environment' | 'reconnect' }
+  /** @deprecated Earlier Hosts reported fixed-version restrictions here. */
+  | { readonly state: 'manual'; readonly reason: 'version'; readonly version: string }
+  | { readonly state: 'model-unavailable' }
+
+export type AcpSessionApprovalReviewView = ReviewAvailability & {
+  /** Session-local invalidation for committed review facts. Open views reread the durable ledger. */
+  readonly historyRevision?: number
+}
+
 export interface AcpAgentSessionSnapshotView {
+  readonly nativeCommands?: AcpNativeCommandDirectory
+  readonly approvalReview?: AcpSessionApprovalReviewView
   /** Only a discovery hint. No write has been acknowledged by this conversation's Agent. */
   readonly preselection?: true
   readonly preselectionRevision?: number
@@ -579,8 +692,17 @@ export interface AcpApprovalChildView {
   readonly parentSessionId: string
   readonly name: string
   readonly mode: 'continuable' | 'one-shot'
+  /** Optional display identity for the one live binary ACP approval. Never authorizes an answer. */
+  readonly pendingApproval?: { readonly requestId: string; readonly toolCallId: string }
   /** Direct-child to descendant path; never includes unrelated or inherited history. */
   readonly path: readonly { readonly sessionId: string; readonly name: string }[]
+}
+
+export type { DelegationInteraction } from './delegation.ts'
+export interface AcpTeamInteractionView {
+  readonly interaction: import('./delegation.ts').DelegationInteraction | null
+  readonly defaultInteraction: import('./delegation.ts').DelegationInteraction
+  readonly availableBeforeMembers: boolean
 }
 
 /** ACP team management facts; unknown model state is explicit, never inherited from the Lead. */

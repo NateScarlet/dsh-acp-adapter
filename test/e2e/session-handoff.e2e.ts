@@ -1,13 +1,18 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
-import { launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
+import { lanBrowserOptions, launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
 import { launchAdapterWorld, root, type AdapterWorld } from './scaffold.ts'
 import { required } from './required.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { handoffWorkspaces } from '../../src/host/handoff/destination.ts'
+import { dockSessionBeside } from './session-panel.ts'
+import { openAcpPluginDetail, returnToConversation } from './plugin-panel.helpers.ts'
 import type { Page } from 'playwright'
+import { CREATOR_PLAN, type CreatorRecord } from '../mock-agent/creator-turn.ts'
 
 class HandoffSource extends LlmAdapter {
   summaries = 0
@@ -34,7 +39,7 @@ class HandoffSource extends LlmAdapter {
   }
 }
 
-async function prepare(host: AdapterWorld, page: Page, scenario: string) {
+async function prepare(host: AdapterWorld, page: Page, scenario: string, browser: TestBrowser) {
   const provider = 'handoff-fixture'
   const log = join(host.workspaceCwd, 'handoff-target.log')
   const sourceAdapter = new HandoffSource()
@@ -51,7 +56,15 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
         name: 'Handoff target',
         command: process.execPath,
         args: [join(root, 'test/mock-agent/mock-agent.ts')],
-        env: { HOME: host.workspaceCwd, MOCK_PROFILE: 'codex', MOCK_SCENARIO: 'regression', MOCK_LOG: log },
+        env: {
+          HOME: host.workspaceCwd,
+          MOCK_PROFILE: 'codex',
+          MOCK_SCENARIO: 'regression',
+          MOCK_LOG: log,
+          ...(scenario.startsWith('history') && {
+            MOCK_CREATOR_RESULTS: join(host.workspaceCwd, 'history-reads.jsonl'),
+          }),
+        },
       },
     },
   })
@@ -94,10 +107,10 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
   await host.ctx.agentDefaultModel.saveSelection(originalDefault)
   const defaultSettings = () =>
     required(host.ctx.settings.describe({ redactSecrets: true }).find((entry) => entry.ns === 'agent-default-model'))
-  const source = page.locator(`[data-conversation-session="${sourceId}"]`)
+  const source = page.locator(`[data-conversation-session="${sourceId}"]:visible`)
   const active = page.locator('[data-conversation-session]:visible').first()
-  const dialog = page.getByRole('dialog', { name: 'Changing Agents requires an independent session', exact: true })
-  const blank = dialog.getByRole('button', { name: 'Start a blank session', exact: true })
+  const dialog = page.getByRole('dialog', { name: /^Switch to .*Mock Model B$/ })
+  const blank = dialog.getByRole('button', { name: 'Start blank', exact: true })
   const handoff = dialog.getByRole('button', { name: 'Hand off session', exact: true })
   const editor = page.locator('[data-acp-handoff-editor]')
   const documentField = editor.getByRole('textbox', { name: 'Handoff document', exact: true })
@@ -107,12 +120,21 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
     await page.getByRole('menuitem', { name: /^Model/ }).click()
     await page.getByRole('menuitemradio', { name: 'Mock Model B', exact: true }).click()
     await blank.waitFor()
-    // The native picker saves its provisional default asynchronously. Wait for both
-    // that save and the restoration, so an early read of the old default cannot pass.
+    // The native picker and its compensation each save the profile and reconcile the Loader.
+    // A read between those two writes can still see either the initial or provisional default.
     await expect
-      .poll(() => defaultSettings().revision, { message: 'native model picker save and restoration' })
-      .toBeGreaterThanOrEqual(revision + 2)
-    expectOriginalDefault('after choosing the target in the source model menu')
+      .poll(
+        () => {
+          const saved = defaultSettings()
+          return {
+            bothWritesObserved: saved.revision >= revision + 2,
+            saved: saved.user,
+            active: host.ctx.agentDefaultModel.currentSelection(),
+          }
+        },
+        { timeout: 10_000, message: 'native model picker save and restoration' },
+      )
+      .toEqual({ bothWritesObserved: true, saved: originalDefault, active: originalDefault })
   }
   const expectOriginalDefault = (checkpoint: string) => {
     expect(defaultSettings().user, checkpoint).toEqual(originalDefault)
@@ -125,16 +147,7 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
   }
   const hasHistoryTool = async (id: string) => {
     const agent = required(host.ctx.agents.get(SessionId(id)))
-    const toolSet = await host.ctx.tools.resolve({
-      agent,
-      modelSelection: required(agent.model.current()),
-      signal: new AbortController().signal,
-    })
-    try {
-      return toolSet.view(agent).has('read_handoff_history')
-    } finally {
-      toolSet.dispose()
-    }
+    return host.ctx.tools.get('read_handoff_history', agent) !== undefined
   }
   const preview = async () => {
     await handoff.click()
@@ -148,12 +161,14 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
 
   return {
     host,
+    browser,
     page,
     source,
     active,
     sourceId,
     dialog,
     blank,
+    handoff,
     editor,
     documentField,
     sourceAdapter,
@@ -167,13 +182,48 @@ async function prepare(host: AdapterWorld, page: Page, scenario: string) {
   }
 }
 
+async function enterSourceCheckout(host: AdapterWorld, sourceId: string) {
+  const project = required(
+    required(handoffWorkspaces(host.ctx))
+      .list()
+      .find((row) => row.sessionIds.includes(SessionId(sourceId))),
+  )
+  const cwd = project.path
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' })
+  git('init', '--quiet')
+  git(
+    '-c',
+    'user.name=DSH Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    'commit',
+    '--allow-empty',
+    '-qm',
+    'base',
+  )
+  const checkout = join(cwd, 'feature-checkout')
+  git('worktree', 'add', '--quiet', '--detach', checkout)
+  const agent = required(host.ctx.agents.get(SessionId(sourceId)))
+  return { project, checkout: await host.ctx.workingDirectory.set(agent, checkout) }
+}
+
 async function withHandoff(scenario: string, run: (fixture: Awaited<ReturnType<typeof prepare>>) => Promise<void>) {
-  const host = await launchAdapterWorld()
+  const remoteAuthority = scenario === 'blank' && !process.env.DSH_E2E_ELECTRON ? 'acp-lan.test' : undefined
+  const host = await launchAdapterWorld({ remoteAuthority })
   let browser: TestBrowser | undefined
   try {
-    browser = await launchBrowser({ headless: true })
+    browser = await launchBrowser({
+      headless: true,
+      ...lanBrowserOptions(remoteAuthority),
+    })
     const page = await newEnglishPage(browser)
-    await run(await prepare(host, page, scenario))
+    const fixture = await prepare(host, page, scenario, browser)
+    if (remoteAuthority)
+      expect(await page.evaluate(() => [window.isSecureContext, typeof window.crypto.randomUUID])).toEqual([
+        false,
+        'undefined',
+      ])
+    await run(fixture)
   } finally {
     await browser?.close()
     await host.close()
@@ -199,6 +249,7 @@ it('creates a blank session by default without requesting source content or chan
       expectOriginalDefault,
       evidence,
     }) => {
+      const { project } = await enterSourceCheckout(host, sourceId)
       await choose()
       expect(sourceAdapter.summaries).toBe(0)
       expect(targetPrompts()).toHaveLength(0)
@@ -213,6 +264,9 @@ it('creates a blank session by default without requesting source content or chan
       await active.getByRole('button', { name: /^Select model, current Mock Model B/ }).waitFor()
       const blankId = required(await active.getAttribute('data-conversation-session'))
       expect(blankId).not.toBe(sourceId)
+      const blankAgent = required(host.ctx.agents.get(SessionId(blankId)))
+      expect(host.ctx.workingDirectory.get(blankAgent.session)).toBe(project.path)
+      expect(project.sessionIds).toContain(blankAgent.id)
       expect(await active.getAttribute('data-content-phase')).toBe('hero')
       expect(await active.getByText(/SOURCE_ONLY/).count()).toBe(0)
       expect((await active.locator('[data-composer-input]').innerText()).trim()).toBe('')
@@ -229,6 +283,72 @@ it('creates a blank session by default without requesting source content or chan
       expect(targetPrompts()).toHaveLength(1)
       expect(targetPrompts()[0]).not.toMatch(/SOURCE_ONLY|My unsent source draft|read_handoff_history/)
       await backToSource()
+    },
+  )
+})
+
+it('keeps legacy SSH delivery manual and copies the edited draft without history or active references', async () => {
+  await withHandoff(
+    'legacy-ssh',
+    async ({ host, page, choose, preview, editor, documentField, targetPrompts, hasHistoryTool, evidence }) => {
+      await choose()
+      const id = await preview()
+      const agent = required(host.ctx.agents.get(SessionId(id)))
+      const cwd = host.ctx.workingDirectory.get(agent.session)
+      const legacy = { cwd, environment: { id: 'legacy-test-host', cwd } }
+      agent.session.append('workspace-root/change', legacy)
+      const clipboard: string[] = []
+      await page.exposeFunction('captureHandoff', (text: string) => clipboard.push(text))
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async (text: string) =>
+              (window as unknown as { captureHandoff: (text: string) => Promise<void> }).captureHandoff(text),
+          },
+        })
+      })
+      const document = 'Edited draft @[source](dsh-session:Ingi)'
+      const instruction = 'Verify the tests with pnpm --filter @scope/app test and check dsh-session:Ingi'
+      await documentField.fill(document)
+      await editor.getByRole('textbox', { name: /What should happen next/ }).fill(instruction)
+      await editor.getByRole('button', { name: 'Send', exact: true }).click()
+      const copy = editor.getByRole('button', { name: 'Copy handoff', exact: true })
+      await copy.waitFor()
+      expect(clipboard).toHaveLength(0)
+      await copy.click()
+      await editor.getByText(/Document and task copied/).waitFor()
+      expect(clipboard).toHaveLength(1)
+      expect(clipboard[0]).toContain('Decode each JSON object once.')
+      const blocks = clipboard[0]!.split(/\r?\n\r?\n/u)
+      expect(JSON.parse(blocks[1]!)).toEqual({ document })
+      expect(JSON.parse(blocks[3]!)).toEqual({ instruction })
+      expect(clipboard[0]).not.toMatch(/SOURCE_ONLY|dsh-session:|@|read_handoff_history/)
+      expect(targetPrompts()).toHaveLength(0)
+      expect(await hasHistoryTool(id)).toBe(false)
+      if (evidence) await page.screenshot({ path: join(evidence, 'handoff-manual-copy.png'), animations: 'disabled' })
+      const originalSize = required(page.viewportSize())
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect.poll(() => editor.evaluate((form) => form.scrollWidth <= form.clientWidth + 1)).toBe(true)
+      await documentField.focus()
+      expect(await documentField.evaluate((field) => field.closest('label')?.firstChild?.textContent?.trim())).toBe(
+        'Handoff document',
+      )
+      await page.keyboard.press('Tab')
+      const task = editor.getByRole('textbox', { name: /What should happen next/ })
+      expect(await task.evaluate((field) => window.document.activeElement === field)).toBe(true)
+      await copy.scrollIntoViewIfNeeded()
+      if (evidence)
+        await page.screenshot({ path: join(evidence, 'handoff-manual-copy-390.png'), animations: 'disabled' })
+      await page.setViewportSize(originalSize)
+      await editor.getByRole('button', { name: 'Discard handoff', exact: true }).click()
+      await editor.waitFor({ state: 'hidden' })
+      const migration = page.locator('[data-acp-legacy-tool-environment]:visible')
+      await migration.waitFor()
+      if (evidence) await page.screenshot({ path: join(evidence, 'handoff-legacy-host.png'), animations: 'disabled' })
+      agent.session.append('workspace-root/change', { cwd })
+      await migration.waitFor({ state: 'hidden' })
+      expect(targetPrompts()).toHaveLength(0)
     },
   )
 })
@@ -310,14 +430,79 @@ it('sends only the edited handoff once when history access is off, including aft
   )
 })
 
+it('changes optional tools from plugin details and hands off only the summary', async () => {
+  await withHandoff('optional-tools', async (f) => {
+    const { host, page, editor } = f
+    const sourceAgent = required(host.ctx.agents.get(SessionId(f.sourceId)))
+    const canCreate = () => Boolean(host.ctx.tools.get('create_agent_session', sourceAgent))
+    const detail = await openAcpPluginDetail(page)
+    await detail.getByText('Sessions and collaboration', { exact: true }).click()
+    const create = detail.getByRole('switch', { name: 'Allow models to start Agent chats' })
+    const history = detail.getByRole('switch', { name: 'Allow handoff recipients to read the original chat' })
+    expect(await create.getAttribute('aria-checked')).toBe('true')
+    expect(await history.getAttribute('aria-checked')).toBe('true')
+    expect(canCreate()).toBe(true)
+    await create.click()
+    await expect.poll(canCreate).toBe(false)
+    expect(await history.getAttribute('aria-checked')).toBe('true')
+    await history.click()
+    await expect.poll(() => history.getAttribute('aria-checked')).toBe('false')
+    if (f.evidence)
+      await page.screenshot({ path: join(f.evidence, 'optional-session-tools.png'), animations: 'disabled' })
+
+    await returnToConversation(page, f.sourceId)
+    await f.choose()
+    await f.handoff.click()
+    await expect.poll(() => f.documentField.inputValue()).toBe('Generated brief containing SOURCE_ONLY')
+    expect(await editor.getByRole('checkbox').count()).toBe(0)
+    const targetId = required(await f.active.getAttribute('data-conversation-session'))
+    await editor.getByRole('button', { name: 'Send', exact: true }).click()
+    await f.active.getByText('E2E_DONE mock-model-b', { exact: true }).waitFor()
+    expect(f.targetPrompts()).toHaveLength(1)
+    expect(f.targetPrompts()[0]).toContain('Generated brief containing SOURCE_ONLY')
+    expect(f.targetPrompts()[0]).not.toContain('read_handoff_history')
+    expect(await f.hasHistoryTool(targetId)).toBe(false)
+
+    const settings = await openAcpPluginDetail(page)
+    const heading = settings.getByText('Sessions and collaboration', { exact: true })
+    await heading.waitFor()
+    if (!(await create.isVisible())) await heading.click()
+    await create.click()
+    await expect.poll(canCreate).toBe(true)
+    await history.click()
+    await expect.poll(() => history.getAttribute('aria-checked')).toBe('true')
+    expect(await f.hasHistoryTool(targetId)).toBe(false)
+  })
+}, 120000)
+
 it('grants history access only after the handoff is explicitly sent', async () => {
   await withHandoff(
     'history',
-    async ({ choose, preview, active, editor, hasHistoryTool, targetPrompts, expectOriginalDefault, backToSource }) => {
+    async ({
+      host,
+      page,
+      sourceId,
+      choose,
+      preview,
+      active,
+      editor,
+      hasHistoryTool,
+      targetPrompts,
+      expectOriginalDefault,
+      backToSource,
+    }) => {
+      const { project, checkout } = await enterSourceCheckout(host, sourceId)
       await choose()
       const grantedId = await preview()
+      const target = required(host.ctx.agents.get(SessionId(grantedId)))
+      expect(host.ctx.workingDirectory.get(target.session)).toBe(checkout)
+      expect(project.sessionIds).toContain(target.id)
       expect(targetPrompts()).toHaveLength(0)
-      await editor.getByRole('button', { name: 'Send', exact: true }).click()
+      const [deliveredTo] = await Promise.all([
+        host.whenTurnSettled(),
+        editor.getByRole('button', { name: 'Send', exact: true }).click(),
+      ])
+      expect(deliveredTo).toBe(grantedId)
       await active.getByText('E2E_DONE mock-model-b', { exact: true }).waitFor()
       expect(targetPrompts()).toHaveLength(1)
       expect(targetPrompts()[0]).toContain('Generated brief containing SOURCE_ONLY')
@@ -325,7 +510,207 @@ it('grants history access only after the handoff is explicitly sent', async () =
       expect(targetPrompts()[0]).not.toContain('My unsent source draft')
       expect(await hasHistoryTool(grantedId)).toBe(true)
       expectOriginalDefault('after delivering the handoff with history access')
+      const name = 'read_handoff_history'
+      const calls = [
+        { name, arguments: { query: 'source_only', role: 'user' } },
+        // The handoff summary was produced after the source cut, and an unsent draft is never a turn.
+        { name, arguments: { query: 'source_only', role: 'assistant' } },
+        { name, arguments: { query: 'unsent source draft' } },
+      ]
+      const plan = { label: 'history-search', fixtureAvailable: false, requiredTools: [name], calls }
+      const settled = host.whenTurnSettled()
+      await writeComposerDraft(page, active.locator('[data-composer-input]'), CREATOR_PLAN + JSON.stringify(plan))
+      await active.getByRole('button', { name: 'Send message', exact: true }).click()
+      expect(await settled).toBe(grantedId)
+      await active.getByText(`E2E_CREATOR_DONE ${plan.label}`, { exact: true }).waitFor()
+      const reads: CreatorRecord[] = readFileSync(join(host.workspaceCwd, 'history-reads.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      expect(reads.filter((row) => row.kind === 'failure')).toEqual([])
+      expect(reads.filter((row) => row.kind === 'call').map((row) => JSON.parse(row.text!))).toEqual([
+        { messages: [{ role: 'user', text: 'Please discuss SOURCE_ONLY.' }], nextCursor: null },
+        { messages: [], nextCursor: null },
+        { messages: [], nextCursor: null },
+      ])
       await backToSource()
+    },
+  )
+})
+
+it('rechecks an issued history cursor after the native workspace archive action', async () => {
+  await withHandoff('history-archive', async ({ host, page, active, sourceId, choose, preview, editor, evidence }) => {
+    const registry = required(handoffWorkspaces(host.ctx))
+    const project = required(registry.list().find((row) => row.sessionIds.includes(SessionId(sourceId))))
+    const composer = active.locator('[data-composer-input]')
+    const sendButton = active.getByRole('button', { name: 'Send message', exact: true })
+    const send = async (text: string, continuation = '') => {
+      await writeComposerDraft(page, composer, text)
+      if (continuation) {
+        // The prefix establishes Lexical's selection; insert the pagination fixture in one edit.
+        await page.keyboard.insertText(continuation)
+        expect(await composer.innerText()).toBe(text + continuation)
+      }
+      const [sessionId] = await Promise.all([host.whenTurnSettled(), sendButton.click()])
+      return sessionId
+    }
+    const tail = 'ARCHIVE_SECOND_PAGE'
+    expect(await send('ARCHIVE_FIRST_PAGE ', 'a'.repeat(9000) + tail)).toBe(sourceId)
+    await choose()
+    const target = await preview()
+    const [deliveredTo] = await Promise.all([
+      host.whenTurnSettled(),
+      editor.getByRole('button', { name: 'Send', exact: true }).click(),
+    ])
+    expect(deliveredTo).toBe(target)
+    await active.getByText('E2E_DONE mock-model-b', { exact: true }).waitFor()
+
+    const history = 'read_handoff_history'
+    const read = async (label: string, args: Record<string, unknown>) => {
+      const plan = { label, fixtureAvailable: false, requiredTools: [], calls: [{ name: history, arguments: args }] }
+      expect(await send(CREATOR_PLAN + JSON.stringify(plan))).toBe(target)
+      const records: CreatorRecord[] = readFileSync(join(host.workspaceCwd, 'history-reads.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((row) => JSON.parse(row))
+      return records.filter((row) => row.label === label)
+    }
+    const first = await read('first', { role: 'user' })
+    expect(first.find((row) => row.kind === 'complete')).toBeDefined()
+    const firstText = required(first.find((row) => row.kind === 'call')?.text)
+    expect(firstText).toContain('ARCHIVE_FIRST_PAGE')
+    expect(firstText).not.toContain(tail)
+    const cursor = JSON.parse(firstText).nextCursor
+    expect(typeof cursor).toBe('string')
+    const access = await read('before-archive', { cursor })
+    expect(access.find((row) => row.kind === 'call')?.text).toContain(tail)
+
+    const archive = async () => {
+      await page.locator(`[data-row-key="workspace:${project.id}"]`).click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Archive all sessions', exact: true }).click()
+    }
+    await writeComposerDraft(page, composer, 'E2E_STOP')
+    await sendButton.click()
+    await active.getByText('E2E_RUNNING', { exact: true }).waitFor()
+    await archive()
+    await page.getByText('1 session is still running. Stop it and try again.', { exact: true }).waitFor()
+    expect(registry.archivedSessionIds).not.toContain(SessionId(sourceId))
+    expect(registry.archivedSessionIds).not.toContain(SessionId(target))
+    if (evidence) await page.screenshot({ path: join(evidence, 'archive-active.png'), animations: 'disabled' })
+    const [stoppedId] = await Promise.all([
+      host.whenTurnSettled(),
+      page.getByRole('button', { name: 'Stop generating', exact: true }).click(),
+    ])
+    expect(stoppedId).toBe(target)
+    await archive()
+    await expect.poll(() => registry.archivedSessionIds).toEqual(expect.arrayContaining([sourceId, target]))
+    if (evidence) await page.screenshot({ path: join(evidence, 'archive-idle.png'), animations: 'disabled' })
+
+    // Reopen only the recipient so it can actually present the same cursor over MCP.
+    await host.ctx.workspaceController.unarchiveSession({ sessionId: SessionId(target) })
+    await page.locator(`[data-row-key="session:${target}"]`).click()
+    expect(registry.archivedSessionIds).toContain(SessionId(sourceId))
+    const firstPageDenied = await read('after-archive-first-page', { role: 'user' })
+    const nextPageDenied = await read('after-archive-next-page', { cursor })
+    for (const refused of [firstPageDenied, nextPageDenied]) {
+      expect(refused.find((row) => row.kind === 'directory')?.names).not.toContain(history)
+      expect(refused.find((row) => row.kind === 'call')?.text).toBe('ACP_TEAM_TOOL_UNAVAILABLE')
+      expect(refused.find((row) => row.kind === 'failure')).toBeDefined()
+      expect(refused.find((row) => row.kind === 'complete')).toBeUndefined()
+    }
+    if (evidence)
+      writeFileSync(
+        join(evidence, 'archive-handoff.json'),
+        JSON.stringify(
+          {
+            sourceId,
+            target,
+            cursor,
+            secondPageContainedTailBeforeArchive: true,
+            sourceRemainsArchived: true,
+            firstPageDenied,
+            nextPageDenied,
+          },
+          null,
+          2,
+        ),
+      )
+  })
+})
+
+it.each(['blank', 'handoff'] as const)(
+  'keeps a sidebar-only %s transition in the pane that chose it',
+  async (choice) => {
+    await withHandoff(
+      'sidebar-' + choice,
+      async ({
+        page,
+        choose,
+        sourceId,
+        blank,
+        handoff,
+        targetPrompts,
+        sourceAdapter,
+        editor,
+        hasHistoryTool,
+        evidence,
+      }) => {
+        await page.getByRole('button', { name: 'New session', exact: true }).last().click()
+        const main = page.locator('[data-conversation-session]:visible').first()
+        await expect.poll(() => main.getAttribute('data-conversation-session')).not.toBe(sourceId)
+        const mainId = await main.getAttribute('data-conversation-session')
+        const sourcePane = await dockSessionBeside(page, sourceId)
+        const pane = page.locator('[data-dockkit-pane]').filter({ has: sourcePane })
+        const paneId = required(await pane.getAttribute('data-dockkit-pane'))
+        await choose()
+        if (choice === 'blank') await blank.click()
+        else {
+          await handoff.click()
+          await editor.waitFor()
+        }
+        const destination = page.locator(
+          `[data-dockkit-pane="${paneId}"] [data-sidebar-chat] [data-conversation-session]:visible`,
+        )
+        await expect.poll(() => destination.getAttribute('data-conversation-session')).not.toBe(sourceId)
+        const id = required(await destination.getAttribute('data-conversation-session'))
+        expect(await main.getAttribute('data-conversation-session')).toBe(mainId)
+        expect(sourceAdapter.summaries).toBe(choice === 'blank' ? 0 : 1)
+        if (evidence)
+          await page.screenshot({ path: join(evidence, 'sidebar-' + choice + '.png'), animations: 'disabled' })
+        expect(targetPrompts()).toEqual([])
+        expect(await hasHistoryTool(id)).toBe(false)
+        if (choice === 'handoff') {
+          expect(await editor.getByRole('textbox', { name: 'Handoff document' }).inputValue()).toContain('SOURCE_ONLY')
+        } else {
+          expect(await destination.locator('[data-composer-input]').innerText()).not.toContain('SOURCE_ONLY')
+        }
+      },
+    )
+  },
+)
+
+it('shows the transfer choice only in the window that used the model picker', async () => {
+  await withHandoff(
+    'two-windows',
+    async ({ browser, host, sourceId, choose, page, dialog, targetPrompts, sourceAdapter }) => {
+      const observer = await newEnglishPage(browser)
+      try {
+        await observer.goto(host.authenticatedUrl)
+        await observer.locator(`[data-row-key="session:${sourceId}"]`).click()
+        const sameSource = observer.locator(`[data-conversation-session="${sourceId}"]:visible`)
+        await sameSource.getByText('Source session ready.', { exact: true }).waitFor()
+        await page.bringToFront()
+        await choose()
+        await sameSource.getByRole('button', { name: /^Select model, current source-model/ }).waitFor()
+        expect(await observer.getByRole('dialog', { name: /^Switch to / }).count()).toBe(0)
+        expect(await dialog.isVisible()).toBe(true)
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({ state: 'hidden' })
+        expect(targetPrompts()).toHaveLength(0)
+        expect(sourceAdapter.summaries).toBe(0)
+      } finally {
+        await observer.close()
+      }
     },
   )
 })

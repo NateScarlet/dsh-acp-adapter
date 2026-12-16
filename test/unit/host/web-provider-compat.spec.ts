@@ -1,11 +1,16 @@
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, symbols, type Plugin } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import WebRuntime from '@deepseek-ai/dsh-web'
@@ -80,11 +85,12 @@ async function harness(
   cleanup.push(() => ctx.fiber.dispose())
   await ctx.plugin(Loader)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   const selection = await livePlugin(ctx, WebRuntime, 'web', webConfig)
   let apiKey: string | undefined = 'test-host-api-key'
   const resolveCredential = vi.fn(async (_reference: string) => {
@@ -97,13 +103,20 @@ async function harness(
     resolve: resolveCredential,
     describe: async () => ({ configured: apiKey !== undefined }),
   } as never)
-  const resolveAccountToken = vi.fn(async (_endpoint: string) => 'test-native-account-token')
-  ctx.provide('deepseekAccount', { resolveToken: resolveAccountToken } as never)
+  const resolveAccountToken = vi.fn(async (_endpoint: string) => ({
+    headers: { 'x-dsh-auth-token': 'test-native-account-token' },
+    revoked: new AbortController().signal,
+    reject: async () => {},
+  }))
+  ctx.provide('deepseekAccount', { resolveRequestCredential: resolveAccountToken } as never)
+  const requireWeb = createRequire(import.meta.resolve('@deepseek-ai/dsh-web-deepseek-api'))
+  const { default: auth } = await import(pathToFileURL(requireWeb.resolve('@deepseek-ai/dsh-deepseek-auth')).href)
+  await ctx.plugin(auth)
   const provider = await livePlugin(ctx, webApi, 'web-deepseek-api', {})
   await ctx.plugin(toolWeb, {})
 
   async function connect(id: string, question: string, route = 'acp-test') {
-    const session = ctx.sessions.create(SessionId(id))
+    const session = await createLiveSession(ctx, { id: SessionId(id) })
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('request/context', { provider: route, model: 'test-model' })
@@ -122,6 +135,7 @@ async function harness(
       session,
       ctx,
       options: { provider: route, model: 'test-model' },
+      model: { current: () => ({ provider: route, model: 'test-model' }) },
       status: 'idle',
       inbox: { nextStep: [], nextTurn: [] },
       steer: vi.fn(),
@@ -130,18 +144,16 @@ async function harness(
     await ctx.agents.register(agent)
     const signal = new AbortController().signal
     const modelSelection = { provider: route, model: 'test-model' }
-    const toolSet = await ctx.tools.resolve({ agent, modelSelection, signal })
-    cleanup.push(() => toolSet.dispose())
+    const toolStep = ToolStep.capture(ctx.tools, agent)
     const admission = {
       agent,
-      toolSet,
+      toolStep,
       signal,
       turn: 1,
       step: 1,
-      definitions: new Map(toolSet.view(agent)),
       isActive: () => true,
     }
-    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, modelSelection, signal, toolSet })
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, modelSelection, signal, toolStep })
     const lease = await createDshToolBridge(
       ctx,
       id,

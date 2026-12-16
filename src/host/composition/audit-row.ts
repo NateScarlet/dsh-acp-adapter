@@ -33,6 +33,12 @@ export function auditTimelineRowOf(entry: AcpSidecarEntry): AcpAuditTimelineEntr
       subject = boundedAuditSubject(data['profileId'] ?? data['provider'] ?? data['agentSessionId'])
       break
     case 'permission': {
+      if (data['phase'] === 'elicitation-policy') {
+        summaryCode = 'permission.decided'
+        subject = boundedAuditSubject(data['toolName'])
+        status = boundedAuditSubject(data['decision'])
+        break
+      }
       if (data['phase'] === 'codebuddy-review') {
         summaryCode = 'permission.codebuddy-review'
         subject = boundedAuditSubject(data['toolName'])
@@ -53,11 +59,25 @@ export function auditTimelineRowOf(entry: AcpSidecarEntry): AcpAuditTimelineEntr
       if (data['phase'] === 'ai-review-started' || data['phase'] === 'ai-review-result') {
         summaryCode =
           data['phase'] === 'ai-review-started' ? 'permission.ai-review-started' : 'permission.ai-review-result'
+        const from = boundedAuditSubject(data['actorProfileId'])
+        const to = boundedAuditSubject(data['reviewProfileId'])
         subject = boundedAuditSubject(
-          data['reviewAgent'] === 'opencode' ? `OpenCode · ${String(data['model'])}` : data['model'],
+          from && to && from !== to
+            ? `${from} → ${to} · ${String(data['model'])}`
+            : data['reviewAgent'] === 'opencode'
+              ? `OpenCode · ${String(data['model'])}`
+              : data['model'],
         )
-        status = boundedAuditSubject(data['status'])
-        if (status === 'high' || status === 'timeout' || status === 'error') severity = 'warning'
+        status = data['status'] === 'unknown' ? 'review-effect-unknown' : boundedAuditSubject(data['status'])
+        if (
+          status === 'high' ||
+          status === 'review-effect-unknown' ||
+          status === 'timeout' ||
+          status === 'error' ||
+          data['taskScope'] === 'conflicts' ||
+          data['taskScope'] === 'unclear'
+        )
+          severity = 'warning'
         break
       }
       if (data['phase'] === 'pre-tool') {
@@ -69,6 +89,7 @@ export function auditTimelineRowOf(entry: AcpSidecarEntry): AcpAuditTimelineEntr
         summaryCode = 'permission.bridge'
         subject = boundedAuditSubject(data['toolName'] ?? data['toolCallId'])
         status = boundedAuditSubject(data['reason'])
+        if (status === 'invalid-patch') severity = 'warning'
         break
       }
       summaryCode = data['phase'] === 'asked' ? 'permission.asked' : 'permission.decided'
@@ -121,7 +142,10 @@ export function auditTimelineRowOf(entry: AcpSidecarEntry): AcpAuditTimelineEntr
       } else summaryCode = 'replay.unavailable'
       if (
         data['status'] === 'not-compared' &&
-        (data['method'] === 'reused' || data['method'] === 'resumed' || data['method'] === 'loaded')
+        (data['method'] === 'reused' ||
+          data['method'] === 'resumed' ||
+          data['method'] === 'loaded' ||
+          data['method'] === 'history')
       ) {
         summaryCode = `restore.${data['method']}`
       }

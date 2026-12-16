@@ -1,4 +1,6 @@
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -10,9 +12,11 @@ import { apply as installControl } from '@deepseek-ai/dsh-tool-subagent-control'
 describe('published native subagent tools survive the ACP bridge', () => {
   it.each(['Teams absent', 'Teams present with independent child'])('%s', async (scenario) => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+    ctx.tools.setRoot(new NativeToolRegistry())
     installControl(ctx)
     ctx.tools.register(
       defineTool({

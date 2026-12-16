@@ -12,7 +12,7 @@ import {
 import type { ComponentType, ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { StoredEntry, PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
   ChatSnapshot,
   ChatViewSlotProps,
@@ -33,10 +33,12 @@ import {
   renderNativeActivityTool,
 } from './AcpActivityNode.ts'
 import type { ActivityNodeProps, ActivityPresentationRow } from './AcpActivityNode.ts'
-import { mountNativeEntry, type EntryProps } from './native-tool-renderer.ts'
+import { composeNativeSlot, type EntryProps } from './native-tool-renderer.ts'
+import { forkDisplayCopy } from '../../contract/fork-messages.ts'
+import { createForkToolDisplay } from './fork-tool-display.ts'
 import { nativeHeaderViewRegistration, ownsNativeHeaderViews } from './native-header-views.ts'
-import type { AcpAuditViewVisibility } from './audit-view-visibility.ts'
 export { uniqueViewTabs } from './native-header-views.ts'
+import { activityViewport } from './activity-viewport.ts'
 import { ActivityAnchorSubscriptions } from './activity-anchor-subscriptions.ts'
 import {
   activityData,
@@ -49,7 +51,6 @@ export { activityBoundaries, finalAnswerStart } from './acp-chat-normalization.t
 
 type Dependencies = Pick<ActivityNodeProps, 'journalHub' | 't' | 'onOpenProjectedChild' | 'jsonStringWrapping'> & {
   readonly forkAt?: (sessionId: string, seq: number) => void
-  readonly auditVisibility?: AcpAuditViewVisibility
 }
 type NativeChatProps = ChatViewSlotProps & PropsRenderFactories
 
@@ -95,7 +96,6 @@ export interface ChatProjection {
   groupedEntries: readonly unknown[] | undefined
   nodes: Map<string, ChatConversationViewNode>
   timeline: ChatSnapshot['timeline'] | undefined
-  dirtySources: Set<SnapshotSource<unknown>>
   normalizationCache: Map<string, AcpNormalizationCacheEntry>
 }
 
@@ -133,8 +133,9 @@ const emptyProjectionBinding: ProjectionBinding = {
   projectionModeSource: emptyGroupRevisionSource,
 }
 
-export interface ChatProjectionChange {
+interface ChatProjectionChange {
   readonly nodes: ChatConversationViewNode[]
+  readonly nextNodes: Map<string, ChatConversationViewNode>
   readonly upserts: ChatConversationViewNode[]
   readonly replace: boolean
   readonly changed: boolean
@@ -162,7 +163,6 @@ export function createChatProjection(
     groupedEntries: undefined,
     nodes: new Map(),
     timeline: undefined,
-    dirtySources: new Set(),
     normalizationCache: new Map(),
   }
   projection.groupedView = {
@@ -190,6 +190,7 @@ export function stageChatProjection(
   const removed = [...projection.nodes.keys()].some((key) => !nextNodes.has(key))
   return {
     nodes,
+    nextNodes,
     upserts,
     replace: projection.initial || removed,
     changed: projection.initial || removed || upserts.length > 0 || projection.timeline !== original.timeline,
@@ -208,11 +209,19 @@ export function commitChatProjection(projection: ChatProjection, change: ChatPro
     chat = projection.builder.apply({ upserts: change.upserts, timeline: change.timeline })
   } else chat = projection.chatSource.getSnapshot()
   projection.initial = false
-  projection.nodes = new Map(change.nodes.map((node) => [node.key, node]))
+  projection.nodes = change.nextNodes
   projection.timeline = change.timeline
   const dirty = projection.chatSource.set(chat)
   let groupsChanged = false
-  const removedSourceKeys: GroupKey[] = []
+  // DSH supplies disjoint removes and upserts. Update only observed keys in
+  // that delta and finish installing the batch before notifying any reader.
+  const dirtySources: ReturnType<typeof groupSource>[] = []
+  const refreshGroup = (key: GroupKey) => {
+    const source = projection.groupSources.get(key)
+    if (source === undefined) return
+    // DSH keeps the reader stable across removal and reuse of a group key.
+    if (source.set(projection.snapshots.get(key))) dirtySources.push(source)
+  }
   const input = projection.builder.groupInput?.()
   const state = projection.groupState
   const updatedState =
@@ -223,27 +232,26 @@ export function commitChatProjection(projection: ChatProjection, change: ChatPro
     if (update !== null && update !== undefined) {
       groupsChanged = true
       if (update.groups.kind === 'replace') {
-        for (const key of projection.snapshots.keys()) projection.snapshots.delete(key)
+        projection.snapshots.clear()
         for (const snapshot of update.groups.snapshots)
           projection.snapshots.set(snapshot.key, snapshot as GroupSnapshot<ConversationGroupData<'chat'>>)
+        for (const key of projection.groupSources.keys()) refreshGroup(key)
       } else {
-        for (const key of update.groups.removes) projection.snapshots.delete(key)
-        for (const snapshot of update.groups.upserts)
+        for (const key of update.groups.removes) {
+          projection.snapshots.delete(key)
+          refreshGroup(key)
+        }
+        for (const snapshot of update.groups.upserts) {
           projection.snapshots.set(snapshot.key, snapshot as GroupSnapshot<ConversationGroupData<'chat'>>)
+          refreshGroup(snapshot.key)
+        }
       }
       if (update.entries !== undefined) projection.groupedEntries = update.entries
-      for (const [key, source] of projection.groupSources) {
-        if (source.set(projection.snapshots.get(key))) projection.dirtySources.add(source as SnapshotSource<unknown>)
-        if (!projection.snapshots.has(key)) removedSourceKeys.push(key)
-      }
-      for (const key of projection.snapshots.keys()) groupSource(projection, key)
     }
   }
   projection.builder.publish?.()
   if (dirty) projection.chatSource.publish()
-  for (const source of projection.dirtySources) source.publish()
-  projection.dirtySources.clear()
-  for (const key of removedSourceKeys) projection.groupSources.delete(key)
+  for (const source of dirtySources) source.publish()
   if (groupsChanged) {
     projection.groupRevision.set(projection.groupRevision.getSnapshot() + 1)
     projection.groupRevision.publish()
@@ -275,7 +283,7 @@ function NormalizedChat({
     () => ({ nodes: { values: () => selectedChat.nodes }, timeline: selectedChat.timeline }) as ChatSnapshot,
     [selectedChat.nodes, selectedChat.timeline],
   )
-  const [windows, setWindows] = useState<ReadonlyMap<string, ActivityWindow>>(new Map())
+  const [windows, setWindows] = useState<ReadonlyMap<string, ActivityWindow>>(() => new Map())
   const projectionRef = useRef<ChatProjection | undefined>(undefined)
   const projectionModeRef = useRef<SnapshotSource<number> | undefined>(undefined)
   if (projectionModeRef.current === undefined) projectionModeRef.current = new SnapshotSource(0)
@@ -283,17 +291,30 @@ function NormalizedChat({
   const subscriptionsRef = useRef<ActivityAnchorSubscriptions | undefined>(undefined)
   if (subscriptionsRef.current === undefined) subscriptionsRef.current = new ActivityAnchorSubscriptions()
   const subscriptions = subscriptionsRef.current
-  const anchors = new Map(
-    original.nodes.values().flatMap((node) => {
-      const data = activityData(node)
-      return data === undefined ? [] : [[activityWindowKey(data, props.sessionId), data] as const]
-    }),
-  )
-  const signature = JSON.stringify(
-    [...anchors].map(([key, data]) => [key, data.ownerDshSessionId, data.promptAnchorMessageId]),
-  )
+  const { anchors, turnByAnchor, signature } = useMemo(() => {
+    const turnByAnchor = new Map<string, number>()
+    const anchors = new Map(
+      selectedChat.nodes.flatMap((node) => {
+        const data = activityData(node)
+        if (!data) return []
+        const key = activityWindowKey(data, props.sessionId)
+        if (node.location.kind === 'step') turnByAnchor.set(key, node.location.turn.turn)
+        return [[key, data] as const]
+      }),
+    )
+    const signature = JSON.stringify(
+      [...anchors].map(([key, data]) => [
+        key,
+        data.ownerDshSessionId,
+        data.promptAnchorMessageId,
+        turnByAnchor.get(key),
+      ]),
+    )
+    return { anchors, turnByAnchor, signature }
+  }, [selectedChat.nodes, props.sessionId])
   useEffect(() => {
     const activeKeys = new Set(anchors.keys())
+    const inViewport = activityViewport(props.sessionId)
     setWindows((current) => {
       const next = new Map([...current].filter(([key]) => activeKeys.has(key)))
       return next.size === current.size ? current : next
@@ -306,12 +327,13 @@ function NormalizedChat({
         key,
         ownerDshSessionId: activityJournalSessionId(data, props.sessionId),
         promptAnchorMessageId: data.promptAnchorMessageId,
+        prioritize: () => inViewport(turnByAnchor.get(key) ?? -1),
       })),
       (key, handle) => {
         const rows = handle.snapshot()
         setWindows((current) => {
           const nextWindow = {
-            rows: visibleActivityRows(rows),
+            rows: visibleActivityRows(rows, props.sessionId),
             unavailable: !handle.ready() || handle.error() !== undefined,
           }
           const previous = current.get(key)
@@ -322,7 +344,7 @@ function NormalizedChat({
             previous.rows.every((row, index) => row === nextWindow.rows[index])
           )
             return current
-          const next = new Map([...current].filter(([activeKey]) => activeKeys.has(activeKey)))
+          const next = new Map(current)
           next.set(key, nextWindow)
           return next
         })
@@ -358,7 +380,7 @@ function NormalizedChat({
       projectionModeSource.set(projectionModeSource.getSnapshot() + 1)
       projectionModeSource.publish()
     }
-  }, [projection, change, props])
+  }, [projection, change])
   const binding = useMemo(() => ({ projectionRef, projectionModeSource }), [])
   const adapters = useProjectedChatHooks(props, binding)
   // Native history rows memoize their flow owner, including forkAt. A journal
@@ -368,17 +390,20 @@ function NormalizedChat({
     const sessionId = props.sessionId
     return fork === undefined ? undefined : (seq: number) => fork(sessionId, seq)
   }, [dependencies.forkAt, props.sessionId])
-  return h(
-    ProjectionContext.Provider,
-    { value: binding },
-    h(Native, {
-      ...props,
-      ...adapters,
-      ...(hasAcp && forkAt !== undefined && [...anchors.values()].some((data) => !data.historicalLookup)
-        ? { forkAt }
-        : {}),
-    } as unknown as EntryProps),
+  const projectedFork =
+    hasAcp && forkAt !== undefined && [...anchors.values()].some((data) => !data.historicalLookup) ? forkAt : undefined
+  // DSH subscribes to the projection itself. Keep its view mounted while
+  // staging journal updates so it never paints the previous snapshot again.
+  const content = useMemo(
+    () =>
+      h(Native, {
+        ...props,
+        ...adapters,
+        ...(projectedFork === undefined ? {} : { forkAt: projectedFork }),
+      } as unknown as EntryProps),
+    [Native, props, adapters, projectedFork],
   )
+  return h(ProjectionContext.Provider, { value: binding }, content)
 }
 
 /** Replace only Session data hooks; native viewport behavior stays on the flow. */
@@ -406,38 +431,30 @@ function useProjectedChatHooks(props: NativeChatProps, { projectionRef, projecti
       selector: (snapshot: unknown) => unknown,
       equal?: (left: unknown, right: unknown) => boolean,
     ) => {
-      void equal
-      const base = nativePropsRef.current.useConversation((snapshot: unknown) => snapshot)
       useSyncExternalStore(projectionModeSource.subscribe, projectionModeSource.getSnapshot)
       const current = projectionRef.current
       const chatSource = current?.chatSource ?? emptyChatSource
-      const chatSnapshot = useSyncExternalStore(chatSource.subscribe, chatSource.getSnapshot)
+      useSyncExternalStore(chatSource.subscribe, chatSource.getSnapshot)
       const groupRevision = current?.groupRevision ?? emptyGroupRevisionSource
-      const groupsSnapshot = useSyncExternalStore(groupRevision.subscribe, groupRevision.getSnapshot)
-      const conversation = useMemo(() => {
-        const active = current
-        const conversation = base as {
-          readonly views: { get(target: 'chat'): unknown; grouped(target: string): unknown }
-        }
-        if (active === undefined || base == null) return base
-        void chatSnapshot
-        void groupsSnapshot
-        return {
-          ...conversation,
+      useSyncExternalStore(groupRevision.subscribe, groupRevision.getSnapshot)
+      return nativePropsRef.current.useConversation((base) => {
+        const active = projectionRef.current
+        if (active === undefined || base == null) return base == null ? base : selector(base)
+        return selector({
+          ...base,
           views: {
-            ...conversation.views,
+            ...base.views,
             get: (target: string) =>
-              target === 'chat' ? active.chatSource.getSnapshot() : conversation.views.get(target as 'chat'),
+              target === 'chat' ? active.chatSource.getSnapshot() : base.views.get(target as 'chat'),
             grouped: (target: string) =>
               target === 'chat'
                 ? active.group === undefined
                   ? undefined
                   : active.groupedView
-                : conversation.views.grouped(target),
+                : base.views.grouped(target),
           },
-        }
-      }, [base, current, chatSnapshot, groupsSnapshot])
-      return conversation == null ? conversation : selector(conversation)
+        })
+      }, equal)
     }
     const useChatNode = (key: string, selector?: (node: ChatConversationViewNode | undefined) => unknown) => {
       const nativeSelector =
@@ -507,56 +524,11 @@ function NormalizedChatFlow({ Native, props }: { Native: ComponentType<EntryProp
   return h(Native, { ...props, ...adapters })
 }
 
-/** Shadow a native entry through the public slot API, preserving its full tree. */
-function composeSlot(
-  ctx: Context,
-  name: string,
-  select: (entry: StoredEntry) => boolean,
-  wrap: (Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode,
-  registration?: (entry: StoredEntry) => Record<string, unknown>,
-): void {
-  ctx.slots.inject(name as never, () => {
-    let current: StoredEntry | undefined
-    let release: (() => void) | undefined
-    const sync = (): void => {
-      const next = ctx.slots
-        .entries(name as never)
-        .find((entry) => entry.registrant !== 'acp-chat-normalization' && select(entry))
-      if (next === current) return
-      const oldRelease = release
-      release = undefined
-      current = next
-      oldRelease?.()
-      if (next !== undefined)
-        release = mountNativeEntry(ctx, next, name, {
-          registration: {
-            priority: (next.options.priority ?? 0) - 1,
-            registrant: 'acp-chat-normalization',
-            ...registration?.(next),
-          },
-          wrap,
-        })
-    }
-    const unsubscribe = ctx.slots.subscribe(name as never, sync)
-    sync()
-    return () => {
-      unsubscribe()
-      release?.()
-    }
-  })
-}
-
 export function installAcpAssistantStream(ctx: Context, dependencies: Dependencies): void {
-  if (dependencies.auditVisibility !== undefined) {
-    composeSlot(
-      ctx,
-      'conversation.session',
-      (entry) => entry.children?.['conversation.view'] !== undefined && entry.inject !== undefined,
-      (Native, props) => h(Native, props),
-      (entry) => nativeHeaderViewRegistration(entry, dependencies.auditVisibility),
-    )
-  }
-  composeSlot(
+  const localizeForkTool = createForkToolDisplay(() =>
+    ctx.locale.resolveText({ en: 'en', zh: 'zh' }) === 'zh' ? 'zh' : 'en',
+  )
+  composeNativeSlot(
     ctx,
     'conversation.view',
     (entry) => entry.options.id === 'chat',
@@ -569,37 +541,52 @@ export function installAcpAssistantStream(ctx: Context, dependencies: Dependenci
         dependencies,
       }),
   )
-  composeSlot(
+  composeNativeSlot(
     ctx,
     'conversation.chat.flow',
     () => true,
     (Native, props) => h(NormalizedChatFlow, { Native, props }),
   )
-  composeSlot(
+  composeNativeSlot(
     ctx,
     'conversation.session.header',
     ownsNativeHeaderViews,
     (Native, props) => h(Native, props),
-    (entry) => nativeHeaderViewRegistration(entry, dependencies.auditVisibility),
+    nativeHeaderViewRegistration,
+  )
+  // A shared Host persists a single message. Resolve its ACP copy in the viewer's
+  // locale whenever DSH renders the failure, including when reopening a side chat.
+  composeNativeSlot(
+    ctx,
+    'conversation.chat.node',
+    (entry) => entry.options.key === 'turn-error',
+    (Native, props) => {
+      const { node } = props as unknown as ChatNodeViewProps<'turn-error'>
+      const copy = forkDisplayCopy(node.data.code, node.data.message)
+      if (copy === undefined) return h(Native, props)
+      return h(Native, { ...props, node: { ...node, data: { ...node.data, message: ctx.locale.resolveText(copy) } } })
+    },
   )
   // Native tool nodes still use the native Tool tree. Only their sidecar detail
   // loader/inspector and external-child navigation belong to ACP.
-  composeSlot(
+  composeNativeSlot(
     ctx,
     'conversation.chat.node',
     (entry) => entry.options.key === 'tool-call',
     (Native, props) => {
       const owner = props as unknown as ChatNodeViewProps<'tool-call'> & PropsRenderFactories
       const row = (owner.node.data as { acpActivity?: ActivityPresentationRow }).acpActivity
-      return row === undefined
-        ? h(Native, props)
-        : h(ActivityRow, {
-            ...dependencies,
-            row,
-            openFile: owner.openFile,
-            useDisclosure: owner.useDisclosure,
-            renderTool: (full) => renderNativeActivityTool(owner, full, dependencies.t),
-          })
+      if (row !== undefined)
+        return h(ActivityRow, {
+          ...dependencies,
+          row,
+          openFile: owner.openFile,
+          useDisclosure: owner.useDisclosure,
+          renderTool: (full) => renderNativeActivityTool(owner, full, dependencies.t),
+        })
+      const { node } = owner
+      const root = localizeForkTool(node.data.root)
+      return h(Native, root === node.data.root ? props : { ...props, node: { ...node, data: { ...node.data, root } } })
     },
   )
   ctx.slots.inject('conversation.chat.node', () =>

@@ -1,12 +1,21 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
-import { RUN_CODE_NAME, TOOL_ABORTED_BEFORE_DISPATCH, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
+import {
+  RUN_CODE_NAME,
+  TOOL_ABORTED_BEFORE_DISPATCH,
+  ToolBatchExecutionError,
+  ToolRegistryUnavailableError,
+} from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolExecutionResult, ToolBatchResult } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import type { ApprovalReviewIntents } from '../subagent/approval-intent.ts'
 import type { ReadStepToolAdmission } from './step-tool-admissions.ts'
+import { currentTool } from './current-tool.ts'
+import { dshPatchSyntaxError, hasDynamicToolHost, type ReadNativeFileTools } from './native-file-routing.ts'
+import { nativeFileToolNames } from '../../contract/delegation.ts'
 import { ToolDirectoryOwner } from './tool-directory-owner.ts'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type * as acp from '@agentclientprotocol/sdk'
@@ -14,18 +23,23 @@ import { Server } from '@modelcontextprotocol/server'
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
 import { AcpHostSettlementError } from '../../runtime/session/mcp-lease.ts'
 import type { AcpMcpLease } from '../../runtime/session/mcp-lease.ts'
-import type { AcpPermissionCheck } from '../../domain/policy/permission-check.ts'
-import { rejectPermissionOnce, withDshTeamPermissionPresentation } from '../../domain/policy/permissions.ts'
+import { bridgeToolIdentity } from './bridge-tool-identity.ts'
+import { withDshTeamPermissionPresentation } from '../../domain/policy/permissions.ts'
 import {
   isAntigravityInteractionCall,
-  antigravityToolIdentity,
-  antigravityTitledTool,
   antigravityPresentationTool,
+  antigravityToolIdentity,
 } from '../../agents/antigravity.ts'
-import { codeBuddyDeferredInput } from '../../agents/codebuddy.ts'
-import { codexMcpInput, codexElicitationTool, codexConflictsWithTool } from '../../agents/codex.ts'
-import { devinTitledTool, devinToolTitleHint } from '../../agents/devin.ts'
-import { qualifiedMcpTool } from '../../agents/mcp-tool.ts'
+import {
+  codeBuddyConflictsWithTool,
+  codeBuddyDeferredInput,
+  exactCodeBuddyDeferredArguments,
+} from '../../agents/codebuddy.ts'
+import { codexConflictsWithTool, exactCodexMcpArguments } from '../../agents/codex.ts'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { toolFilesRecord } from '../../contract/tool-files.ts'
+import { confirmedToolFiles } from './tool-files.ts'
+import { hostProgramCalls, ProgramCallReceipts } from './program-call-receipts.ts'
 import { toolContent } from './tool-content.ts'
 import { generatedContextBlock } from '../../runtime/text-block-boundary.ts'
 import { ToolExecutionScheduler } from './tool-execution-scheduler.ts'
@@ -39,10 +53,12 @@ import type {
 } from '../../contract/live-diagnostic-trace.ts'
 import { performance } from 'node:perf_hooks'
 import { normalizeAntigravityPresentation, resolveAntigravityNativeTool } from './antigravity.ts'
-import { createTeamToolContext } from '../teams/tool-context.ts'
+import { bridgeDefinitions, bridgeInstructions } from './bridge-catalog.ts'
+export { createDshToolBridgeKey } from './bridge-catalog.ts'
 import { DEFERRED_WAIT_TEXT, DeferredWaitReceipts } from './deferred-wait-receipts.ts'
 import { redactSecretText } from '../../contract/redaction.ts'
 import { createAcpLogger } from '../../domain/observability/logging.ts'
+import { uniqueOpenCodeProjectTools } from '../../runtime/process/opencode-project-permissions.ts'
 import { toolDiscoveryInstructions } from '../../agents/compatibility.ts'
 
 const TEAM_TOOLS = [
@@ -58,14 +74,6 @@ const TEAM_TOOLS = [
   'team_task_get',
   'team_task_update',
 ] as const
-function bridgeInstructions(names: ReadonlyMap<string, ToolSchema>): string {
-  const skillRoute = names.has('skill')
-    ? 'The DSH MCP tool "skill" is listed; access DSH skill-catalog entries through that tool using its exact tools/list schema and names.'
-    : names.has(RUN_CODE_NAME)
-      ? `No direct DSH skill tool is listed. If DSH skill access is exposed through the generated SDK, call it inside "${RUN_CODE_NAME}" using the host-provided SDK instructions and listed schema; do not invent a direct skill tool.`
-      : 'No DSH skill-loading entry point is listed. Do not claim DSH skill-catalog entries are available through an Agent-native skill tool; explain that this DSH connection has no listed skill entry point.'
-  return `These are native DSH tools available to this session. DSH sandbox and approval policies apply to these tools; your own Agent tools retain their separate policies. Use the exact tool names and schemas from tools/list. Tools and skills discovered in DSH context, including skill-catalog entries, must use this session's DSH MCP tools; do not route them through the Agent's native skill invocation or private skill directory, and do not copy DSH skill files into that directory. This does not replace or modify the Agent's own skills. Do not assume or expose tools or permissions absent from this DSH connection. ${skillRoute}`
-}
 const diagnosticTools = new Set<string>(TEAM_TOOLS)
 const diagnosticErrorKinds = new Set<LiveDiagnosticErrorKind>([
   'ACP_PROTOCOL_ERROR',
@@ -355,90 +363,6 @@ function observeFeedbackAcceptance(
   }
 }
 
-function schemaValueKey(schemas: readonly ToolSchema[]): string {
-  const stable = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(stable)
-    if (value === null || typeof value !== 'object') return value
-    return Object.fromEntries(
-      Object.entries(value)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, item]) => [key, stable(item)]),
-    )
-  }
-  return JSON.stringify(
-    [...schemas].sort((left, right) => left.name.localeCompare(right.name)).map((schema) => stable(schema)),
-  )
-}
-
-function bridgeDefinitions(
-  ctx: Context,
-  sessionId: string,
-  schemas: readonly ToolSchema[] | undefined,
-  readAdmission?: ReadStepToolAdmission,
-) {
-  if (schemas === undefined) return undefined
-  const agent = ctx.get('agents', false)?.get(sessionId as never)
-  const tools = ctx.get('tools', false)
-  if (agent === undefined || tools === undefined) return undefined
-  const admission = readAdmission?.(agent)
-  if (readAdmission !== undefined && admission === undefined) return undefined
-  const teamContext = createTeamToolContext(ctx, agent)
-  const visible = new Map<string, ToolSchema>()
-  const duplicates = new Set<string>()
-  for (const schema of schemas) {
-    if (visible.has(schema.name)) duplicates.add(schema.name)
-    else visible.set(schema.name, schema)
-  }
-  const definitions = new Map<string, ToolSchema>()
-  const registrations = new Map<string, ToolDefinition>()
-  // The request owns callable declarations: PTC's run_code is deliberately
-  // outside the capability registry. Its nested calls still use this step's set.
-  for (const [name, schema] of [...visible].sort(([left], [right]) => left.localeCompare(right))) {
-    if (duplicates.has(name)) continue
-    if (name === RUN_CODE_NAME) {
-      definitions.set(name, schema)
-      continue
-    }
-    const definition = admission === undefined ? tools.executable(name, agent) : admission.definitions.get(name)
-    if (definition === undefined || tools.get(name, agent) !== definition) continue
-    definitions.set(name, definition)
-    registrations.set(name, definition)
-  }
-  const currentSchemaKey = schemaValueKey([...definitions.keys()].map((name) => visible.get(name)!))
-  return definitions.size === 0
-    ? undefined
-    : { agent, tools, teamContext, definitions, registrations, visible, currentSchemaKey }
-}
-
-/** Registry-owned identity keys track scoped tool and visible schema changes. */
-export function createDshToolBridgeKey(readAdmission?: ReadStepToolAdmission) {
-  const identities = new WeakMap<object, number>()
-  let nextIdentity = 0
-  const identity = (value: object): number => {
-    let id = identities.get(value)
-    if (id === undefined) {
-      id = ++nextIdentity
-      identities.set(value, id)
-    }
-    return id
-  }
-  return (ctx: Context, sessionId: string, schemas?: readonly ToolSchema[]): unknown => {
-    const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission)
-    return bridge === undefined
-      ? undefined
-      : JSON.stringify([
-          identity(bridge.agent),
-          bridge.currentSchemaKey,
-          ...[...bridge.registrations].map(([name, definition]) => [name, identity(definition)]),
-        ])
-  }
-}
-
-/**
- * Bridge the request's declared tools without enabling Host plugins. Production
- * callers pass the Host admission reader; omission permits only unconditional
- * registrations and executor-owned transport for standalone callers.
- */
 const TOOL_FAILURE_DETAIL_MAX = 1_000
 
 /** Report a batch failure by its cause; the wrapper message alone cannot be diagnosed. */
@@ -454,6 +378,7 @@ function toolFailureText(error: unknown): string {
   return safe(detail.length === 0 ? error.message : `${error.message}: ${detail}`)
 }
 
+/** Publish current root entries from the model request. A production lease borrows the Host step. */
 export async function createDshToolBridge(
   ctx: Context,
   sessionId: string,
@@ -461,6 +386,9 @@ export async function createDshToolBridge(
   wireProfile?: string,
   schemas?: readonly ToolSchema[],
   readAdmission?: ReadStepToolAdmission,
+  reviewIntents?: ApprovalReviewIntents,
+  readNativeFileTools?: ReadNativeFileTools,
+  readOpenCodeProjectTools?: () => readonly string[],
 ): Promise<AcpMcpLease | undefined> {
   const trace = ctx.get('acpLiveDiagnostics', false)
   const liveDiagnosticTraceEnabled = () => trace?.enabled() === true
@@ -469,17 +397,40 @@ export async function createDshToolBridge(
   const collectLiveDiagnostic = <T>(factory: () => T): T | undefined => trace?.collect(factory)
   const emitLiveDiagnostic = (event: Parameters<LiveDiagnosticTrace['emit']>[0]) => trace?.emit(event)
   const agents = ctx.get('agents', false)
-  const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission)
+  const bridge = bridgeDefinitions(
+    ctx,
+    sessionId,
+    schemas,
+    readAdmission,
+    readNativeFileTools,
+    readOpenCodeProjectTools,
+  )
   if (bridge === undefined || agents === undefined) return undefined
-  const { tools, agent, teamContext, definitions, registrations, visible } = bridge
+  const { tools, agent, teamContext, definitions, visible } = bridge
   const hasTeams = teamContext !== undefined
   const lifetime = new AbortController()
+  // OpenCode grants the MCP action by name before DSH resolves the target for each call.
+  const localProjectTools = bridge.readProjectTools().filter((name) => {
+    const tool = definitions.get(name)
+    return tool && !hasDynamicToolHost(tool)
+  })
+  const projectGrants = uniqueOpenCodeProjectTools(localProjectTools, definitions)
   const directory = new ToolDirectoryOwner({
     agent,
     tools,
     definitions,
-    registrations,
     lifetime: lifetime.signal,
+    ...(projectGrants.size > 0 && {
+      isProjectGrantWithdrawn: (name: string) => projectGrants.has(name) && !bridge.readProjectTools().includes(name),
+    }),
+    ...(readNativeFileTools && {
+      isRoutedToAgent: (definition: ToolDefinition) => {
+        const name = nativeFileToolNames.find((candidate) => candidate === definition.name)
+        return (
+          name !== undefined && readNativeFileTools()?.includes(name) === true && bridge.readRoutes([name]).has(name)
+        )
+      },
+    }),
     ...(readAdmission === undefined ? {} : { readAdmission }),
     // Cordis service lookup proxies do not establish actual owner identity.
     isConnectionAvailable: () =>
@@ -487,6 +438,7 @@ export async function createDshToolBridge(
       ctx.get('agents', false)?.get(sessionId as never) === agent &&
       (teamContext?.isLive() ?? true),
   })
+  const programCallReceipts = new ProgramCallReceipts()
   const deferredWaitReceipts = new DeferredWaitReceipts(sessionId)
   const identifiedWaitCalls = new Set<string>()
   const waitCallsWithOtherContent = new Set<string>()
@@ -586,123 +538,18 @@ export async function createDshToolBridge(
   const path = `/${randomBytes(32).toString('hex')}`
   // The connection owns caller identity. Keep native tool names intact so
   // upstream prompts, descriptions and plugin instructions share one contract.
-  const names = definitions
-  const scopedInstructions = bridgeInstructions(names)
+  const scopedInstructions =
+    bridgeInstructions(definitions) +
+    (bridge.routed.size === 0
+      ? ''
+      : ` For this workspace, the user selected Agent-native file operations for ${[...bridge.routed].sort().join(', ')}. Use an available native equivalent under its existing permissions. Respect explicit approval requirements and report unavailable operations.`)
   const presented = new Map<string, string>()
-  const identityOf = (call: acp.ToolCallUpdate): { tool?: string; source?: AcpPermissionCheck['identitySource'] } => {
-    if (wireProfile === 'antigravity') return antigravityToolIdentity(call, serverName)
-    const meta = call._meta?.claudeCode as { toolName?: unknown } | undefined
-    const candidates: Array<{ tool: string | undefined; source: AcpPermissionCheck['identitySource'] }> = []
-    const deferred = wireProfile === 'codebuddy' ? codeBuddyDeferredInput(call, serverName) : undefined
-    if (deferred) candidates.push({ tool: deferred.tool, source: 'codebuddy-deferred-input' })
-    if (wireProfile === 'codex' || wireProfile === 'codebuddy') {
-      const input = codexMcpInput(call, serverName)
-      if (input) candidates.push({ tool: input.tool, source: 'codex-input' })
-    }
-    if (meta?.toolName != null)
-      candidates.push({ tool: qualifiedMcpTool(serverName, meta.toolName), source: 'claude-meta' })
-    if (call._meta?.['cognition.ai/toolName'] != null)
-      candidates.push({ tool: qualifiedMcpTool(serverName, call._meta['cognition.ai/toolName']), source: 'devin-meta' })
-    if (typeof call.name === 'string' && call.name.startsWith('mcp__'))
-      candidates.push({ tool: qualifiedMcpTool(serverName, call.name), source: 'name' })
-    // Only runtime-specific, complete labels identify a server. A bare native
-    // name alone never grants approval; Devin may also repeat the exact native
-    // name alongside its complete server label, which must agree byte-for-byte.
-    if (candidates.length === 0 && wireProfile === 'devin') {
-      const title = devinTitledTool(call.title)
-      if (title !== undefined && (call.name == null || call.name === title))
-        candidates.push({ tool: title, source: 'devin-title' })
-    }
-    const first = candidates[0]
-    if (first === undefined) return call.name == null ? {} : { source: 'name' }
-    // A CodeBuddy connection may also send ordinary ACP-qualified calls; keep
-    // that pre-existing exact-name path. Codex metadata alone is not a
-    // substitute for CodeBuddy's deferred envelope on this runtime.
-    if (
-      wireProfile === 'codebuddy' &&
-      deferred === undefined &&
-      !candidates.some((candidate) => candidate.source === 'name')
-    )
-      return { source: first.source }
-    if (
-      first.tool === undefined ||
-      candidates.some((candidate) => candidate.tool !== first.tool) ||
-      (call.name != null &&
-        call.name !== first.tool &&
-        qualifiedMcpTool(serverName, call.name) !== first.tool &&
-        !(wireProfile === 'codebuddy' && deferred !== undefined && call.name === 'DeferExecuteTool'))
-    )
-      return { source: first.source }
-    return { tool: first.tool, source: first.source }
-  }
-  const definitionOf = (call: acp.ToolCallUpdate): ToolSchema | undefined => {
-    const tool = identityOf(call).tool
-    return tool === undefined ? undefined : names.get(tool)
-  }
-  const elicitationTarget = (request: acp.CreateElicitationRequest, call: acp.ToolCallUpdate | undefined) => {
-    const tool = wireProfile === 'codex' ? codexElicitationTool(request, call, serverName) : undefined
-    return tool === undefined ? undefined : names.get(tool)
-  }
-  const inspectPermission: NonNullable<AcpMcpLease['inspectPermission']> = async (request) => {
-    directory.clearPermission(request)
-    const captured = directory.capturePrompt()
-    const capturedPrompt = captured.signal
-    const call = request.toolCall
-    const identity = identityOf(call)
-    const meta = call._meta?.claudeCode as { toolName?: unknown } | undefined
-    const source = identity.source
-    const titleName =
-      wireProfile === 'devin'
-        ? devinToolTitleHint(call.title)
-        : wireProfile === 'antigravity'
-          ? antigravityTitledTool(call.title, serverName)
-          : undefined
-    const facts: Omit<AcpPermissionCheck, 'reason'> = {
-      ...(source === undefined ? {} : { identitySource: source }),
-      structuredIdentityPresent:
-        call.name != null ||
-        meta?.toolName != null ||
-        call._meta?.['cognition.ai/toolName'] != null ||
-        source === 'codex-input' ||
-        source === 'codebuddy-deferred-input' ||
-        source === 'antigravity-meta',
-      titleMatchesCurrentTool: titleName !== undefined && names.has(titleName),
-    }
-    // This lease owns only its advertised DSH tools. A native Agent tool has
-    // the ACP prompt/connection lifetime even when an unrelated Host tool
-    // registration has retired this bridge. A matching DSH title remains
-    // ambiguous evidence and must not bypass the bridge's liveness fence.
-    if (identity.tool === undefined && !facts.titleMatchesCurrentTool) return { ...facts, reason: 'identity-unmatched' }
-    if (!directory.isLive()) return { ...facts, reason: 'inactive-connection' }
-    if (capturedPrompt === undefined || capturedPrompt.aborted) return { ...facts, reason: 'inactive-prompt' }
-    const captureFence = (definition: ToolSchema, revocationOnly = false): AbortSignal =>
-      directory.capturePermission(request, captured, definition, revocationOnly)
-    const definition = identity.tool === undefined ? undefined : names.get(identity.tool)
-    if (definition === undefined) {
-      // An identified call to our own server with an unknown name cannot
-      // execute, even after approval. Do not ask a user to repair a protocol
-      // error, and never strip markup or guess arguments to make it runnable.
-      if (identity.tool !== undefined)
-        return { ...facts, reason: 'invalid-tool-name', response: rejectPermissionOnce(request) }
-      // A matching title alone cannot authorize execution. It only
-      // keeps this ambiguous manual question revocable with its advertised target.
-      const titleTarget = titleName === undefined ? undefined : names.get(titleName)
-      if (titleTarget !== undefined) captureFence(titleTarget, true)
-      return { ...facts, reason: 'identity-unmatched' }
-    }
-    // The tool was replaced or revoked after this connection advertised it.
-    // Approval could not make it executable, so refuse this one request and
-    // leave the connection's remaining tools usable.
-    if (!directory.isDefinitionLive(definition.name, definition))
-      return {
-        ...facts,
-        toolName: definition.name,
-        reason: 'invalid-tool-name',
-        response: rejectPermissionOnce(request),
-      }
-    captureFence(definition)
-    return { ...facts, toolName: definition.name, reason: 'approval-required' }
-  }
+  const { identityOf, definitionOf, elicitationTarget, inspectPermission } = bridgeToolIdentity(
+    wireProfile,
+    serverName,
+    definitions,
+    directory,
+  )
   const sessions = new Set<Server>()
   const calls = new Set<Promise<unknown>>()
   const waitForAcceptedCalls = async (): Promise<void> => {
@@ -724,7 +571,13 @@ export async function createDshToolBridge(
     queueMicrotask(() => {
       if (lifetime.signal.aborted) return
       for (const [name, running] of callsByTool) {
-        if (name === RUN_CODE_NAME || tools.get(name, agent) !== undefined) continue
+        try {
+          if (tools.get(name, agent) !== undefined) continue
+        } catch (error) {
+          // Root removal retires the directory, but the Host keeps an accepted batch's root.
+          if (error instanceof ToolRegistryUnavailableError) return
+          throw error
+        }
         for (const cancellation of running) cancellation.abort(new Error('DSH tool withdrawn'))
       }
     })
@@ -733,7 +586,12 @@ export async function createDshToolBridge(
   let pipelineOwnerClosing = false
   let pipeline: ToolExecutionPipeline | undefined
   const pipelineOwner = await ctx.inject(['tools'], (child) => {
-    pipeline = new ToolExecutionPipeline(child)
+    pipeline = new ToolExecutionPipeline(child, {
+      get: (name, scope, step) => {
+        const tool = currentTool(tools, name, scope)
+        return tool && (step === undefined || step.declares(tool)) ? tool : undefined
+      },
+    })
     child.effect(() => async () => {
       pipelineOwnerClosing = true
       lifetime.abort(new Error('DSH tools provider unloaded'))
@@ -788,9 +646,9 @@ export async function createDshToolBridge(
       const requestId = notification.params.requestId
       if (requestId !== undefined) activeCalls.get(requestId)?.abort()
     })
-    server.setRequestHandler('tools/list', async () => ({
-      tools: [...names]
-        .filter(([name, definition]) => directory.isDefinitionLive(name, definition, false))
+    server.setRequestHandler('tools/list', async () => {
+      const tools = [...definitions]
+        .filter(([, definition]) => directory.isDefinitionLive(definition, false))
         .map(([name]) => ({
           name,
           description: visible.get(name)!.description,
@@ -798,8 +656,20 @@ export async function createDshToolBridge(
             ...visible.get(name)!.parameters,
             type: 'object' as const,
           },
-        })),
-    }))
+        }))
+      if (liveDiagnosticTraceEnabled()) {
+        collectLiveDiagnostic(() =>
+          emitLiveDiagnostic({
+            type: 'mcp/tools/list',
+            sessionId: liveDiagnosticId('dsh-session', sessionId) ?? 'unavailable',
+            leaseId: diagnosticLeaseId ?? 'unavailable',
+            toolCount: tools.length,
+            catalogBytes: Buffer.byteLength(JSON.stringify(tools)),
+          }),
+        )
+      }
+      return { tools }
+    })
     server.setRequestHandler('tools/call', async (request, context) => {
       const requestId = context.mcpReq.id
       let diagnosticHandlerBase:
@@ -854,10 +724,10 @@ export async function createDshToolBridge(
       const callRecord: ToolCallRecord = {}
       callPrompt.calls.add(callRecord)
       const call = (async () => {
-        const definition = names.get(request.params.name)
+        const definition = definitions.get(request.params.name)
         if (!directory.isLive() || !sameAdmission() || directory.prompt === undefined || directory.prompt.aborted)
           throw new Error('ACP_TEAM_PROMPT_INACTIVE')
-        if (definition === undefined || !directory.isDefinitionLive(definition.name, definition))
+        if (definition === undefined || !directory.isDefinitionLive(definition))
           throw new Error('ACP_TEAM_TOOL_UNAVAILABLE')
         const running = callsByTool.get(definition.name) ?? new Set()
         callsByTool.set(definition.name, running.add(cancellation))
@@ -944,7 +814,7 @@ export async function createDshToolBridge(
                 name: definition.name,
                 arguments: args,
                 agent,
-                ...(callAdmission === undefined ? {} : { toolSet: callAdmission.toolSet }),
+                ...(callAdmission === undefined ? {} : { toolStep: callAdmission.toolStep }),
                 signal: dispatchSignal,
               }).kind,
             dispatchSignal,
@@ -964,7 +834,7 @@ export async function createDshToolBridge(
             callRecord.abortedBeforeDispatch = true
             throw new Error('ACP_TEAM_PROMPT_INACTIVE')
           }
-          if (!directory.isDefinitionLive(definition.name, definition)) {
+          if (!directory.isDefinitionLive(definition)) {
             // Replaced or revoked while queued: a known non-execution of this tool only.
             callRecord.abortedBeforeDispatch = true
             throw new Error('ACP_TEAM_TOOL_UNAVAILABLE')
@@ -1049,9 +919,15 @@ export async function createDshToolBridge(
             bodySignal.addEventListener('abort', onDispatchAbort, { once: true })
             if (bodySignal.aborted) onDispatchAbort()
           }
+          // Only the Host program scope can produce DSH PTC child events.
+          const programStart = definition.name === RUN_CODE_NAME && callAdmission ? agent.session.seq : undefined
           let result: ToolExecutionResult
           let batch: ToolBatchResult
           try {
+            const recordSpawn =
+              definition.name === 'subagent' && callAdmission
+                ? reviewIntents?.spawnResult(agent.session, callAdmission.turn, agent.session.seq, args.prompt)
+                : undefined
             batch = await agents.withInitiator(agent, () =>
               tools.execute({
                 calls: [
@@ -1063,7 +939,7 @@ export async function createDshToolBridge(
                   },
                 ],
                 agent,
-                ...(callAdmission === undefined ? {} : { toolSet: callAdmission.toolSet }),
+                ...(callAdmission === undefined ? {} : { toolStep: callAdmission.toolStep }),
                 signal: bodySignal,
               }),
             )
@@ -1071,6 +947,8 @@ export async function createDshToolBridge(
               throw new ToolBatchExecutionError(new Error('ACP_HOST_TOOL_RESULT_MISMATCH'), batch)
             }
             result = batch.results[0].result
+            if (!result.isError && !bodySignal.aborted && sameAdmission() && directory.isDefinitionLive(definition))
+              recordSpawn?.(result.meta)
             if (toolErrorInfoCode(result.error) === TOOL_ABORTED_BEFORE_DISPATCH)
               callRecord.abortedBeforeDispatch = true
             if (diagnosticEnabled && diagnosticBase !== undefined) {
@@ -1243,7 +1121,38 @@ export async function createDshToolBridge(
                 resultStatus: handlerIsError ? 'error' : 'success',
               })
             })
-          return { content, isError: result.isError }
+          // PTC already committed its children to the DSH session. Writing a root
+          // tool/result here would also insert an unmatched tool response into
+          // model history. Send only an opaque receipt, and let the existing
+          // ACP display row own these children if the peer echoes the receipt.
+          const programEvents =
+            programStart === undefined ? undefined : await agent.session.readEvents(programStart).catch(() => undefined)
+          if (
+            callAdmission &&
+            directory.prompt === executedPrompt &&
+            sameAdmission() &&
+            (programEvents || ['write', 'edit', 'apply_patch'].includes(definition.name)) &&
+            !bodySignal.aborted &&
+            directory.isDefinitionLive(definition) &&
+            !hasDynamicToolHost(definition) &&
+            agent.session.header.origin !== 'subagent' &&
+            !agent.session.header.delegationDepth
+          ) {
+            try {
+              const workspace = ctx.get('workingDirectory', false)?.get(agent.session)
+              const files =
+                workspace &&
+                confirmedToolFiles(callAdmission.turn, workspace, definition.name, result, hostCallId, programEvents)
+              if (files) appendPluginRecord(agent.session, toolFilesRecord, files)
+            } catch {
+              // A display failure must never invite a retry of a committed write.
+            }
+          }
+          const programMeta =
+            programEvents && directory.prompt === executedPrompt && sameAdmission()
+              ? programCallReceipts.issue(hostCallId, programEvents)
+              : undefined
+          return { content, isError: result.isError, ...(programMeta && { _meta: programMeta }) }
         } finally {
           releaseExecution?.()
         }
@@ -1320,8 +1229,17 @@ export async function createDshToolBridge(
   const listeners: Array<() => unknown> = []
   const lease: AcpMcpLease = {
     signal: lifetime.signal,
-    needsRefresh: () => directory.needsRefresh(),
-    instructions: `Current DSH tools connection: MCP server ${serverName}. ${toolDiscoveryInstructions(wireProfile)} ${scopedInstructions} Each session has its own connection and caller identity. Do not copy a connection address or server identity to another session.${hasTeams ? ' Agent names resolve within the caller’s subagent tree.' : ''} Pending DSH messages are delivered after you end the current response; give a brief progress update when asked to yield.`,
+    ...(projectGrants.size > 0 && {
+      openCodeProjectToolNames: () =>
+        [...projectGrants].filter((name) => directory.isDefinitionLive(definitions.get(name)!, false)),
+    }),
+    needsRefresh: () => {
+      if (directory.needsRefresh()) return true
+      if (readNativeFileTools === undefined) return false
+      const current = bridge.readRoutes()
+      return current.size !== bridge.routed.size || [...bridge.routed].some((name) => !current.has(name))
+    },
+    instructions: `Current DSH tools connection: MCP server ${serverName}. ${toolDiscoveryInstructions(wireProfile)} ${scopedInstructions} Keep this address and caller identity within this session.${hasTeams ? ' Agent names resolve within the caller’s subagent tree.' : ''} To yield, give a brief progress update and end your response to receive pending DSH messages.`,
     servers,
     ...(diagnosticLeaseId === undefined ? {} : { diagnosticLeaseId }),
     beginPrompt(signal, reportCallback, promptOrdinal, concludedCallback, bodySignal, successfulToolResultCallback) {
@@ -1336,6 +1254,7 @@ export async function createDshToolBridge(
       if (liveDiagnosticTraceEnabled()) leasePromptOrdinal++
       adapterPromptOrdinal = promptOrdinal
       presented.clear()
+      programCallReceipts.clear()
       deferredWaitReceipts.clear()
       identifiedWaitCalls.clear()
       waitCallsWithOtherContent.clear()
@@ -1405,8 +1324,9 @@ export async function createDshToolBridge(
         // Adapter replacement can replace both Agent and Session objects. A
         // replacement Session is eligible only when its immutable header and
         // complete original event prefix match the retained baseline.
-        const serviceContext = ctx.root ?? ctx
-        const currentAgents = serviceContext.get('agents', false) ?? (ctx.root === undefined ? agents : undefined)
+        const serviceContext = ctx[Context.root] ?? ctx
+        const currentAgents =
+          serviceContext.get('agents', false) ?? (ctx[Context.root] === undefined ? agents : undefined)
         const currentAgent = currentAgents?.get(sessionId as never)
         const sessions = serviceContext.get('sessions', false)
         const currentSession = sessions?.get(sessionId as never)
@@ -1474,13 +1394,27 @@ export async function createDshToolBridge(
     presentTool(call) {
       if (wireProfile === 'antigravity' && isAntigravityInteractionCall(call)) return call
       const identity = identityOf(call)
+      const previousName = presented.get(call.toolCallId)
+      const reportedTool = identity.tool ?? previousName
+      const program =
+        (identity.source !== undefined &&
+          identity.tool === undefined &&
+          !(identity.source === 'name' && call.name === RUN_CODE_NAME)) ||
+        (reportedTool !== undefined && reportedTool !== RUN_CODE_NAME)
+          ? undefined
+          : programCallReceipts.claim(call.toolCallId, call.rawOutput)
+      if (program !== undefined) {
+        presented.set(call.toolCallId, RUN_CODE_NAME)
+        // The Host consumer reads this symbol after the presentation callback.
+        return Object.assign({ ...call, name: RUN_CODE_NAME, title: RUN_CODE_NAME }, { [hostProgramCalls]: program })
+      }
       const deferred = wireProfile === 'codebuddy' ? codeBuddyDeferredInput(call, serverName) : undefined
       const acceptedDeferred =
         deferred?.tool !== undefined &&
         identity.source === 'codebuddy-deferred-input' &&
         identity.tool === deferred.tool
       const wrapperCall = deferred !== undefined
-      const definition = identity.tool === undefined ? undefined : names.get(identity.tool)
+      const definition = identity.tool === undefined ? undefined : definitions.get(identity.tool)
       if (wireProfile === 'codex') {
         // Nonempty ACP content may contain new diagnostics independent of the
         // prior rawOutput. Never hide it behind a remembered control receipt.
@@ -1494,7 +1428,7 @@ export async function createDshToolBridge(
         } else if (
           definition?.name === 'wait_agent' &&
           directory.isLive() &&
-          directory.isDefinitionLive(definition.name, definition) &&
+          directory.isDefinitionLive(definition) &&
           directory.prompt !== undefined &&
           !directory.prompt.aborted
         ) {
@@ -1517,26 +1451,29 @@ export async function createDshToolBridge(
       let name = definition?.name ?? (wrapperCall ? undefined : presented.get(call.toolCallId))
       if (name === undefined && wireProfile === 'antigravity') {
         const tool = antigravityPresentationTool(call, serverName)
-        name = (tool !== undefined && names.has(tool) ? tool : undefined) ?? resolveAntigravityNativeTool(call)
+        name = (tool !== undefined && definitions.has(tool) ? tool : undefined) ?? resolveAntigravityNativeTool(call)
       }
       if (name === undefined) return call
       presented.set(call.toolCallId, name)
-      const presentTeam = (result: acp.ToolCallUpdate): acp.ToolCallUpdate =>
-        teamContext !== undefined &&
-        definition !== undefined &&
-        (definition.name === 'subagent' ||
-          definition.name === 'subagent_fork' ||
-          definition.name === 'subagent_oar' ||
-          definition.name === 'send_message') &&
-        directory.isLive() &&
-        directory.isDefinitionLive(definition.name, definition) &&
-        directory.prompt !== undefined &&
-        !directory.prompt.aborted
-          ? withDshTeamPermissionPresentation(result, {
-              tool: definition.name,
-              ...(typeof agent.session?.header.cwd === 'string' ? { workspace: agent.session.header.cwd } : {}),
-            })
-          : result
+      const presentTeam = (result: acp.ToolCallUpdate): acp.ToolCallUpdate => {
+        if (
+          !teamContext ||
+          !definition ||
+          (definition.name !== 'subagent' &&
+            definition.name !== 'subagent_fork' &&
+            definition.name !== 'subagent_oar' &&
+            definition.name !== 'send_message') ||
+          !directory.isLive() ||
+          !directory.isDefinitionLive(definition) ||
+          !directory.prompt ||
+          directory.prompt.aborted
+        )
+          return result
+        // The native delegation tools inherit the parent's directory; none accepts a cwd argument.
+        const workspace =
+          definition.name === 'send_message' ? undefined : ctx.get('workingDirectory', false)?.get(agent.session)
+        return withDshTeamPermissionPresentation(result, { tool: definition.name, ...(workspace && { workspace }) })
+      }
 
       if (wireProfile !== 'antigravity') {
         return presentTeam({
@@ -1576,11 +1513,36 @@ export async function createDshToolBridge(
         : undefined
     },
     inspectPermission,
+    invalidPatchFeedback(call) {
+      // A matching qualified name must not override contradictory MCP metadata.
+      if (codeBuddyConflictsWithTool(call, serverName, 'apply_patch')) return
+      if (
+        call._meta &&
+        Object.hasOwn(call._meta, 'mcp') &&
+        antigravityToolIdentity(call, serverName).tool !== 'apply_patch'
+      )
+        return
+      // A permission envelope may carry additional approval context. Only unwrap
+      // the exact wire shape that established this tool's identity, never a
+      // presentation reconstructed from earlier streaming updates.
+      const wrapped =
+        wireProfile === 'codebuddy'
+          ? exactCodeBuddyDeferredArguments(call, serverName, 'apply_patch')
+          : wireProfile === 'codex'
+            ? exactCodexMcpArguments(call, serverName, 'apply_patch')
+            : undefined
+      const error = dshPatchSyntaxError(ctx, agent, definitions.get('apply_patch'), wrapped ?? call.rawInput)
+      if (!error) return
+      return {
+        text: 'DSH rejected the previous apply_patch request. ' + error,
+        isCurrentOwner: () => ctx.get('agents', false)?.get(agent.id) === agent,
+      }
+    },
     permissionSignal(request) {
       return directory.permissionSignal(request)
     },
-    validatePermissionDecision(request) {
-      return directory.validatePermission(request, () => definitionOf(request.toolCall))
+    validatePermissionDecision(request, peerIdentity) {
+      return directory.validatePermission(request, () => definitionOf(request.toolCall, peerIdentity))
     },
     elicitationSignal(request, toolCall) {
       const existing = directory.permissionSignal(request)
@@ -1598,7 +1560,7 @@ export async function createDshToolBridge(
     elicitationToolName(request, toolCall) {
       if (!directory.isLive() || directory.prompt === undefined || directory.prompt.aborted) return undefined
       const definition = elicitationTarget(request, toolCall)
-      if (definition === undefined || !directory.isDefinitionLive(definition.name, definition)) return undefined
+      if (definition === undefined || !directory.isDefinitionLive(definition)) return undefined
       // Only the plain, exact Agent question can be relabelled without losing extra context.
       return request.message === `Allow the ${serverName} MCP server to run tool "${definition.name}"?`
         ? definition.name
@@ -1660,6 +1622,14 @@ export async function createDshToolBridge(
     cancelWithdrawnToolCalls()
   }
   listeners.push(ctx.on('tools/change', refreshDirectory))
+  if (projectGrants.size > 0)
+    listeners.push(
+      ctx.on('session/event', (session, event) => {
+        if (session === agent.session && event.type === 'workspace-root/change') refreshDirectory()
+      }),
+    )
+  if (readNativeFileTools !== undefined || projectGrants.size > 0)
+    listeners.push(ctx.on('loader/volatile-update', refreshDirectory))
   listeners.push(
     ctx.on('agent/disposed', ({ agent: disposed }) => {
       if (disposed === agent) void lease.close()

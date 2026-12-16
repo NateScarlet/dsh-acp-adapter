@@ -3,9 +3,12 @@ import baseline from '../../fixtures/launch-identity-before-descriptor-removal.j
 import type { AcpLaunchFingerprintInput } from '../../../src/domain/session/launch-fingerprint.ts'
 import type { AcpStubAgentConfig } from '../../../src/domain/session/agent-config.ts'
 import {
+  ACP_PROFILE_INSTANCE,
   acpLaunchEnvironment,
   acpLaunchFingerprint,
   acpLaunchFingerprintsCompatible,
+  acpSessionLaunchCanContinue,
+  requiresNativeWindowsRestore,
   profileLaunchIdentityHash,
 } from '../../../src/domain/session/launch-fingerprint.ts'
 import { acpCanonicalHash16 } from '../../../src/persistence/sidecar.ts'
@@ -168,7 +171,145 @@ describe('effective launch environment identity', () => {
   })
 })
 
+describe('Windows native state directories', () => {
+  const profile = { name: 'Devin', command: 'devin.exe', args: ['acp'], env: {} }
+  const windows = (env: Record<string, string>, explicit: Record<string, string> = {}) =>
+    acpLaunchFingerprint({ platform: 'win32', profileId: 'local', config: { ...profile, env: explicit }, env })
+
+  it.each(['USERPROFILE', 'APPDATA', 'LOCALAPPDATA'])('compares the effective %s without retaining its path', (key) => {
+    const first = windows({ [key]: 'C:\\User A\\Native' })
+    const same = windows({ [key.toLowerCase()]: 'c:/User A/Native' })
+    const moved = windows({ [key]: 'D:/User B/Native' })
+    expect(acpSessionLaunchCanContinue(first, same)).toBe(true)
+    expect(acpSessionLaunchCanContinue(first, moved)).toBe(false)
+    expect(acpLaunchFingerprintsCompatible(first, moved)).toBe(false)
+    expect(JSON.stringify(first)).not.toContain('User A')
+
+    const override = { [key.toLowerCase()]: 'D:/pinned' }
+    expect(windows({ [key]: 'C:/ambient' }, override)).toEqual(windows({ [key]: 'C:/different' }, override))
+    expect(acpSessionLaunchCanContinue(windows({}, override), windows({}, { [key]: 'D:/different' }))).toBe(false)
+  })
+
+  it('uses the last case-insensitive profile override just like the Windows subprocess provider', () => {
+    const pinned = windows({}, { AppData: 'D:/one', APPDATA: 'D:/two' })
+    expect(pinned).toEqual(windows({ APPDATA: 'C:/ambient' }, { appdata: 'D:/two' }))
+    expect(acpSessionLaunchCanContinue(pinned, windows({}, { APPDATA: 'D:/two', AppData: 'D:/one' }))).toBe(false)
+  })
+
+  it('does not attach the ambient Devin AppData roots to unrelated Agents or the host user home to WSL', () => {
+    const current = (command: string, value: string) =>
+      acpLaunchFingerprint({
+        ...baseInput(),
+        platform: 'win32',
+        config: { name: 'Other', command, args: [], env: {} },
+        env: { APPDATA: value, LOCALAPPDATA: value, USERPROFILE: command === 'wsl.exe' ? value : 'C:/user' },
+      })
+    for (const command of ['other.exe', 'wsl.exe'])
+      expect(current(command, 'C:/original')).toEqual(current(command, 'C:/other'))
+    const posix = (dir: string) =>
+      acpLaunchFingerprint({
+        profileId: 'devin',
+        platform: 'linux',
+        config: profile,
+        env: { APPDATA: dir, USERPROFILE: dir },
+      })
+    expect(posix('/one')).toEqual(posix('/two'))
+  })
+
+  it.each([
+    ['wsl.exe', true],
+    ['C:\\Windows\\System32\\OpenSSH\\ssh.exe', true],
+    ['docker.exe', true],
+    ['opencode', false],
+  ] as const)('keeps the previous execution identity for %s with localExecution=%s', (command, localExecution) => {
+    const config = { ...profile, command, args: ['server-a'], env: { https_proxy: 'server-a', Mx_Profile: 'work' } }
+    const input = { profileId: 'local', config, localExecution }
+    const saved = acpLaunchFingerprint({ ...input, platform: 'linux', env: {} })
+    const current = acpLaunchFingerprint({
+      ...input,
+      platform: 'win32',
+      env: { USERPROFILE: 'D:/changed', APPDATA: 'D:/other' },
+    })
+    expect(current).toEqual(saved)
+    expect(acpLaunchFingerprintsCompatible(saved, current)).toBe(true)
+    expect(current.envKeys).toContain('https_proxy')
+    expect(current.nativeStateEnv?.some(({ key }) => key === 'USERPROFILE')).toBe(false)
+    const moved = acpLaunchFingerprint({
+      ...input,
+      platform: 'win32',
+      env: {},
+      config: { ...config, env: { ...config.env, Mx_Profile: 'another-account' } },
+    })
+    expect(acpSessionLaunchCanContinue(saved, moved)).toBe(false)
+    if (localExecution) {
+      expect(acpSessionLaunchCanContinue(saved, { ...current, args: ['server-b'] })).toBe(false)
+    }
+  })
+
+  it('retains bounded continuation only for a format-only migration when an inherited root was unrecorded', () => {
+    // The previous implementation treated key casing like POSIX and did not record Windows ambient roots.
+    const legacy = acpLaunchFingerprint({
+      profileId: 'local',
+      platform: 'linux',
+      config: {
+        ...profile,
+        env: { AppData: 'C:/my-data', CodeX_HoMe: 'C:/explicit' },
+      },
+      env: { CODEX_HOME: 'C:/ambient' },
+    })
+    const same = windows({ USERPROFILE: 'C:/user' }, { APPDATA: 'C:/my-data', CODEX_HOME: 'C:/explicit' })
+    expect(requiresNativeWindowsRestore(legacy, same)).toBe(false)
+    for (const changed of [
+      { ...same, command: 'other.exe' },
+      { ...same, args: ['acp', '--verbose'] },
+      { ...same, executableOverride: { name: 'CUSTOM', present: true } },
+      windows({}, { APPDATA: 'C:/my-data', CODEX_HOME: 'C:/explicit', DEBUG: 'on' }),
+    ]) {
+      expect(acpSessionLaunchCanContinue(legacy, changed)).toBe(true)
+      expect(requiresNativeWindowsRestore(legacy, changed)).toBe(true)
+    }
+    expect(acpLaunchFingerprintsCompatible(legacy, same)).toBe(false)
+    expect(acpSessionLaunchCanContinue(legacy, same)).toBe(true)
+    expect(acpSessionLaunchCanContinue(legacy, windows({}, { APPDATA: 'C:/other', CODEX_HOME: 'C:/explicit' }))).toBe(
+      false,
+    )
+    expect(acpSessionLaunchCanContinue(legacy, windows({}, { CODEX_HOME: 'C:/explicit' }))).toBe(false)
+    const explicit = { USERPROFILE: 'C:/user', APPDATA: 'C:/roaming', LOCALAPPDATA: 'C:/local' }
+    const known = acpLaunchFingerprint({
+      profileId: 'local',
+      platform: 'linux',
+      config: { ...profile, env: explicit },
+      env: {},
+    })
+    expect(acpSessionLaunchCanContinue(known, windows({}, explicit))).toBe(true)
+    expect(requiresNativeWindowsRestore(known, windows({}, explicit))).toBe(false)
+    expect(requiresNativeWindowsRestore(same, windows({}))).toBe(false)
+  })
+})
+
 describe('registry reference upgrade continuity', () => {
+  it('permits ordinary launcher maintenance only for the same installed session destination', () => {
+    const input = baseInput()
+    const before = acpLaunchFingerprint(input)
+    const after = acpLaunchFingerprint({
+      ...input,
+      config: { ...input.config, command: '/opt/wrapper', args: ['--verbose'], env: { LOG_LEVEL: 'debug' } },
+    })
+    expect(acpSessionLaunchCanContinue(before, after)).toBe(true)
+    expect(acpLaunchFingerprintsCompatible(before, after)).toBe(false)
+    for (const config of [
+      { ...input.config, [ACP_PROFILE_INSTANCE]: 'new-install' },
+      { ...input.config, runtime: 'claude' as const },
+      { ...input.config, env: { CODEX_HOME: '/other' } },
+      { ...input.config, env: { OPENAI_BASE_URL: 'https://other.example' } },
+      { ...input.config, env: { ANTHROPIC_API_KEY: 'different-key' } },
+      { ...input.config, args: ['--account', 'work'] },
+      { ...input.config, command: 'ssh', args: ['other', 'agent'] },
+    ])
+      expect(acpSessionLaunchCanContinue(before, acpLaunchFingerprint({ ...input, config }))).toBe(false)
+    expect(acpSessionLaunchCanContinue({ ...before, nativeStateEnv: null }, after)).toBe(false)
+  })
+
   it('ignores retired reference versions, retaining execution identity fields', () => {
     const current = acpLaunchFingerprint(baseInput())
     const old = { ...current, adapterVersion: '1.6.2', wrappedCliVersion: '0.36.1' }
@@ -197,7 +338,9 @@ describe('persisted identity across descriptor removal', () => {
   it.each(baseline)(
     'preserves the previous fingerprint for $input.profileId / $input.config.name',
     ({ input, expectedHash }) => {
-      expect(acpCanonicalHash16(acpLaunchFingerprint(input as AcpLaunchFingerprintInput))).toBe(expectedHash)
+      expect(
+        acpCanonicalHash16(acpLaunchFingerprint({ ...(input as AcpLaunchFingerprintInput), platform: 'linux' })),
+      ).toBe(expectedHash)
     },
   )
 })

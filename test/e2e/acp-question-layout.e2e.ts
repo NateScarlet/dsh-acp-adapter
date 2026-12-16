@@ -66,7 +66,7 @@ async function geometry(card: Locator) {
     const { x, y, width, height } = element.getBoundingClientRect()
     return {
       card: { x, y, width, height },
-      header: rect('header'),
+      header: rect('[data-question-scope]'),
       operation: rect('[data-question-operation]'),
       detail: rect('[data-question-detail] p'),
       body: rect('[data-question-scroll]'),
@@ -253,6 +253,7 @@ it('keeps ACP fixed choices usable across keyboard, themes, narrow windows, fail
       Array.from({ length: 20 }, (_, i) => `Choice ${i + 1}: ${'unbrokenlabel'.repeat(8)}`),
     )
     await start('Question long content control')
+    const scope = card.getByRole('region', { name: 'Authorization scope', exact: true })
     for (const width of [375, 320]) {
       await page.setViewportSize({ width, height: 640 })
       await assertFits(page, card)
@@ -266,13 +267,23 @@ it('keeps ACP fixed choices usable across keyboard, themes, narrow windows, fail
       expect(scrolled.header).toEqual(fixed.header)
       expect(scrolled.footer).toEqual(fixed.footer)
       expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
-      expect(await card.locator('header').evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
-      await card.locator('header').evaluate((el) => {
-        el.scrollTop = el.scrollHeight
-      })
+      expect(await scope.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
       await radio(spec.options![19]!.label).click()
       await capture(`dark-${width}-long-content`)
     }
+    expect(await scope.getAttribute('tabindex')).toBe('0')
+    const details = card.getByRole('button', { name: 'Request details', exact: true })
+    await details.focus()
+    await page.keyboard.press('Shift+Tab')
+    expect(await scope.evaluate((el) => el === document.activeElement)).toBe(true)
+    expect(await scope.evaluate((el) => el.scrollTop)).toBe(0)
+    await page.keyboard.press('End')
+    await expect
+      .poll(() => scope.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop))
+      .toBeLessThanOrEqual(1)
+    await capture('dark-320-authorization-scope-end')
+    await page.keyboard.press('Tab')
+    expect(await details.evaluate((el) => el === document.activeElement)).toBe(true)
     const longSettled = host.whenTurnSettled(30_000)
     await cancel().click()
     await longSettled
@@ -345,6 +356,8 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
     let page: Page | undefined
     const directory = join(root, '.local/permission-command-summary', preference)
     mkdirSync(directory, { recursive: true })
+    const cleanup = new AbortController()
+    let pendingTurn: Promise<unknown> | undefined
     const errors: string[] = []
     const responses: acp.RequestPermissionResponse[] = []
     const wireInput = {
@@ -395,7 +408,7 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
                   },
                   options,
                 },
-                request.signal,
+                request.signal ? AbortSignal.any([request.signal, cleanup.signal]) : cleanup.signal,
               ),
             )
           }),
@@ -423,6 +436,7 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
       }
       await writeComposerDraft(page, page.locator('[data-composer-input]').first(), 'Permission summary control')
       const settled = host.whenTurnSettled(30_000)
+      pendingTurn = settled.catch(() => undefined)
       await page.getByRole('button', { name: locale === 'zh' ? '发送消息' : 'Send message', exact: true }).click()
       const card = page.locator('section[data-question-key]')
       await card.waitFor()
@@ -470,6 +484,8 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
       expect(JSON.parse(await card.locator('[data-question-detail] code').innerText())).toEqual({ rawInput: original })
       await page.screenshot({ path: join(directory, 'details-1680.png'), animations: 'disabled' })
       await page.setViewportSize({ width: 390, height: 800 })
+      // DSH applies its narrow columns after a ResizeObserver and an animation frame.
+      await page.locator('[data-sidebar-collapsed="true"]').waitFor()
       const bounds = await card.evaluate((element) => {
         const box = element.getBoundingClientRect()
         const footer = element.querySelector('footer')!.getBoundingClientRect()
@@ -479,7 +495,8 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
           top: box.top,
           bottom: box.bottom,
           footerBottom: footer.bottom,
-          noOverflow: element.scrollWidth <= element.clientWidth,
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
         }
       })
       expect(bounds.left).toBeGreaterThanOrEqual(0)
@@ -487,7 +504,7 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
       expect(bounds.top).toBeGreaterThanOrEqual(0)
       expect(bounds.bottom).toBeLessThanOrEqual(801)
       expect(bounds.footerBottom).toBeLessThanOrEqual(bounds.bottom + 1)
-      expect(bounds.noOverflow).toBe(true)
+      expect(bounds.scrollWidth).toBeLessThanOrEqual(bounds.clientWidth)
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
       await page.setViewportSize({ width: 1680, height: 1000 })
       await disclosure.click()
@@ -507,6 +524,9 @@ it.each(['en', 'zh', 'follow-browser'] as const)(
         await page.screenshot({ path: join(directory, 'failure.png'), animations: 'disabled' }).catch(() => undefined)
       throw error
     } finally {
+      // End an unanswered fixture request and drain the host's turn flush before disposing it.
+      cleanup.abort()
+      await pendingTurn
       await browser?.close()
       await host.close()
     }

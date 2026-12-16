@@ -13,11 +13,15 @@ const runtime = vi.hoisted(() => ({
   agentReadFailed: undefined as (() => void) | undefined,
   managed: false,
   withdrawn: false,
+  initialReadFails: false,
+  beforeFirstTurn: false,
+  cold: false,
 }))
 
 // Run the component's actual handlers and effect cleanup around a held RPC.
 // The browser scenario owns native React rendering and navigation geometry.
 vi.mock('react', () => ({
+  Fragment: Symbol.for('react.fragment'),
   createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
     type,
     props: { ...props, children },
@@ -56,8 +60,9 @@ vi.mock('react', () => ({
 const agentSnapshot = (sessionId: string): AcpAgentSessionSnapshotView => ({
   sessionId,
   profileId: 'codex',
-  freshness: 'live',
-  editable: true,
+  freshness: runtime.cold ? 'stale' : 'live',
+  editable: !runtime.cold,
+  modeWritable: runtime.cold,
   modes: [
     { id: 'code', name: 'Code' },
     { id: 'plan', name: 'Plan' },
@@ -103,9 +108,10 @@ vi.mock('../../../src/client/data/agent-session-stream.ts', () => ({
       const sessionId = typeof target === 'string' ? target : target.sessionId
       runtime.streamEvents.push(`agent:start:${sessionId}`)
       runtime.agentReadFailed = failed
+      if (runtime.initialReadFails) return failed()
       const snapshot = agentSnapshot(sessionId)
       changed(
-        typeof target === 'string'
+        !runtime.beforeFirstTurn
           ? snapshot
           : {
               ...snapshot,
@@ -137,7 +143,6 @@ type Menu = {
     footer: readonly { text: string }[]
     groups: readonly { choices: readonly AgentControlChoice[] }[]
     actions: readonly { id: string; run(anchor: HTMLElement | null): void }[]
-    replacesPermission: boolean
     onSelect(choice: AgentControlChoice): void
   }
 }
@@ -161,13 +166,15 @@ function render(props: Props): Menu {
   // One pass commits changed effects; the second observes their stream baselines.
   for (let pass = 0; pass < 2; pass++) {
     runtime.cursor = 0
-    menu = AcpAgentControl(props) as Menu
+    const controls = AcpAgentControl(props) as (Menu & { type: unknown }) | null
+    menu = (controls?.type === AgentSessionMenu ? controls : undefined)!
     for (const effect of runtime.effects.splice(0)) effect()
   }
   return menu!
 }
 
-function setup(dedicated = false) {
+function setup(beforeFirstTurn = false) {
+  runtime.beforeFirstTurn = beforeFirstTurn
   let resolve!: (response: Response) => void
   let reject!: (reason: Error) => void
   const pending = new Promise<Response>((accept, refuse) => {
@@ -183,12 +190,11 @@ function setup(dedicated = false) {
   const report = vi.spyOn(feedback, 'report')
   let permitted = true
   const props = {
+    page: undefined,
     sessionId: 'session-source',
     useProjection: (key: string) =>
       key === 'agentPreset'
-        ? dedicated
-          ? 'acp-adapter'
-          : 'standard'
+        ? 'standard'
         : key === 'title'
           ? 'Source conversation'
           : { lastUsed: { provider: 'acp-codex' }, next: { provider: 'acp-codex' } },
@@ -198,12 +204,12 @@ function setup(dedicated = false) {
     t: english,
     remote,
     streamFactory: {},
-    useNativePermissionSeat: () => true,
-    openToolPermissions: vi.fn(async () => true),
+    useAgentSettings: () => false,
+    publishReview: () => () => {},
     nativeStopLabel: () => 'Stop',
     useRouteOwnership: (select: (value: AcpOwnedRoutesView) => unknown) =>
       select({ providers: ['acp-codex'], historicalProviders: [] }),
-    getDefaultProvider: async () => 'acp-codex',
+    getDefaultSelection: async () => ({ provider: 'acp-codex', model: 'a' }),
     watchDefaultProvider: () => () => {},
     feedback,
   } as Props
@@ -233,9 +239,40 @@ beforeEach(() => {
   runtime.agentReadFailed = undefined
   runtime.managed = false
   runtime.withdrawn = false
+  runtime.beforeFirstTurn = false
+  runtime.cold = false
+  runtime.initialReadFails = false
 })
 afterEach(() => {
   for (const cleanup of runtime.cleanups.values()) cleanup()
+})
+
+it('allows a cold mode choice but locks it after a stream failure', async () => {
+  runtime.cold = true
+  const fixture = setup()
+  const menu = render(fixture.props)
+  expect(choice(menu).disabled).toBe(false)
+  menu.props.onSelect(choice(menu))
+  expect(fixture.remote.setAgentSessionOption).toHaveBeenCalledWith(
+    'session-source',
+    { kind: 'mode', id: 'plan' },
+    undefined,
+  )
+  fixture.resolve({ ok: true, value: agentSnapshot('session-source') })
+  await Promise.resolve()
+  runtime.agentReadFailed?.()
+  const failed = render(fixture.props)
+  expect(choice(failed).disabled).toBe(true)
+})
+
+it.each(['running', 'permission'] as const)('does not enable cold mode while %s is blocked', (blocked) => {
+  runtime.cold = true
+  const fixture = setup()
+  if (blocked === 'permission') fixture.revoke()
+  const menu = render({ ...fixture.props, useSession: (select) => select({ running: blocked === 'running' } as never) })
+  expect(choice(menu).disabled).toBe(true)
+  menu.props.onSelect(choice(menu))
+  expect(fixture.remote.setAgentSessionOption).not.toHaveBeenCalled()
 })
 
 it('keeps mode available without a second model selector on old conversations', () => {
@@ -277,11 +314,10 @@ it('selects a reported choice even when another settings group and an action use
   expect(run).not.toHaveBeenCalled()
 })
 
-it('leaves a withdrawn first-turn choice clearable without hiding DSH permissions and rechecks access on click', () => {
+it('leaves a withdrawn first-turn choice clearable and rechecks access on click', () => {
   runtime.withdrawn = true
   const fixture = setup(true)
   const menu = render(fixture.props)
-  expect(menu.props.replacesPermission).toBe(false)
   expect(menu.props.groups).toEqual([])
   const clear = menu.props.actions.find((action) => action.id === 'agent-defaults')!
   clear.run(null)
@@ -379,6 +415,23 @@ describe('late session option write feedback', () => {
     expect(fixture.remote.setAgentSessionOption).not.toHaveBeenCalled()
     expect(fixture.report).not.toHaveBeenCalled()
   })
+})
+
+it.each([
+  ['en', english, en],
+  ['zh', chinese, zh],
+] as const)('shows an actionable reconnect label after the first read fails in %s', (_lang, t, copy) => {
+  runtime.initialReadFails = true
+  const props = { ...setup().props, t }
+  render(props)
+  runtime.cursor = 0
+  const retry = AcpAgentControl(props) as { type: string; props: { children: readonly unknown[]; onClick(): void } }
+  expect(retry.type).toBe('button')
+  expect(retry.props.children).toContain(copy.agentControlUnavailable)
+  expect(retry.props.children).toContain(copy.agentControlRetry)
+  runtime.initialReadFails = false
+  retry.props.onClick()
+  expect(render(props).props.groups.length).toBeGreaterThan(0)
 })
 
 it('translates open control errors through a stable native translator without reconnecting the remote stream', () => {

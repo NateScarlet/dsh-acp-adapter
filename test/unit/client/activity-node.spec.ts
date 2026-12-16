@@ -1,7 +1,9 @@
+import { activityStreamFactory } from '../../support/activity-stream.ts'
 import { describe, expect, it, vi } from 'vitest'
 import {
   activityJournalSessionId,
   activityRowElement,
+  reviewActivityElement,
   ActivityRow,
   completedProjectedChild,
   nativeActivityToolBlock,
@@ -57,35 +59,6 @@ function assistantEvent() {
     time: 10,
     data: { message: { source: { replayState: { response: payload } } } },
   } as never
-}
-
-function activityStreamFactory(hooks: { accept?: () => void; dispose?: () => void } = {}) {
-  return {
-    $stream<Item>(options: { readonly open: (signal: AbortSignal) => AsyncIterable<Item> }) {
-      const controller = new AbortController()
-      const stream = (async function* () {
-        for await (const value of options.open(controller.signal)) {
-          yield {
-            generation: 1,
-            value,
-            signal: controller.signal,
-            accept: () => {
-              hooks.accept?.()
-            },
-          }
-        }
-      })()
-      return {
-        signal: controller.signal,
-        restart: () => controller.abort(),
-        [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
-        dispose: async () => {
-          hooks.dispose?.()
-          controller.abort()
-        },
-      }
-    },
-  }
 }
 
 const journalRow = (revisionSeq: number) => ({
@@ -266,6 +239,108 @@ describe('ACP activity conversation node', () => {
     expanded = false
     expect(render().props.open).toBe(false)
     expect(setExpanded).not.toHaveBeenCalled()
+  })
+
+  it.each(['write', 'edit', undefined] as const)(
+    'keeps deferred %s tool previews accurate without retrieving the file',
+    (operation) => {
+      const renderTool = vi.fn((_row: AcpActivityView) => null)
+      const openFile = vi.fn()
+      ActivityRow({
+        row: {
+          ...journalRow(1),
+          kind: 'tool',
+          status: 'completed',
+          detailDeferred: true,
+          detailPaths: ['dir/sample.ts'],
+          ...(operation && { detailOperation: operation }),
+        },
+        t: activityTranslate('en'),
+        openFile,
+        renderTool,
+        useDisclosure: () => ({ expanded: false, toggle() {}, setExpanded() {} }),
+      })
+      const preview = renderTool.mock.calls[0]![0]
+      expect(JSON.parse(preview.rawDetail!)).toMatchObject({
+        toolName: operation ?? 'File change · sample.ts',
+        rawInput: { description: 'dir/sample.ts' },
+      })
+      expect(nativeActivityToolBlock(preview).args.has('file_path')).toBe(false)
+      expect(openFile).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['src/file.ts', ['/old/src/file.ts'], '/old/src/file.ts'],
+    ['src/file.ts', ['C:\\old\\src\\file.ts'], 'C:\\old\\src\\file.ts'],
+    ['src/file.ts', ['/old/lib/file.ts'], undefined],
+    ['src/file.ts', ['/a/src/file.ts', '/b/src/file.ts'], undefined],
+    ['src/file.ts', ['src/file.ts'], undefined],
+    ['src/../file.ts', ['/old/file.ts'], undefined],
+    ['/old/src/file.ts', [], '/old/src/file.ts'],
+  ] as const)(
+    'preserves only the original target of a deferred root %s with locations %j',
+    (path, locations, expected) => {
+      const renderTool = vi.fn((_row: AcpActivityView) => null)
+      ActivityRow({
+        row: {
+          ...journalRow(1),
+          kind: 'tool',
+          status: 'completed',
+          detailDeferred: true,
+          detailPaths: [path],
+          detailOperation: 'edit',
+          rawDetail: JSON.stringify({ locations: locations.map((path) => ({ path })), rawOutput: 'private output' }),
+        },
+        t: activityTranslate('en'),
+        openFile: vi.fn(),
+        renderTool,
+        useDisclosure: () => ({ expanded: false, toggle() {}, setExpanded() {} }),
+      })
+      const preview = renderTool.mock.calls[0]![0]
+      expect(preview.rawDetail).not.toContain('private output')
+      const block = nativeActivityToolBlock(preview)
+      expect(block.name).toBe('edit')
+      if (expected === undefined) {
+        expect(block.args.text('description')).toBe(path)
+        expect(block.args.has('file_path')).toBe(false)
+        expect(block.args.has('path')).toBe(false)
+      } else {
+        expect(block.args.text('file_path')).toBe(path)
+        if (path !== expected) expect(block).toMatchObject({ meta: { path: expected } })
+      }
+    },
+  )
+
+  it('renders identified Markdown through the native Markdown disclosure and keeps its label on deferred snapshots', () => {
+    const row: AcpActivityView = {
+      ...journalRow(1),
+      kind: 'plan',
+      activityId: 'acp-plan-key',
+      presentation: 'Verification',
+      display: { planMarkdown: '## Full plan' },
+    }
+    const props: Parameters<typeof ActivityRow>[0] = {
+      row,
+      t: activityTranslate('en'),
+      openFile: () => {},
+      useDisclosure: () => ({ expanded: true, toggle: () => {}, setExpanded: () => {} }),
+    }
+    const render = (row: AcpActivityView) =>
+      ActivityRow({ ...props, row }) as ReactElement<{
+        title: string
+        expandOnRowClick: boolean
+        children: ReactElement<{ text: string; omitHtml: boolean }>
+      }>
+    const element = render(row)
+    expect(element.props.title).toBe('Plan · Verification')
+    expect(element.props.expandOnRowClick).toBe(true)
+    expect(element.props.children.props).toMatchObject({ text: '## Full plan', omitHtml: true })
+    const { display: _display, ...deferred } = row
+    expect(render({ ...deferred, detailDeferred: true }).props).toMatchObject({
+      title: 'Plan · Verification',
+      expandOnRowClick: true,
+    })
   })
 
   it('keeps unfinished tools in the generic activity surface without a native tool result', () => {
@@ -1383,6 +1458,246 @@ describe('ACP activity conversation node', () => {
     expect(rows.map((row) => row.activityId)).toEqual(['tool:call-1'])
   })
 
+  it('shares one live stream while lazily loading only visible turns and retaining newer live results', async () => {
+    let finishPage!: () => void
+    const pageGate = new Promise<void>((resolve) => {
+      finishPage = resolve
+    })
+    let advanceHidden!: () => void
+    const hiddenUpdates = new Promise<void>((resolve) => {
+      advanceHidden = resolve
+    })
+    let head = 10
+    let streams = 0
+    let disposals = 0
+    const requests: string[] = []
+    const remote = {
+      activityFollow: async function* (_sessionId: string, request: { liveOnly?: boolean }, signal: AbortSignal) {
+        expect(request.liveOnly).toBe(true)
+        streams++
+        yield { type: 'opened' as const, cursor: 10, head: 10, activities: [] }
+        yield {
+          type: 'entry' as const,
+          activity: {
+            ...journalRow(11),
+            activityId: 'same',
+            activitySeq: 1,
+            promptAnchorMessageId: 'one',
+            status: 'completed' as const,
+          },
+        }
+        await hiddenUpdates
+        head = 13
+        yield {
+          type: 'entry' as const,
+          activity: {
+            ...journalRow(12),
+            activitySeq: 1,
+            activityId: 'same',
+            promptAnchorMessageId: 'one',
+            status: 'failed' as const,
+          },
+        }
+        yield {
+          type: 'entry' as const,
+          activity: {
+            ...journalRow(13),
+            activitySeq: 2,
+            activityId: 'other',
+            promptAnchorMessageId: 'two',
+            status: 'completed' as const,
+          },
+        }
+        if (signal.aborted) return
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+      activityCurrentPage: async (
+        _session: string,
+        request: { promptAnchorMessageId: string; snapshotHead?: number },
+      ) => {
+        requests.push(request.promptAnchorMessageId)
+        const watermark = request.snapshotHead ?? head
+        await pageGate
+        return {
+          ok: true as const,
+          value: {
+            sessionId: 'dsh-1',
+            head: watermark,
+            nextActivitySeq: null,
+            activities: [
+              {
+                ...journalRow(watermark === 13 ? 12 : 5),
+                activityId: request.promptAnchorMessageId === 'one' ? 'same' : 'other',
+                activitySeq: request.promptAnchorMessageId === 'one' ? 1 : 2,
+                promptAnchorMessageId: request.promptAnchorMessageId,
+                status: watermark === 13 ? ('failed' as const) : ('running' as const),
+              },
+            ],
+          },
+        }
+      },
+    }
+    const hub = new AcpActivityJournalHub(
+      remote as never,
+      activityStreamFactory({
+        dispose: () => {
+          disposals++
+        },
+      }) as never,
+    )
+    const first = hub.acquire('dsh-1', 'dsh-1', 'one', () => undefined)
+    const second = hub.acquire('dsh-1', 'dsh-1', 'two', () => undefined)
+    try {
+      await vi.waitFor(() => expect(requests).toEqual(['one', 'two']))
+      expect(first.ready()).toBe(false)
+      finishPage()
+      await vi.waitFor(() => expect(first.ready() && second.ready()).toBe(true))
+      expect(streams).toBe(1)
+      expect(first.snapshot()).toMatchObject([{ revisionSeq: 11, status: 'completed' }])
+      expect(second.snapshot()).toMatchObject([{ promptAnchorMessageId: 'two' }])
+      first.release()
+      expect(first.snapshot()).toEqual([])
+      expect(disposals).toBe(0)
+      advanceHidden()
+      await vi.waitFor(() => expect(second.snapshot()).toMatchObject([{ revisionSeq: 13 }]))
+      const remounted = hub.acquire('dsh-1', 'dsh-1', 'one', () => undefined)
+      try {
+        await vi.waitFor(() => expect(remounted.ready()).toBe(true))
+        expect(remounted.snapshot()).toMatchObject([{ activityId: 'same', revisionSeq: 12, status: 'failed' }])
+        expect(streams).toBe(1)
+      } finally {
+        remounted.release()
+      }
+    } finally {
+      advanceHidden()
+      finishPage()
+      first.release()
+      second.release()
+    }
+    await vi.waitFor(() => expect(disposals).toBe(1))
+  })
+
+  it('batches mounted turns by owner, keeps a shared read alive across a release, and continues only a deep turn', async () => {
+    const gate = Promise.withResolvers<void>()
+    const signals: AbortSignal[] = []
+    const groups: Array<[string, readonly string[]]> = []
+    const continuations = vi.fn(
+      async (
+        _session: string,
+        request: { ownerDshSessionId: string; promptAnchorMessageId: string; snapshotHead: number },
+      ) => ({
+        ok: true,
+        value: { sessionId: 'dsh-1', head: request.snapshotHead, activities: [], nextActivitySeq: null },
+      }),
+    )
+    const remote = {
+      activityFollow: async function* (_session: string, _request: unknown, signal: AbortSignal) {
+        yield { type: 'opened', cursor: 20, head: 20, activities: [] }
+        if (!signal.aborted)
+          await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+      activityCurrentWindows: async (
+        _session: string,
+        request: { ownerDshSessionId: string; promptAnchorMessageIds: readonly string[] },
+        signal: AbortSignal,
+      ) => {
+        groups.push([request.ownerDshSessionId, request.promptAnchorMessageIds])
+        signals.push(signal)
+        await gate.promise
+        return {
+          ok: true,
+          value: {
+            sessionId: 'dsh-1',
+            head: 20,
+            windows: request.promptAnchorMessageIds.map((anchor) => ({
+              promptAnchorMessageId: anchor,
+              activities: [
+                {
+                  ...journalRow(1),
+                  ownerDshSessionId: request.ownerDshSessionId,
+                  promptAnchorMessageId: anchor,
+                  activityId: request.ownerDshSessionId + anchor,
+                },
+              ],
+              nextActivitySeq: anchor === 'deep' ? 1 : null,
+            })),
+          },
+        }
+      },
+      activityCurrentPage: continuations,
+    }
+    const hub = new AcpActivityJournalHub(remote as never, activityStreamFactory() as never)
+    const acquire = (owner: string, anchor: string) => hub.acquire('dsh-1', owner, anchor, () => {})
+    const anchors = ['deep', ...Array.from({ length: 24 }, (_, i) => `turn-${i}`)]
+    const nodes = anchors.map((anchor) => acquire('parent', anchor))
+    const members = [acquire('child', 'one'), acquire('child', 'two')]
+    try {
+      await vi.waitFor(() =>
+        expect(groups).toEqual([
+          ['parent', anchors.slice(0, 16)],
+          ['parent', anchors.slice(16)],
+          ['child', ['one', 'two']],
+        ]),
+      )
+      nodes[1]!.release()
+      members.forEach((member) => member.release())
+      expect(signals.map((s) => s.aborted)).toEqual([false, false, true])
+      gate.resolve()
+      await vi.waitFor(() => expect(nodes[0]!.ready()).toBe(true))
+      expect(continuations).toHaveBeenCalledExactlyOnceWith(
+        'dsh-1',
+        expect.objectContaining({
+          ownerDshSessionId: 'parent',
+          promptAnchorMessageId: 'deep',
+          afterActivitySeq: 1,
+          afterActivityId: 'parentdeep',
+          snapshotHead: 20,
+        }),
+        expect.any(AbortSignal),
+      )
+      expect(nodes[1]!.snapshot()).toEqual([])
+      expect(nodes[2]!.snapshot()).toMatchObject([{ ownerDshSessionId: 'parent', promptAnchorMessageId: 'turn-1' }])
+    } finally {
+      gate.resolve()
+      for (const view of [...nodes, ...members]) view.release()
+    }
+  })
+
+  it('reopens the full legacy stream when a mounted client method has no HTTP endpoint on the Host', async () => {
+    const requests: Array<{ liveOnly?: boolean }> = []
+    const missing = (method: string) => ({
+      ok: false,
+      error: {
+        code: 'gateway/internal',
+        message: `client api: dshAcp/${method} failed: transport failure for /api/dshAcp/${method}: HTTP 404`,
+      },
+    })
+    const remote = {
+      activityFollow: async function* (_session: string, request: { liveOnly?: boolean }, signal: AbortSignal) {
+        requests.push(request)
+        yield { type: 'opened', cursor: 1, head: 1, activities: [journalRow(1)] }
+        if (!signal.aborted)
+          await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+      activityCurrentPage: vi.fn(async () => missing('activityCurrentPage')),
+      activityCurrentWindows: vi.fn(async () => missing('activityCurrentWindows')),
+    }
+    const hub = new AcpActivityJournalHub(remote as never, activityStreamFactory() as never)
+    const row = journalRow(1)
+    const first = hub.acquire('dsh-1', row.ownerDshSessionId, row.promptAnchorMessageId, () => {})
+    const second = hub.acquire('dsh-1', row.ownerDshSessionId, 'older', () => {})
+    try {
+      await vi.waitFor(() => expect(requests).toEqual([{ limit: 200, liveOnly: true }, { limit: 200 }]))
+      await vi.waitFor(() => expect(first.ready() && second.ready()).toBe(true))
+      expect(first.snapshot()).toEqual([row])
+      expect(remote.activityCurrentWindows).toHaveBeenCalledTimes(1)
+      expect(remote.activityCurrentPage).toHaveBeenCalledTimes(2)
+    } finally {
+      first.release()
+      second.release()
+    }
+  })
+
   it('uses the Gateway reconnecting stream and disposes it when the last node releases', async () => {
     let starts = 0
     let accepted = 0
@@ -1750,43 +2065,22 @@ describe('ACP activity conversation node', () => {
         yield { type: 'entry' as const, activity: journalRow(4) }
         await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
       },
-      activityPage: async (_sessionId: string, request: { readonly afterRevision?: number }) => {
-        pages.push(request.afterRevision ?? 0)
-        return request.afterRevision === 0
-          ? {
-              ok: true as const,
-              value: {
-                sessionId: 'dsh-1',
-                cursor: 0,
-                head: 4,
-                activities: [journalRow(1), journalRow(2)],
-                nextCursor: 2,
-                hasMore: true,
-              },
-            }
-          : request.afterRevision === 2
-            ? {
-                ok: true as const,
-                value: {
-                  sessionId: 'dsh-1',
-                  cursor: 2,
-                  head: 4,
-                  activities: [journalRow(3)],
-                  nextCursor: 3,
-                  hasMore: true,
-                },
-              }
-            : {
-                ok: true as const,
-                value: {
-                  sessionId: 'dsh-1',
-                  cursor: 3,
-                  head: 4,
-                  activities: [journalRow(4)],
-                  nextCursor: null,
-                  hasMore: false,
-                },
-              }
+      activityPage: async (
+        _sessionId: string,
+        request: { readonly afterRevision: number; readonly snapshotHead: number },
+      ) => {
+        pages.push(request.afterRevision)
+        expect(request.snapshotHead).toBe(4)
+        return {
+          ok: true as const,
+          value: {
+            sessionId: 'dsh-1',
+            head: 4,
+            activities: [journalRow(request.afterRevision + 1)],
+            nextCursor: request.afterRevision === 2 ? 3 : null,
+            hasMore: request.afterRevision === 2,
+          },
+        }
       },
     }
     const factory = activityStreamFactory()
@@ -1794,7 +2088,7 @@ describe('ACP activity conversation node', () => {
     const handle = hub.acquire('dsh-1', 'dsh-1', 'anchor', () => undefined)
     for (let attempt = 0; attempt < 50 && handle.snapshot().length < 4; attempt += 1)
       await new Promise((resolve) => setTimeout(resolve, 10))
-    expect(pages).toEqual([0, 2, 3])
+    expect(pages).toEqual([2, 3])
     expect(handle.snapshot().map((activity) => activity.revisionSeq)).toEqual([1, 2, 3, 4])
     handle.release()
   })
@@ -1924,3 +2218,66 @@ describe('ACP activity conversation node', () => {
     expect(activityJournalSessionId({ ownerDshSessionId: child })).toBe(child)
   })
 })
+
+it.each(['zh', 'en'] as const)(
+  'keeps review receipts in the originating session and discloses only the recorded facts (%s)',
+  (language) => {
+    const row: AcpActivityView = {
+      dshSessionId: 'owner',
+      ownerDshSessionId: 'owner',
+      promptAnchorMessageId: 'anchor',
+      activityId: 'receipt',
+      activitySeq: 5,
+      revisionSeq: 6,
+      time: 300,
+      kind: 'review-decision',
+      status: 'completed',
+      presentation: 'allow_once',
+      rawDetail: JSON.stringify({
+        judgment: 'not_high',
+        scope: 'within_scope',
+        operation: 'execute',
+        detail: { argv: ['git', 'status', 'docs/user guide.md', ''], paths: ['docs/user guide.md', 'README.md'] },
+        reason: 'secret reason',
+        alternative: 'secret alternative',
+        rawInput: { token: 'secret token' },
+      }),
+    }
+    const t = activityTranslate(language)
+    const tree = (item: AcpActivityView, open: boolean) => JSON.stringify(reviewActivityElement(item, t, open, vi.fn()))
+    expect(visibleActivityRows([row], 'unrelated')).toEqual([])
+    expect(visibleActivityRows([row], 'owner')).toEqual([row])
+    expect(tree(row, false)).toContain(t('reviewChatAllowed'))
+    const preview = tree(row, false)
+    expect(preview).toContain(JSON.stringify('git status "docs/user guide.md" ""').slice(1, -1))
+    expect(preview).not.toContain('README.md')
+    const open = tree(row, true)
+    expect(open).not.toContain(t('reviewFinalReply'))
+    expect(open).toContain('README.md')
+    expect(open).toContain(t('auditRiskNotHigh'))
+    expect(open).toContain(t('auditScopeAuthorized'))
+    expect(open).not.toContain('secret')
+    const withdrawn = tree({ ...row, presentation: 'withdrawn' }, true)
+    expect(withdrawn).toContain(t('reviewWithdrawnInChat'))
+    expect(withdrawn).not.toContain(t('reviewAllowedInChat'))
+    expect(withdrawn).not.toContain('secret')
+    const old = { ...row, kind: 'review-decline' as const, presentation: 'Legacy reason' }
+    expect(tree({ ...old, rawDetail: '{}' }, false)).toContain(t('reviewDeclinedInChat'))
+    expect(tree(old, true)).toContain('Legacy reason')
+    expect(tree({ ...row, rawDetail: 'invalid JSON' }, false)).toContain('"expandable":false')
+    const declined = {
+      ...row,
+      presentation: 'reject_once',
+      rawDetail: JSON.stringify({
+        reason: 'Access exceeds the task.',
+        alternative: 'Read the guide first.',
+        detail: { command: 'git status', token: 'secret token' },
+      }),
+    }
+    expect(tree(declined, false)).not.toContain('Access exceeds')
+    expect(tree(declined, true)).toContain(t('reviewChatReason'))
+    expect(tree(declined, true)).toContain('Read the guide first.')
+    expect(tree(declined, true)).not.toContain('secret token')
+    expect(visibleActivityRows([old], 'other')).toEqual([])
+  },
+)

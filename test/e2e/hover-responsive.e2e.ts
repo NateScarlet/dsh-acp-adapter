@@ -5,6 +5,9 @@ import { expect, it } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
 import { openAcpPluginDetail, returnToConversation } from './plugin-panel.helpers.ts'
+import { en } from '../../src/client/ui/locales.ts'
+import { openAudit } from './audit-entry.ts'
+import { supportsLocalApprovalReview } from '../../src/contract/approval-review.ts'
 import { required } from './required.ts'
 import { launchAdapterWorld, root } from './scaffold.ts'
 
@@ -64,6 +67,16 @@ async function checkKeyboardFocus(page: Page, target: Locator): Promise<void> {
     return style.boxShadow !== 'none' || (style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0)
   })
   expect(visibleRing).toBe(true)
+  await page.emulateMedia({ forcedColors: 'active' })
+  try {
+    const outline = await target.evaluate((element) => {
+      const style = getComputedStyle(element)
+      return style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0
+    })
+    expect(outline).toBe(true)
+  } finally {
+    await page.emulateMedia({ forcedColors: null })
+  }
 }
 
 /** Every visible toolbar control must fit and own its hit target before tapping. */
@@ -123,7 +136,7 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
     let activePage: Page | undefined
     let stage = 'setup'
     try {
-      await host.ctx.settings.replace('dsh-acp-adapter', {
+      const agentSettings = {
         agents: {
           codex: {
             name: 'Hover fixture',
@@ -132,7 +145,8 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
             env: { HOME: host.workspaceCwd, MOCK_SCENARIO: 'regression', MOCK_PROFILE: 'codex', MOCK_LOG: agentLog },
           },
         },
-      })
+      }
+      await host.ctx.settings.replace('dsh-acp-adapter', agentSettings)
       await expect.poll(() => host.ctx.llm.listProviders().some((route) => route.id === 'acp-codex')).toBe(true)
       await host.ctx.agentDefaultModel.saveSelection({ provider: 'acp-codex', model: 'mock-model-a' })
       browser = await launchBrowser({
@@ -194,7 +208,7 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
           await expect.poll(() => page.evaluate(() => document.documentElement.style.colorScheme)).toBe(theme)
           await returnToConversation(page, sessionId)
           await selectView('Chat')
-          const control = page.getByRole('button', { name: /^Session · / })
+          const control = page.locator('[data-acp-agent-menu-trigger]')
           await checkHover(page, control, hoverCapable, 'backgroundColor', evidence, theme, 'session trigger')
           await checkKeyboardFocus(page, control)
           const triggerBackground = await style(control, 'backgroundColor')
@@ -205,12 +219,19 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
           await page.keyboard.press('Escape')
 
           stage = `${hoverCapable ? 'mouse' : 'touch'} ${theme}: diagnostics`
-          await selectView('ACP Diagnostics')
-          const diagnostics = page.getByRole('region', { name: 'ACP Diagnostics', exact: true })
+          const diagnostics = await openAudit(page, 'en', activate)
+          const dialog = page.getByRole('dialog', { name: en.auditTitle, exact: true })
+          const bounds = required(await dialog.boundingBox())
+          const viewport = required(page.viewportSize())
+          expect(bounds.x).toBeGreaterThan(0)
+          expect(bounds.y).toBeGreaterThan(0)
+          expect(bounds.x + bounds.width).toBeLessThan(viewport.width)
+          expect(bounds.y + bounds.height).toBeLessThan(viewport.height)
+          expect(await dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
           const operations = diagnostics.getByRole('button', { name: 'Operations', exact: true })
           const issues = diagnostics.getByRole('button', { name: 'Issues', exact: true })
           if (!hoverCapable)
-            await checkToolbarBounds(diagnostics.getByRole('toolbar', { name: 'ACP Diagnostics', exact: true }))
+            await checkToolbarBounds(diagnostics.getByRole('toolbar', { name: en.auditTitle, exact: true }))
           await activate(issues)
           await checkHover(page, operations, hoverCapable, 'backgroundColor', evidence, theme, 'diagnostic filter')
           const inactive = await style(operations, 'backgroundColor')
@@ -235,12 +256,14 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
           await checkHover(page, row, hoverCapable, 'backgroundColor', evidence, theme, 'diagnostic row')
           const unselected = await style(row, 'backgroundColor')
           await activate(row)
-          expect(await row.getAttribute('aria-selected')).toBe('true')
           await page.mouse.move(0, 0)
-          expect(await style(row, 'backgroundColor')).not.toBe(unselected)
-          const close = diagnostics.getByRole('button', { name: 'Close', exact: true })
+          const selected = diagnostics.locator('[data-audit-scroll] tr[aria-selected="true"]')
+          await expect.poll(() => selected.count()).toBe(1)
+          if (hoverCapable) expect(await style(selected, 'backgroundColor')).not.toBe(unselected)
+          else await selected.waitFor({ state: 'hidden' }) // The record replaces the list on narrow screens.
+          const close = diagnostics.getByRole('button', { name: en.auditCloseDetails, exact: true })
+          await expect.poll(() => close.evaluate((node) => node === document.activeElement)).toBe(true)
           await checkHover(page, close, hoverCapable, 'backgroundColor', evidence, theme, 'diagnostic close background')
-          await checkHover(page, close, hoverCapable, 'color', evidence, theme, 'diagnostic close color')
           await checkKeyboardFocus(page, close)
           if (!hoverCapable)
             await page.screenshot({
@@ -248,8 +271,11 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
               animations: 'disabled',
             })
           await activate(close)
+          await expect.poll(() => row.evaluate((node) => node === document.activeElement)).toBe(true)
           expect(await row.getAttribute('aria-selected')).toBe('false')
           if (!hoverCapable) expect(await style(row, 'backgroundColor')).toBe(unselected)
+          await activate(dialog.getByRole('button', { name: 'Close', exact: true }))
+          await dialog.waitFor({ state: 'detached' })
 
           stage = `${hoverCapable ? 'mouse' : 'touch'} ${theme}: plugin settings`
           const detail = await openAcpPluginDetail(page)
@@ -268,29 +294,37 @@ it.skipIf(Boolean(process.env.DSH_E2E_ELECTRON))(
           await page.getByRole('menu').waitFor({ state: 'visible' })
           if (!hoverCapable) expect(await style(add, 'backgroundColor')).toBe(addBackground)
           await page.keyboard.press('Escape')
-          await checkKeyboardFocus(page, approval)
+          await activate(panel.getByText(en.approvalSettings, { exact: true }))
+          // Codex alone cannot supply a review model. An existing enabled preference can still be switched off.
+          expect(await approval.isDisabled()).toBe(true)
           expect(await approval.getAttribute('aria-checked')).toBe('false')
-          const off = await style(approval, 'backgroundColor')
-          await activate(approval)
+          await panel
+            .getByText(
+              supportsLocalApprovalReview(process.platform) ? en.reviewCatalogEmpty : en.aiApprovalUnavailable,
+              { exact: true },
+            )
+            .waitFor()
+          await host.ctx.settings.replace('dsh-acp-adapter', { ...agentSettings, aiApproval: true })
           await expect.poll(() => approval.getAttribute('aria-checked')).toBe('true')
-          expect(await style(approval, 'backgroundColor')).not.toBe(off)
+          expect(await approval.isEnabled()).toBe(true)
+          await checkKeyboardFocus(page, approval)
+          const on = await style(approval, 'backgroundColor')
           await activate(approval)
           await expect.poll(() => approval.getAttribute('aria-checked')).toBe('false')
+          expect(await style(approval, 'backgroundColor')).not.toBe(on)
+          expect(await approval.isDisabled()).toBe(true)
           const card = panel.locator('[data-dsh-acp-agent="codex"]')
-          const remove = card.getByRole('button', { name: 'Delete', exact: true }).first()
-          await checkHover(page, remove, hoverCapable, 'backgroundColor', evidence, theme, 'delete agent')
-          const removeBackground = await style(remove, 'backgroundColor')
-          await activate(remove)
-          await card.getByRole('button', { name: 'Cancel', exact: true }).waitFor()
-          if (!hoverCapable) {
-            // Native ghost buttons retain pressed feedback briefly after touchend.
-            // Check the resting state after :active ends, independently of hover.
-            await expect.poll(() => remove.evaluate((element) => element.matches(':active'))).toBe(false)
-            await expect.poll(() => style(remove, 'backgroundColor')).toBe(removeBackground)
-          }
+          const manage = card.getByRole('button', { name: /^Manage / })
+          await checkHover(page, manage, hoverCapable, 'backgroundColor', evidence, theme, 'manage agent')
+          await activate(manage)
+          await activate(page.getByRole('menuitem', { name: 'Delete', exact: true }))
+          const remove = card.getByRole('button', { name: 'Confirm deletion', exact: true })
+          await expect.poll(() => remove.isEnabled()).toBe(true)
+          await checkHover(page, remove, hoverCapable, 'backgroundColor', evidence, theme, 'confirm deletion')
           await activate(card.getByRole('button', { name: 'Cancel', exact: true }))
           expect(await card.count()).toBe(1)
-          await activate(card.getByRole('button', { name: 'Edit', exact: true }))
+          await activate(manage)
+          await activate(page.getByRole('menuitem', { name: 'Edit', exact: true }))
           const advanced = card.getByRole('button', { name: 'Connection settings', exact: true })
           await checkHover(page, advanced, hoverCapable, 'color', evidence, theme, 'connection settings')
           await checkKeyboardFocus(page, advanced)

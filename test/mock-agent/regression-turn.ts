@@ -1,7 +1,10 @@
 import type { MockSession, PromptMessage, MockPeer } from './types.ts'
 // Keyless product scenarios. Profiles vary wire representations, never assertions.
 import fs from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { waitForFileGate as waitForMarker } from './file-gate.ts'
+import { replayCodeBuddyBash } from './codebuddy-bash-replay.ts'
+import { claudeQuestionFixture } from '../fixtures/claude-question.ts'
 import { creatorTurn } from './creator-turn.ts'
 import { presetTurn } from './preset-turn.ts'
 import { teamTurn } from './team-turn.ts'
@@ -65,38 +68,7 @@ export async function regressionTurn(
     description: string,
     signal: AbortSignal,
   ): Promise<boolean> => {
-    const marker = join(directory, filename)
-    if (signal.aborted) return false
-    if (fs.existsSync(marker)) return true
-    return new Promise<boolean>((resolve, reject) => {
-      let watcher: ReturnType<typeof fs.watch> | undefined
-      let timer: NodeJS.Timeout | undefined
-      const cleanup = (): void => {
-        watcher?.close()
-        if (timer !== undefined) clearTimeout(timer)
-        signal.removeEventListener('abort', onAbort)
-      }
-      const finish = (released: boolean): void => {
-        cleanup()
-        resolve(released)
-      }
-      const onAbort = (): void => finish(false)
-      watcher = fs.watch(dirname(marker), (_event, filename) => {
-        if (filename?.toString() !== basename(marker) || !fs.existsSync(marker)) return
-        finish(true)
-      })
-      watcher.once('error', (error) => {
-        cleanup()
-        reject(error)
-      })
-      signal.addEventListener('abort', onAbort, { once: true })
-      timer = setTimeout(() => {
-        cleanup()
-        reject(new Error(`Timed out waiting for ${description} test gate`))
-      }, 20_000)
-      if (signal.aborted) finish(false)
-      else if (fs.existsSync(marker)) finish(true)
-    })
+    return waitForMarker(join(directory, filename), signal, `Timed out waiting for ${description} test gate`, 20_000)
   }
   const waitForRenderGate = async (index: number, signal: AbortSignal): Promise<boolean> => {
     const directory = process.env.MOCK_RENDER_GATE_DIR
@@ -109,6 +81,31 @@ export async function regressionTurn(
     return waitForFileGate(directory, 'release-steering-ack', 'steering acknowledgement', signal)
   }
   try {
+    if (prompt.includes('E2E_CODEBUDDY_BASH_REPLAY')) {
+      const directory = process.env.MOCK_BASH_GATE_DIR
+      if (directory === undefined) throw new Error('Bash replay requires a fixture gate directory')
+      const controller = new AbortController()
+      const turn = session.turn
+      turn.cancel = () => {
+        turn.cancelled = true
+        controller.abort()
+      }
+      await replayCodeBuddyBash(
+        7,
+        (update) => sendUpdate(session.id, update),
+        async () => {
+          fs.writeFileSync(join(directory, 'bash-terminal-ready'), '')
+          return waitForMarker(
+            join(directory, 'release-bash-terminal'),
+            controller.signal,
+            'Bash terminal replay timed out',
+          )
+        },
+      )
+      if (!controller.signal.aborted) say('Bash replay complete')
+      respond(msg.id, { stopReason: controller.signal.aborted ? 'cancelled' : 'end_turn' })
+      return
+    }
     if (prompt.includes('E2E_UNFINISHED_TOOL_STOP')) {
       sendUpdate(session.id, {
         sessionUpdate: 'tool_call',
@@ -535,6 +532,15 @@ export async function regressionTurn(
         },
       })
       say('E2E_RICH_DONE')
+    } else if (process.env.MOCK_SPEED_RESPONSE && prompt.includes('E2E_SPEED_')) {
+      const speed = session.configOptions?.find((item) => item.id === 'speed')
+      if (!speed || !session.configOptions) throw new Error('Expected a speed setting')
+      say('Selected speed ' + speed.currentValue)
+      if (prompt.includes('E2E_SPEED_RESET')) speed.currentValue = 'standard'
+      if (prompt.includes('E2E_SPEED_WITHDRAW'))
+        session.configOptions = session.configOptions.filter((item) => item.id !== 'speed')
+      sendUpdate(session.id, { sessionUpdate: 'config_option_update', configOptions: session.configOptions })
+      sendUpdate(session.id, { sessionUpdate: 'usage_update', used: 15400, size: 1_000_000 })
     } else if (prompt.includes('E2E_CONTROLS_WAIT')) {
       say('E2E_CONTROLS_RUNNING')
       while (!session.turn.cancelled && !fs.existsSync(process.env.MOCK_CONTROLS_READY_FILE ?? '')) {
@@ -556,6 +562,18 @@ export async function regressionTurn(
       await cancelled
       log('regression cancelled')
       return respond(msg.id, { stopReason: 'cancelled' })
+    } else if (profile === 'claude' && prompt.includes('E2E_CLAUDE_ASK_')) {
+      const { tool, request } = claudeQuestionFixture(session.id, prompt.includes('E2E_CLAUDE_ASK_BATCH'))
+      sendUpdate(session.id, { sessionUpdate: 'tool_call', ...tool })
+      const answer = await Promise.race([sendAgentRequest('elicitation/create', request), cancelled.then(() => null)])
+      if (!answer) return respond(msg.id, { stopReason: 'cancelled' })
+      log(`claude answer=${JSON.stringify(answer)}`)
+      sendUpdate(session.id, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: tool.toolCallId,
+        status: answer.action === 'accept' ? 'completed' : 'failed',
+      })
+      say(answer.action === 'accept' ? 'Answer received' : 'Tool use aborted')
     } else if (prompt.includes('E2E_PERMISSION')) {
       const options = [
         { optionId: 'permit-single', kind: 'allow_once', name: 'Allow this operation' },

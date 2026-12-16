@@ -1,5 +1,6 @@
 /** ACP presentation facts become native Chat nodes; execution events remain untouched. */
 import type { ChatConversationViewNode, ChatNode, AssistantBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
+import { isIdentifiedPlanActivity } from '../../contract/identified-plan.ts'
 import {
   nativeActivityToolBlock,
   usesNativeActivityToolProjection,
@@ -147,6 +148,10 @@ function projectActivityRow(
   // survive the move from the admitted request to that assistant's content.
   const key = JSON.stringify(['acp-activity', windowKey, row.activityId])
   const nativeTool = usesNativeActivityToolProjection(row)
+  const historyContinuation =
+    row.kind === 'other' &&
+    row.status === 'completed' &&
+    row.activityId === `${row.promptAnchorMessageId}:history-continuation`
   return {
     ...owner,
     key,
@@ -157,6 +162,10 @@ function projectActivityRow(
     // otherwise label it "Analysis completed". Keep its existing warning in
     // the turn's process disclosure, outside those completed step groups.
     ...(row.kind === 'tool' && row.status === 'unfinished' ? { groupTree: 'process' as const } : {}),
+    // A text-only turn has no expandable process. Keep these notices beside its reply.
+    ...(row.kind === 'review-decline' || row.kind === 'review-decision' || historyContinuation
+      ? { groupTree: 'turn' as const }
+      : {}),
   } as ChatConversationViewNode
 }
 
@@ -327,7 +336,17 @@ export function normalizeAcpChatNodes(
     const segments: ChatConversationViewNode[] = []
     let hasAnchor = false
     const emitRow = (row: ActivityPresentationRow): void => {
-      segments.push(reuseProjectedNode(projectActivityRow(node, row, windowKey), previous))
+      const projected = projectActivityRow(node, row, windowKey)
+      // DSH hides a settled assistant step with no visible blocks. A named ACP plan
+      // is a separate answer in this journal window and owns its own visible row.
+      const planOnly =
+        committedReply &&
+        node.visibility === 'hidden' &&
+        row.kind === 'plan' &&
+        isIdentifiedPlanActivity(row.activityId)
+      segments.push(
+        reuseProjectedNode(planOnly ? { ...projected, visibility: 'visible', groupTree: 'turn' } : projected, previous),
+      )
     }
     for (let index = 0; index <= blocks.length; index++) {
       for (const row of boundaries.get(index) ?? []) emitRow(row)

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
@@ -7,8 +7,73 @@ import { ACP_PROBE_CACHE_OK_TTL_MS } from '../../src/domain/session/agent-config
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import type { TestBrowser } from './browser.ts'
 import { launchAdapterWorld, root } from './scaffold.ts'
-import { openAcpPluginDetail, returnToConversation } from './plugin-panel.helpers.ts'
+import { manageAgent, openAcpPluginDetail, returnToConversation } from './plugin-panel.helpers.ts'
 import { required } from './required.ts'
+
+it('follows model discovery already in progress without requiring or starting another check', async () => {
+  const host = await launchAdapterWorld()
+  let browser: TestBrowser | undefined
+  const gate = join(host.workspaceCwd, 'allow-discovery')
+  const auth = join(host.workspaceCwd, 'discovery-auth')
+  const log = join(host.workspaceCwd, 'discovery-protocol.jsonl')
+  try {
+    writeFileSync(auth, 'authenticated')
+    writeFileSync(gate, 'ready')
+    await host.ctx.settings.replace('dsh-acp-adapter', {
+      agents: {
+        cold: {
+          name: 'Cold discovery',
+          command: process.execPath,
+          args: [join(root, 'test/e2e/rename-probe-agent.ts'), gate],
+          env: { MOCK_PROBE_AUTH_FILE: auth, MOCK_PROBE_LOG_FILE: log },
+        },
+      },
+    })
+    const remote = host.ctx.get('dshAcp') as AcpRemoteService
+    const registry = (remote as unknown as { resolved: { registry: AcpHealthRegistryLike } }).resolved.registry
+    const cache = required(registry.probeCacheFor('cold'))
+    expect(cache.probeSnapshot('acp-cold')).toBeUndefined()
+    browser = await launchBrowser({ headless: true })
+    const page = await newEnglishPage(browser)
+    const rechecks: string[] = []
+    page.on('request', (req) => {
+      if (new URL(req.url()).pathname === '/api/dshAcp/health' && req.postDataJSON()?.payload?.args?.request?.recheck)
+        rechecks.push('recheck')
+    })
+    await page.goto(host.authenticatedUrl)
+    // The native model directory discovers the route before the user visits Plugins.
+    await expect.poll(() => cache.probeSnapshot('acp-cold')?.result.kind, { timeout: 15000 }).toBe('ok')
+
+    // Hold a second directory read across panel mount. This avoids relying on the
+    // browser's connection limit allowing plugin inventory to load during startup.
+    renameSync(gate, gate + '.previous')
+    writeFileSync(auth, 'signed-out')
+    cache.invalidateProbe('acp-cold')
+    const discovery = host.ctx.llm.listModels('acp-cold').catch(() => undefined)
+    try {
+      const detail = await openAcpPluginDetail(page)
+      const row = detail.locator('[data-dsh-acp-agent="cold"]')
+      await row.getByRole('status').getByText('Checking…', { exact: true }).waitFor()
+      expect(await row.getByRole('button', { name: 'Re-check', exact: true }).isDisabled()).toBe(true)
+      writeFileSync(gate, 'ready')
+      await row.getByText('Last check failed', { exact: true }).waitFor()
+      await row.getByRole('alert').filter({ hasText: 'not signed in' }).waitFor()
+      expect(rechecks).toEqual([])
+      const events = readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line).event)
+      expect(events.filter((name) => name === 'initialize')).toHaveLength(2)
+      expect(events).not.toContain('session/prompt')
+    } finally {
+      writeFileSync(gate, 'ready')
+      await discovery
+    }
+  } finally {
+    await browser?.close()
+    await host.close()
+  }
+})
 
 it('rechecks the edited Agent exactly once under its new ID in plugin details', async () => {
   const host = await launchAdapterWorld()
@@ -20,8 +85,7 @@ it('rechecks the edited Agent exactly once under its new ID in plugin details', 
   const gate = join(host.workspaceCwd, 'rename-check-started')
   const oldId = 'original-probe'
   const newId = 'renamed-probe'
-  const health = vi.spyOn(host.ctx.get('dshAcp') as AcpRemoteService, 'health')
-  const checked = () => health.mock.calls.flatMap(([request]) => (request?.recheck ? [request.agentId] : []))
+  const checked: Array<string | undefined> = []
   try {
     writeFileSync(oldAuth, 'signed-out')
     writeFileSync(newAuth, 'authenticated')
@@ -42,11 +106,17 @@ it('rechecks the edited Agent exactly once under its new ID in plugin details', 
     const detail = await openAcpPluginDetail(page)
     const oldRow = detail.locator(`[data-dsh-acp-agent="${oldId}"]`)
     await oldRow.getByRole('button', { name: 'Re-check', exact: true }).click()
-    await oldRow.getByText('last check failed', { exact: true }).waitFor()
+    await oldRow.getByText('Last check failed', { exact: true }).waitFor()
     await oldRow.getByRole('alert').filter({ hasText: 'not signed in' }).waitFor()
-    health.mockClear()
+    // The Host may queue the health RPC behind reconfiguration. Count the
+    // user's request at the transport boundary before releasing the probe.
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname !== '/api/dshAcp/health') return
+      const args = request.postDataJSON()?.payload?.args?.request
+      if (args?.recheck === true) checked.push(args.agentId)
+    })
 
-    await oldRow.getByRole('button', { name: 'Edit', exact: true }).click()
+    await manageAgent(oldRow, 'Edit')
     await detail.getByLabel('ID', { exact: true }).fill(newId)
     await detail
       .getByLabel('Arguments', { exact: true })
@@ -56,12 +126,12 @@ it('rechecks the edited Agent exactly once under its new ID in plugin details', 
       .getByLabel('Environment', { exact: true })
       .fill(`MOCK_PROBE_AUTH_FILE=${newAuth}\nMOCK_PROBE_LOG_FILE=${newLog}`)
     await detail.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect.poll(checked).toEqual([newId])
+    await expect.poll(() => [...checked]).toEqual([newId])
     writeFileSync(gate, 'ready')
     const newRow = detail.locator(`[data-dsh-acp-agent="${newId}"]`)
-    await newRow.getByText('Check passed', { exact: true }).waitFor()
+    await newRow.getByText('Connection check passed', { exact: true }).waitFor()
     expect(await oldRow.count()).toBe(0)
-    expect(checked()).toEqual([newId])
+    expect(checked).toEqual([newId])
     const protocol = readFileSync(newLog, 'utf8')
       .trim()
       .split('\n')
@@ -70,7 +140,7 @@ it('rechecks the edited Agent exactly once under its new ID in plugin details', 
     if (evidence) {
       mkdirSync(evidence, { recursive: true })
       await newRow.screenshot({ path: join(evidence, 'renamed-agent.png') })
-      writeFileSync(join(evidence, 'renamed-agent.json'), JSON.stringify({ checked: checked(), protocol }, null, 2))
+      writeFileSync(join(evidence, 'renamed-agent.json'), JSON.stringify({ checked, protocol }, null, 2))
     }
     expect(protocol.filter((entry) => entry.authenticated && entry.event === 'session/new')).toHaveLength(1)
   } finally {
@@ -144,10 +214,10 @@ it('keeps a verified catalog and live session usable while reporting failed refr
     const failed = required((await remote.health()).providers.find((entry) => entry.id === profile))
     const detail = await openAcpPluginDetail(page)
     const row = detail.locator(`[data-dsh-acp-agent="${profile}"]`)
-    await expect.poll(async () => /Check passed|not signed in/.test(await row.innerText())).toBe(true)
+    await expect.poll(async () => /Connection check passed|not signed in/.test(await row.innerText())).toBe(true)
     const failedText = await row.innerText()
     // A failed check is labelled as such, distinct from an Agent that was never checked.
-    expect(failedText).toContain('last check failed')
+    expect(failedText).toContain('Last check failed')
     expect(failedText).not.toContain('Not checked')
     await page.screenshot({ path: join(evidence, 'refresh-failed.png'), fullPage: true })
     writeFileSync(join(evidence, 'refresh-failed.txt'), failedText)
@@ -166,7 +236,7 @@ it('keeps a verified catalog and live session usable while reporting failed refr
         return check?.status === 'ok' && check.at >= recoveryStarted
       })
       .toBe(true)
-    await recoveryRow.getByText('Check passed', { exact: true }).waitFor()
+    await recoveryRow.getByText('Connection check passed', { exact: true }).waitFor()
     const recovered = required((await remote.health()).providers.find((entry) => entry.id === profile))
     await page.screenshot({ path: join(evidence, 'recovered.png'), fullPage: true })
     const recoveredText = await recoveryRow.innerText()

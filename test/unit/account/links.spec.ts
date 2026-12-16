@@ -7,6 +7,43 @@ const links = (config: Partial<AcpAgentConfig>, model?: string) =>
   accountUsageLinks('custom', { ...buddy, ...config }, model)
 
 describe('manual account usage guides', () => {
+  it('recognizes the Windows Antigravity executable in the browser and on its local Host', () => {
+    const config = { ...buddy, args: ['acp', '--stdio'] }
+    for (const command of [
+      'agy.exe',
+      'C:\\Program Files\\谷歌\\AGY.EXE',
+      '\\\\host\\tools\\agy.exe',
+      '//host/tools/agy.exe',
+    ]) {
+      expect(accountUsageProvider('custom', { ...config, command })).toBe('antigravity')
+      expect(accountUsageProvider('custom', { ...config, command }, 'win32')).toBe('antigravity')
+    }
+    for (const command of ['agy.cmd', '.\\agy.exe', 'C:agy.exe', 'proxy-agy.exe'])
+      expect(accountUsageProvider('custom', { ...config, command }, 'win32')).toBeUndefined()
+    expect(accountUsageProvider('custom', { ...config, command: '/opt/agy.exe' }, 'linux')).toBeUndefined()
+    expect(
+      accountUsageProvider('custom', { ...config, command: 'agy.exe', args: ['acp', '--login'] }, 'win32'),
+    ).toBeUndefined()
+  })
+
+  it('only queries direct Claude ACP and OpenCode CLI profiles', () => {
+    for (const [command, args, provider] of [
+      ['claude-agent-acp', [], 'claude'],
+      ['opencode', ['acp'], 'opencode'],
+    ] as const) {
+      const config = { ...buddy, command, args: [...args] }
+      expect(accountUsageProvider('custom', config)).toBe(provider)
+      for (const extra of [
+        { args: [...args, '--custom'] },
+        { command: './' + command },
+        { command: 'npx' },
+        { runtime: 'devin' as const },
+      ])
+        expect(accountUsageProvider('custom', { ...config, ...extra })).toBeUndefined()
+    }
+    expect(links({}).every((link) => link.url.endsWith('/profile/plan'))).toBe(true)
+  })
+
   it('offers both CodeBuddy sites when login region is unknown, even with a localized CLI', () => {
     expect(links({ env: { LANG: 'zh_CN.UTF-8' } }).map((link) => link.site)).toEqual(['cn', 'intl'])
     expect(
@@ -34,23 +71,31 @@ describe('manual account usage guides', () => {
     for (const env of deployments) expect(links({ env })).toEqual([])
   })
 
+  it('offers only CodeBuddy guides valid on both case-sensitive and Windows Hosts', () => {
+    const sites = (env: Record<string, string>) => links({ env }).map((link) => link.site)
+    expect(sites({ codebuddy_internet_environment: 'internal' })).toEqual(['cn'])
+    expect(sites({ CodeBuddy_Base_Url: 'https://www.codebuddy.ai/v1' })).toEqual(['intl'])
+    expect(sites({ codebuddy_internet_environment: 'ioa' })).toEqual([])
+    expect(sites({ codebuddy_base_url: 'https://private.example' })).toEqual([])
+    expect(
+      sites({ CODEBUDDY_BASE_URL: 'https://www.codebuddy.cn', codebuddy_base_url: 'https://www.codebuddy.ai' }),
+    ).toEqual([])
+    expect(
+      sites({ codebuddy_base_url: 'https://private.example', CODEBUDDY_BASE_URL: 'https://www.codebuddy.cn' }),
+    ).toEqual(['cn'])
+  })
+
   it('only links OpenCode billing for a concrete OpenCode provider model', () => {
     const config = { command: '/installed/opencode', args: ['acp'] }
     for (const model of ['opencode-go/sample', 'opencode/sample'])
-      expect(links(config, model)[0]?.url).toBe('https://opencode.ai/docs/console/billing/')
+      expect(links(config, model)).toEqual([
+        { site: 'opencode-billing', url: 'https://opencode.ai/docs/console/billing/' },
+      ])
     for (const model of [undefined, 'opencode-go/', 'openrouter/vendor/model', 'dsh-acp:current-config'])
-      expect(links(config, model)[0]?.url).toBe('https://opencode.ai/docs/providers/')
+      expect(links(config, model)).toEqual([{ site: 'opencode-providers', url: 'https://opencode.ai/docs/providers/' }])
   })
 
-  it('covers the official Qwen and Claude launchers without inferring billing from a model or login', () => {
-    const qwen = links({ command: 'qwen', args: ['--acp'] })
-    expect(qwen[0]?.url).toBe('https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/')
-    expect(
-      links(
-        { command: 'npx', args: ['-y', '@qwen-code/qwen-code@0.28.0', '--acp', '--experimental-skills'] },
-        'qwen-coder',
-      ),
-    ).toEqual(qwen)
+  it('covers the official Claude launcher without inferring billing from a model or login', () => {
     const claude = links({ command: 'C:\\bin\\claude-agent-acp.exe', args: [], runtime: 'claude' })
     expect(claude[0]?.url).toBe('https://code.claude.com/docs/en/costs')
     expect(links({ command: 'npx', args: ['@agentclientprotocol/claude-agent-acp@0.108.1'] })).toEqual(claude)
@@ -59,9 +104,8 @@ describe('manual account usage guides', () => {
   it('keeps unsupported, conflicting and lookalike launches out', () => {
     expect(links({ command: 'npx', args: ['@other/copilot', '--acp'] })).toEqual([])
     expect(links({ command: 'copilot', args: ['--acp'], runtime: 'devin' })).toEqual([])
-    expect(links({ command: 'npx', args: ['-y', '@other/qwen-code@latest', '--acp'] })).toEqual([])
     expect(links({ command: 'sh', args: ['-c', 'codebuddy --acp'], runtime: 'codebuddy' })).toEqual([])
-    expect(links({ command: 'qwen', args: ['--acp', '--unknown'] })).toEqual([])
+    expect(links({ command: 'copilot', args: ['--acp', '--unknown'] })).toEqual([])
     expect(links({ command: 'claude-agent-acp', args: [], runtime: 'devin' })).toEqual([])
     expect(links({ runtime: 'kimi' })).toEqual([])
   })

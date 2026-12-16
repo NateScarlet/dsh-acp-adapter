@@ -1,15 +1,16 @@
-import { createContext, createElement as h, useContext, useLayoutEffect, useMemo } from 'react'
-import type { ComponentType, ReactNode } from 'react'
+import { createContext, createElement as h, Fragment, useContext, useLayoutEffect, useMemo } from 'react'
+import type { ComponentType, FragmentInstance, ReactNode } from 'react'
+import type {} from 'react-dom' // supplies the DOM methods on React's FragmentInstance
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   ChatNodeViewProps,
   ChatNodeOwnerProps,
   ChatConversationViewNode,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 type NativeOwner = ChatNodeOwnerProps &
-  Pick<ChatNodeViewProps, 'useDisclosure' | 'useGroupAction'> & {
+  Pick<ChatNodeViewProps, 'useDisclosure' | 'useGroupAction' | 'usePresentation'> & {
     node: ChatConversationViewNode
   }
 export type NativeToolOwner = NativeOwner & { node: ChatNodeViewProps<'tool-call'>['node'] }
@@ -17,22 +18,36 @@ export type NativeToolOwner = NativeOwner & { node: ChatNodeViewProps<'tool-call
  * so native copy controls and persisted results retain their exact payload. */
 export const NativeTerminalOutputNotice = createContext<string | undefined>(undefined)
 export function nativeOwner(props: NativeOwner): NativeOwner {
-  const { useDisclosure, useGroupAction, groupPart, cwd, openFile, inspectCall, forkAt, loadImage, turnProcess, node } =
-    props
+  const {
+    useDisclosure,
+    useGroupAction,
+    usePresentation,
+    groupPart,
+    cwd,
+    openFile,
+    inspectCall,
+    inspectRequest,
+    forkAt,
+    loadImage,
+    turnProcess,
+    node,
+  } = props
   return {
     useDisclosure,
     useGroupAction,
+    usePresentation,
     ...(groupPart === undefined ? {} : { groupPart }),
     cwd,
     openFile,
     inspectCall,
+    inspectRequest,
     forkAt,
     loadImage,
     turnProcess,
     node,
   }
 }
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotFactoryMap {
     'acp.native-tool': { scope: 'session'; props: NativeToolOwner }
   }
@@ -75,7 +90,8 @@ export function observeNativeSlotAnchors(document: Document, aliases: ReadonlyMa
       else for (const node of record.addedNodes) correctSubtree(node)
     }
   }
-  const observer = new MutationObserver(correct)
+  const Observer = document.defaultView?.MutationObserver ?? MutationObserver
+  const observer = new Observer(correct)
   observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
@@ -98,6 +114,44 @@ export function observeNativeSlotAnchors(document: Document, aliases: ReadonlyMa
   }
 }
 
+/** Shadow a native entry through the public slot API, preserving its full tree. */
+export function composeNativeSlot(
+  ctx: Context,
+  name: string,
+  select: (entry: StoredEntry) => boolean,
+  wrap: (Native: ComponentType<EntryProps>, props: EntryProps) => ReactNode,
+  registration?: (entry: StoredEntry) => Record<string, unknown>,
+  registrant = 'acp-chat-normalization',
+): void {
+  ctx.slots.inject(name as never, () => {
+    let current: StoredEntry | undefined
+    let release: (() => void) | undefined
+    const sync = (): void => {
+      const next = ctx.slots.entries(name as never).find((entry) => entry.registrant !== registrant && select(entry))
+      if (next === current) return
+      const oldRelease = release
+      release = undefined
+      current = next
+      oldRelease?.()
+      if (next !== undefined)
+        release = mountNativeEntry(ctx, next, name, {
+          registration: {
+            priority: (next.options.priority ?? 0) - 1,
+            registrant,
+            ...registration?.(next),
+          },
+          wrap,
+        })
+    }
+    const unsubscribe = ctx.slots.subscribe(name as never, sync)
+    sync()
+    return () => {
+      unsubscribe()
+      release?.()
+    }
+  })
+}
+
 /** Compose a registered native component with its complete injection and child tree. */
 export function mountNativeEntry(
   ctx: Context,
@@ -115,7 +169,40 @@ export function mountNativeEntry(
   const factory = ctx.slots.registerFactory.bind(ctx.slots) as unknown as Register
   const sourceEntries = (name: string) => ctx.slots.entriesOfSlot(name as never)
   const semanticAliases = new Map<string, string>()
-  const anchors = typeof document === 'undefined' ? undefined : observeNativeSlotAnchors(document, semanticAliases)
+  const page = typeof document !== 'undefined' && Object.keys(entry.children ?? {}).length ? document : undefined
+  const anchors = page && observeNativeSlotAnchors(page, semanticAliases)
+  const renderedPages = new Map<Document, { anchors: ReturnType<typeof observeNativeSlotAnchors>; uses: number }>()
+  let active = true
+  // A script-isolated registration and its rendered outlet may live in different documents.
+  // React's Fragment ref identifies the committed mount without a DOM child that would break :empty.
+  const bindRenderedPage = (fragment: FragmentInstance | null) => {
+    const root = fragment?.getRootNode()
+    if (!active || !root || !('nodeType' in root) || root.nodeType !== 9 || root === page) return
+    const owner = root as Document
+    let binding = renderedPages.get(owner)
+    if (!binding) {
+      binding = { anchors: observeNativeSlotAnchors(owner, semanticAliases), uses: 0 }
+      renderedPages.set(owner, binding)
+    }
+    binding.uses++
+    binding.anchors.flush()
+    return () => {
+      if (--binding.uses === 0) {
+        binding.anchors.dispose()
+        renderedPages.delete(owner)
+      }
+    }
+  }
+  const flushAnchors = () => {
+    anchors?.flush()
+    for (const binding of renderedPages.values()) binding.anchors.flush()
+  }
+  const retireAnchors = () => {
+    active = false
+    anchors?.dispose()
+    for (const binding of renderedPages.values()) binding.anchors.dispose()
+    renderedPages.clear()
+  }
   const mount = (entry: StoredEntry, destination: string, root: boolean): (() => void) => {
     const aliases = new Map(
       Object.keys(entry.children ?? {}).map((key) => [key, `acp.native.${mountId}.${++generation}.${key}`]),
@@ -123,7 +210,7 @@ export function mountNativeEntry(
     for (const [name, alias] of aliases) semanticAliases.set(alias, name)
     const Native = entry.component as ComponentType<EntryProps>
     const Component = (props: EntryProps): ReactNode => {
-      useLayoutEffect(() => anchors?.flush())
+      useLayoutEffect(flushAnchors)
       const outputNotice = useContext(NativeTerminalOutputNotice)
       const sourceTranslate = props.t
       const translate = useMemo(
@@ -154,7 +241,7 @@ export function mountNativeEntry(
         root && options.wrap !== undefined
           ? options.wrap
           : (component: ComponentType<EntryProps>, value: EntryProps) => h(component, value)
-      return render(Native, {
+      const node = render(Native, {
         ...props,
         ...(translate === sourceTranslate ? {} : { t: translate }),
         ...(renderSlot === undefined
@@ -168,6 +255,7 @@ export function mountNativeEntry(
               renderSlotChain,
             }),
       })
+      return root && page ? h(Fragment, { ref: bindRenderedPage }, node) : node
     }
     const registration = {
       name: destination,
@@ -208,7 +296,7 @@ export function mountNativeEntry(
       }
     })
     return () => {
-      anchors?.flush()
+      flushAnchors()
       children.forEach((release) => release())
       dispose()
       for (const alias of aliases.values()) semanticAliases.delete(alias)
@@ -218,11 +306,11 @@ export function mountNativeEntry(
   try {
     release = mount(entry, destination, true)
   } catch (error) {
-    anchors?.dispose()
+    retireAnchors()
     throw error
   }
   return () => {
-    anchors?.dispose()
+    retireAnchors()
     semanticAliases.clear()
     release()
   }

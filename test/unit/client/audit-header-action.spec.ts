@@ -1,3 +1,8 @@
+import {
+  auditHeaderVisible,
+  auditProjectionProvider,
+  auditSessionRefreshKeyOf,
+} from '../../../src/client/ui/AcpAuditEntry.ts'
 import { describe, expect, it } from 'vitest'
 import type { AcpLocaleKey } from '../../../src/client/ui/locales.ts'
 import type { AcpAuditTimelineEntry } from '../../../src/contract/remote.ts'
@@ -5,10 +10,8 @@ import { auditTimelineRowOf } from '../../../src/host/composition/audit-row.ts'
 import {
   auditEntryMatchesFilter,
   auditEntryMatchesQuery,
-  auditHeaderVisible,
-  auditProjectionProvider,
-  auditSessionRefreshKeyOf,
   auditSummaryOf,
+  auditStatusText,
   auditRecordedCause,
   createAcpAuditView,
 } from '../../../src/client/ui/AcpAuditHeaderAction.ts'
@@ -31,6 +34,28 @@ const translate = (key: AcpLocaleKey) => en[key]
 const owns = (provider: string | undefined): boolean => provider === 'acp-codex'
 
 describe('ACP audit header utility behavior', () => {
+  it('distinguishes idle, unclear active work, pending policy checks and local settlement', () => {
+    const healthy = { kind: 'healthy' } as const
+    const snapshot = { recovery: healthy, waitStage: 'unknown' } as Parameters<typeof auditStatusText>[1]
+    expect(auditStatusText(translate, snapshot, false)).toBe(en.auditIdle)
+    expect(auditStatusText(translate, snapshot, true)).toBe(en['auditWait.unknown'])
+    expect(auditStatusText(translate, snapshot)).toBeNull()
+    const permission = { ...snapshot, recovery: { ...snapshot.recovery, waitStage: 'permission' as const } }
+    expect(auditStatusText(translate, permission, false)).toBe(en['auditWait.unknown'])
+    expect(auditStatusText(translate, { ...permission, waitStage: 'human' }, false)).toBe(en['auditWait.human'])
+    for (const [localStatus, expected] of [
+      ['finishing-tools', en.recoveryFinishingTools],
+      ['saving-results', en.recoverySavingResults],
+      ['storage-error', en.recoveryStorageError],
+    ] as const) {
+      const recovery = { ...snapshot.recovery, localStatus }
+      expect(auditStatusText(translate, { ...snapshot, recovery }, false)).toBe(expected)
+      expect(
+        auditStatusText(translate, { ...snapshot, recovery: { ...recovery, kind: 'outcome-unknown' } }, false),
+      ).toBe(en.recoveryOutcomeUnknown)
+    }
+  })
+
   it('searches explicit recorded causes and does not fabricate missing or truncated causes', () => {
     const missing = entry({ detail: '{"outcome":"error"}', severity: 'error' })
     expect(auditRecordedCause(translate, missing)).toBeNull()
@@ -167,6 +192,63 @@ describe('ACP audit header utility behavior', () => {
       [locale.auditSummaryReviewResult, 'swe-2-high', locale.auditRiskHigh].join(' · '),
     )
     expect(auditRecordedCause(t, high)).toBe('May expose private documents')
+    const conflict = auditTimelineRowOf({
+      ...base,
+      data: {
+        phase: 'ai-review-result',
+        requestId: 'request',
+        agentSessionId: 'agent',
+        toolCallId: 'write',
+        attemptId: 'attempt',
+        model: 'swe-2-high',
+        policyVersion: '7',
+        operationHash: 'digest',
+        durationMs: 5,
+        status: 'not_high',
+        taskScope: 'conflicts',
+        reason: 'The task permits reading only.',
+        alternative: 'Read the existing note.',
+      },
+    })
+    expect(conflict.severity).toBe('warning')
+    expect(auditRecordedCause(t, conflict)).toBe(
+      [
+        locale.auditScopeConflict,
+        'The task permits reading only.',
+        locale.auditReviewAlternative + ' · Read the existing note.',
+      ].join('\n'),
+    )
+    expect(auditEntryMatchesQuery(t, conflict, 'existing note')).toBe(true)
+    const uncertain = auditTimelineRowOf({
+      ...base,
+      data: {
+        phase: 'ai-review-result',
+        requestId: 'request',
+        agentSessionId: 'agent',
+        toolCallId: 'write',
+        attemptId: 'attempt',
+        model: 'swe-2-high',
+        policyVersion: '8',
+        operationHash: 'digest',
+        durationMs: 5,
+        status: 'unknown',
+        effect: 'unknown',
+        taskScope: 'within_scope',
+        reason: 'Destination unknown.',
+        alternative: 'Inspect the local plan.',
+      },
+    })
+    expect(uncertain.severity).toBe('warning')
+    expect(auditSummaryOf(t, uncertain)).toContain(locale.auditReviewEffectUnknown)
+    expect(auditRecordedCause(t, uncertain)).toContain(locale.auditScopeAuthorized)
+    expect(auditEntryMatchesQuery(t, uncertain, 'Inspect the local plan')).toBe(true)
+    const declined = auditTimelineRowOf({
+      ...base,
+      data: { ...decision, decisionVia: 'opencode-ai', selectedOptionKind: 'reject_once' },
+    })
+    expect(auditSummaryOf(t, declined)).toBe(
+      [locale.auditSummaryOpenCodeAiDecision, 'write', locale.auditRejectOnce].join(' · '),
+    )
     for (const failureCode of ['model-unavailable', 'invalid-response'] as const) {
       const failed = entry({
         summaryCode: 'permission.ai-review-result',
@@ -278,6 +360,13 @@ describe('ACP audit header utility behavior', () => {
     )
     expect(auditSummaryOf((key) => en[key], fallback)).toBe(
       'Session fork result recorded · Agent context not inherited · Fork point is not the latest semantic boundary',
+    )
+    const unsupported = { ...fallback, status: 'agent-does-not-advertise-fork' }
+    expect(auditSummaryOf((key) => zh[key], unsupported)).toContain(
+      '当前 Agent 的 ACP 接口未声明会话分叉能力（session/fork）。',
+    )
+    expect(auditSummaryOf((key) => en[key], unsupported)).toContain(
+      'This Agent’s ACP interface does not advertise session forking (session/fork).',
     )
   })
 })

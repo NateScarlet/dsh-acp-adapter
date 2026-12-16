@@ -1,3 +1,5 @@
+import { currentProjections } from './current-projections.ts'
+import { isDeepStrictEqual } from 'node:util'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { AcpExecutionView } from '../../contract/external-subagent.ts'
@@ -13,13 +15,18 @@ import {
   type SessionFacts,
   type SessionLike,
 } from '../../domain/session/session-facts.ts'
+import { acpReplayPayloadOf } from '../../domain/session/acp-replay-payload.ts'
+import { acpCanonicalHash16 } from '../../persistence/sidecar.ts'
+import { currentTool } from '../tools/current-tool.ts'
+import { hasPtcSkillDeclaration } from '../../domain/session/host-system-prompt.ts'
 import { currentModelContextSnapshots } from '../../domain/session/model-context-snapshots.ts'
 
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { firstTurnOptionsRecord } from '../../domain/session/first-turn-options.ts'
 import { unsentModelSwitchRecord } from '../../domain/session/unsent-model-switch.ts'
 import { readCommittedModelRetry } from './managed-model-resend.ts'
 import { permitsManagedModelScope, permitsOrdinaryModelScope } from './managed-model.ts'
+import { supportsAcpSessionControls } from '../../contract/model-transition.ts'
 import { acpModelSelection } from '../../contract/model-selection.ts'
 import { transferLocation } from '../handoff/destination.ts'
 
@@ -29,35 +36,38 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+const planDockOwnerSchema = z.object({ activityId: z.string(), label: z.string() }).nullable()
+
 const externalRecordView: AcpExecutionView = { externalSubagent: true }
 const ordinarySessionView: AcpExecutionView = { externalSubagent: false }
+const ownRequestView: AcpExecutionView = { externalSubagent: false, ownModelRequest: 'recorded' }
+const ownAcpRequestView: AcpExecutionView = { externalSubagent: false, ownModelRequest: 'acp' }
 const unroutedHistoryView: AcpExecutionView = { externalSubagent: false, completedWithoutModel: true }
 
 const acpExecutionProjection = {
   key: 'acpExecution',
-  stateVersion: 8,
+  stateVersion: 13,
   stateSchema: sessionFactsSchema,
   init: (_header, inheritedEventCount) => initialSessionFacts(inheritedEventCount),
   apply: applySessionFact,
   wire: {
     viewSchema: z.object({
       externalSubagent: z.boolean(),
+      legacyToolEnvironment: z.literal(true).optional(),
       completedWithoutModel: z.literal(true).optional(),
+      ownModelRequest: z.enum(['recorded', 'acp']).optional(),
       unsentModelSwitch: z.object({ failureSeq: z.number() }).optional(),
     }),
     view(state) {
-      if (state.externalSubagent) return externalRecordView
-      if (!state.turnOpen && state.unsentModelSwitch !== undefined)
-        return {
-          externalSubagent: false,
-          unsentModelSwitch: { failureSeq: state.unsentModelSwitch.failureSeq },
-        }
-      return state.completedWithoutModel &&
-        state.soleRequestProvider === null &&
-        !state.turnOpen &&
-        !state.acpReplaySeen
-        ? unroutedHistoryView
-        : ordinarySessionView
+      let view = ordinarySessionView
+      if (state.externalSubagent) view = externalRecordView
+      else if (state.soleRequestProvider !== null)
+        view = state.soleRequestProvider && state.acpReplaySeen ? ownAcpRequestView : ownRequestView
+      else if (state.completedWithoutModel && !state.turnOpen && !state.acpReplaySeen && !state.unsentModelSwitch)
+        view = unroutedHistoryView
+      if (!state.externalSubagent && !state.turnOpen && state.unsentModelSwitch !== undefined)
+        view = { ...view, unsentModelSwitch: { failureSeq: state.unsentModelSwitch.failureSeq } }
+      return state.legacyToolEnvironment ? { ...view, legacyToolEnvironment: true as const } : view
     },
   },
 } satisfies ProjectionDefinition<'acpExecution', SessionFacts>
@@ -73,6 +83,19 @@ export class AcpSessionFacts extends Service {
 
   protected async [Service.init](): Promise<void> {
     this.handle = await this.ctx.sessionProjections.register(acpExecutionProjection)
+    await this.ctx.sessionProjections.register({
+      key: 'acpPlanDock',
+      stateVersion: 1,
+      stateSchema: planDockOwnerSchema,
+      init: () => null,
+      apply(state, event) {
+        if (event.type === 'turn/start') return null
+        if (event.type !== 'todo/write') return state
+        const owner = planDockOwnerSchema.safeParse((event.data as { dshAcpPlan?: unknown }).dshAcpPlan)
+        return event.data.todos.length > 0 && owner.success ? owner.data : null
+      },
+      wire: { viewSchema: planDockOwnerSchema, view: (state) => state, summary: false },
+    })
   }
 
   read(session: Session): SessionFacts {
@@ -103,6 +126,56 @@ export function acpSessionView(
   const factsOf = readFacts ?? sessionFactsReader(ctx)
   return {
     identity: session,
+    historyContinuationGuard: async (reply, signal) => {
+      const query = ctx.get('sessionQuery', false)
+      if (!query) return
+      using cut = await query.observeSession(session.id, { projectionMode: 'none', ...(signal && { signal }) })
+      if (
+        cut.source !== 'live' ||
+        cut.events.some(
+          (e) =>
+            e.seq < reply.stepStartSeq &&
+            e.type === 'user/message' &&
+            (e.data.source.kind === 'user' || String(e.data.source.kind) === 'im') &&
+            reply.currentIds.includes(e.data.id),
+        )
+      )
+        return
+      const event = cut.events.findLast((e) => e.type === 'assistant/message' && e.data.message.id === reply.replyId)
+      if (
+        event?.type !== 'assistant/message' ||
+        event.data.interrupted ||
+        acpCanonicalHash16(acpReplayPayloadOf(event) ?? null) !== reply.markerHash ||
+        !cut.events.some(
+          (e) => e.type === 'turn/end' && e.data.turn === event.data.turn && e.data.reason.kind === 'completed',
+        )
+      )
+        return
+      const visible = session.deriveMessages()
+      const answer = visible.find((m) => m.role === 'assistant' && m.id === reply.replyId)
+      const original = reply.userId && visible.find((m) => m.role === 'user' && m.id === reply.userId)
+      if (
+        !answer ||
+        (reply.userId && !original) ||
+        answer.content
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n') !== reply.replyText ||
+        event.data.message.content
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n') !== reply.replyText
+      )
+        return
+      return () => {
+        const current = session.deriveMessages()
+        return (
+          ctx.get('sessions', false)?.get(session.id) === session &&
+          current.includes(answer) &&
+          (!original || current.includes(original))
+        )
+      }
+    },
     readCommittedModelRetry: (seq, signal) => readCommittedModelRetry(ctx, session, seq, signal),
     recordUndispatchedModelInput: (ticket) => {
       const agent = ctx.get('agents', false)?.get(session.id)
@@ -117,18 +190,25 @@ export function acpSessionView(
     writeFirstTurnOptions: (value) => {
       appendPluginRecord(session, firstTurnOptionsRecord, value)
     },
-    dedicatedAcpRoute: (provider) => {
+    firstTurnAcpRoute: (provider) => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const presets = ctx.get('agentPresets', false)
+      const preset = presets?.presetForSession(session)
       return (
         agent?.session === session &&
         session.header.origin !== 'subagent' &&
         !session.header.isSeeded &&
-        presets?.presetForSession(session) === 'acp-adapter' &&
-        presets.composedPreset(agent.ctx) === 'acp-adapter' &&
+        supportsAcpSessionControls(preset) &&
+        presets?.composedPreset(agent.ctx) === preset &&
         (agent.model.current()?.provider ?? ctx.get('agentDefaultModel', false)?.currentSelection().provider) ===
           provider
       )
+    },
+    firstTurnAcpModel: (provider) => {
+      const agent = ctx.get('agents', false)?.get(session.id)
+      if (agent?.session !== session) return
+      const route = agent.model.current() ?? ctx.get('agentDefaultModel', false)?.currentSelection()
+      return route?.provider === provider ? route.model : undefined
     },
     managedModelRoute: (provider, source) => {
       const agent = ctx.get('agents', false)?.get(session.id)
@@ -187,9 +267,13 @@ export function acpSessionView(
     currentModelContextSnapshots: () => {
       const agent = ctx.get('agents', false)?.get(session.id)
       const tools = ctx.get('tools', false)
+      const messages = session.deriveMessages()
       const skillEntryPointAvailable =
-        agent !== undefined && tools?.schemas(agent).some((schema) => schema.name === 'skill') === true
-      return currentModelContextSnapshots(session.deriveMessages(), skillEntryPointAvailable)
+        agent !== undefined &&
+        tools !== undefined &&
+        (currentTool(tools, 'skill', agent) !== undefined ||
+          (currentTool(tools, 'run_code', agent) !== undefined && hasPtcSkillDeclaration(messages)))
+      return currentModelContextSnapshots(messages, skillEntryPointAvailable)
     },
     append: (type, data) => session.append(type as keyof SessionEventMap, data as never),
     watchTurnEnd: (listener) =>
@@ -198,7 +282,7 @@ export function acpSessionView(
       }),
     watchWorkingDirectory: (listener) =>
       ctx.on('session/event', (owner, event) => {
-        if (owner === session && event.type === 'working-directory/change') listener(event.data.cwd)
+        if (owner === session && event.type === 'workspace-root/change') listener(event.data.cwd)
       }),
     watchRouteChange: (provider, listener) =>
       ctx.on('agent/request', async ({ agent }, next) => {
@@ -229,10 +313,33 @@ export function acpSessionView(
         off()
       }
     },
-    publishPlan: (todos) => {
-      // tool-todo is optional. Its projection owns current plan state and the native dock.
-      if (ctx.sessionProjections.snapshot(session, new Set(['todos'])).values.todos === undefined) return
-      session.append('todo/write', { todos: [...todos] })
+    planReplayAnchor: (profileId, agentSessionId) => {
+      const messages = session.deriveMessages()
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i]!
+        if (message.role !== 'assistant') continue
+        const marker = acpReplayPayloadOf({ type: 'assistant/message', data: message })
+        if (
+          marker?.ownerDshSessionId === session.id &&
+          marker.profileId === profileId &&
+          marker.agentSessionId === agentSessionId &&
+          marker.activityAnchorMessageId
+        )
+          return marker.activityAnchorMessageId
+      }
+      return undefined
+    },
+    publishPlan: (todos, owner) => {
+      const current = currentProjections(ctx.sessionProjections, session, owner ? ['todos', 'acpPlanDock'] : ['todos'])
+      if (current?.todos === undefined) return
+      if (owner && current.acpPlanDock?.activityId !== owner.activityId) {
+        // A new checklist may occupy a vacant dock. Other plans and native writers keep their own contents.
+        if (!todos.length || current.todos?.length) return
+      }
+      if (owner && current.acpPlanDock?.activityId === owner.activityId && isDeepStrictEqual(todos, current.todos))
+        return
+      const snapshot = { todos: [...todos], ...(owner && todos.length && { dshAcpPlan: owner }) }
+      session.append('todo/write', snapshot)
     },
   }
 }

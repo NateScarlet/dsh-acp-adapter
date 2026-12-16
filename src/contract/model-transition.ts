@@ -2,11 +2,13 @@ import { acpModelSelection, isAcpAgentManagedModel, isAcpModelRouteWithinBounds 
 
 type ModelRoute = { readonly provider: string; readonly model: string }
 
-/** 在绑定会话上确认具名切模、而不是另开会话的预设。 */
-export const ACP_IN_PLACE_MODEL_SWITCH_PRESETS = ['acp-adapter', 'standard', 'cordis', 'ptc', 'minimal'] as const
+export function isNativeAcpControlPreset(preset: unknown): boolean {
+  return preset === 'standard' || preset === 'cordis' || preset === 'ptc' || preset === 'minimal'
+}
 
-export function permitsAcpInPlaceModelSwitch(preset: unknown): boolean {
-  return typeof preset === 'string' && (ACP_IN_PLACE_MODEL_SWITCH_PRESETS as readonly string[]).includes(preset)
+/** The native modes and the legacy preset can negotiate Agent controls before the first prompt. */
+export function supportsAcpSessionControls(preset: unknown): boolean {
+  return preset === 'acp-adapter' || isNativeAcpControlPreset(preset)
 }
 
 /** Concrete targets can be confirmed on the existing ACP session; a legacy managed source can move to one. */
@@ -16,9 +18,8 @@ export function isAcpSessionModelSwitch(
   preset: unknown,
   canSwitchSessionModel = false,
 ): boolean {
-  const ordinary = preset !== 'acp-adapter' && permitsAcpInPlaceModelSwitch(preset)
   return (
-    (preset === 'acp-adapter' || (ordinary && canSwitchSessionModel)) &&
+    (preset === 'acp-adapter' || (isNativeAcpControlPreset(preset) && canSwitchSessionModel)) &&
     previous != null &&
     previous.provider === next.provider &&
     previous.model !== next.model &&
@@ -44,4 +45,9 @@ export function requiresAcpModelSwitchExit(
     ownsProvider(next.provider) &&
     !isAcpSessionModelSwitch(previous, next, preset, canSwitchSessionModel)
   )
+}
+
+/** Compare the provider/model pair while leaving same-model reasoning choices independent. */
+export function changesModelRoute(previous: ModelRoute, target: ModelRoute): boolean {
+  return previous.provider !== target.provider || previous.model !== target.model
 }

@@ -1,8 +1,314 @@
 # 更新记录 / Changelog
 
-安装命令、发布日期及安装包校验值见 [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases)。
+此处也记录候选版本的改动。已发布的安装命令、日期及安装包校验值见 [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases)。
 
-Find installation commands, release dates, and package checksums on [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases).
+This log also covers release candidates. Check [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for published installation commands, dates and package checksums.
+
+## 0.3.0-rc.2.2
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.2`。等待审批时，如果 Agent 改变操作内容或报告操作已结束，适配器会取消旧请求。即使未启用 AI 审批，旧选择也不会授权变更后的操作。
+- 审批选项同名或名称为空时，卡片会标明允许或拒绝的有效范围，方便区分本次和长期选择。
+- 针对已核实的 DSH `apply_patch`，补丁预检也能识别 CodeBuddy 和 Codex 在 ACP 审批请求中直接提供的特定 MCP 参数格式。仅从先前工具更新补全的参数仍走原有审批流程。[#136](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/136)
+
+### English
+
+- Requires DSH `0.3.0-rc.2`. If the Agent changes the operation or reports that it has finished while a decision is pending, the adapter cancels the stale request. This also protects approvals when AI review is off.
+- When approval labels are blank or identical, the card distinguishes a one-time choice from a persistent one.
+- The syntax check for verified DSH `apply_patch` calls now recognizes specific CodeBuddy and Codex MCP arguments supplied directly in an ACP permission request. Arguments available only from earlier tool updates keep the existing approval flow. [#136](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/136)
+
+## 0.3.0-rc.2.1
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.2`。在主会话的子智能体菜单中点击模型设置，可直接打开 DSH 的「子智能体」页。打开页面不会改变默认模型。
+- 当 ACP 审批请求明确指向当前会话的 DSH `apply_patch` 工具，并携带可校验的补丁时，适配器会先用宿主解析器检查语法。格式有误时拒绝本次请求，在排查记录中说明原因，并在同一会话下一次发送时提示 Agent。Agent 自带的工具和无法确认来源的请求仍沿用原有流程。[#136](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/136)
+
+### English
+
+- Requires DSH `0.3.0-rc.2`. The model settings link in the lead session’s Subagents menu now opens DSH’s Subagent page directly and leaves the default model unchanged.
+- When an ACP approval request identifies the current session’s DSH `apply_patch` tool and includes a checkable patch, the adapter checks its syntax with the host parser before approval. It declines malformed patches, records a diagnostic and gives the Agent feedback on the next prompt in the same session. Agent-owned tools and requests of uncertain origin keep their existing behavior. [#136](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/136)
+
+## 0.3.0-rc.1.5
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.1`。修复 Claude Agent 的 `AskUserQuestion` 额外显示一道「其他」题、在原题输入文字后意外取消的问题。现在可以在同一张题卡上选择或输入答案。[#133](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/133)
+- 多选题可同时提交勾选项和自填文字。若旧版 Claude 明确说明文字会替代勾选项，题卡会保留这一提示。
+
+### English
+
+- Requires DSH `0.3.0-rc.1`. Claude Agent’s `AskUserQuestion` now accepts a selection or typed answer on the same card. This fixes the extra “Other” question and the cancellation when you typed an answer on the original card. [#133](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/133)
+- Multi-select questions send both checked options and typed text. If an older Claude version says that text replaces the selections, the card shows that warning.
+
+## 0.3.0-rc.1.4
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.1`。有账户查询和设置管理权限时，若能核实 Devin 或 Codex 的本机文件登录，输入框左下角会自动显示剩余额度。点击可立即刷新并查看套餐和其他时段。
+- 输入框可见时每 5 分钟刷新一次，额度提前重置时会重新查询。页面隐藏时暂停，返回时按需更新。同一配置的并发查询会合并。
+- 更新期间可显示同一登录仍有效的上次结果。账户、配置或授权变化后停止复用。明确的零显示为 0%，没有可用额度数据时保留仪表图标。
+- 从旧版 RC 升级时，展开插件详情的「版本」，勾选「显示预发布版本」，在目标版本旁点击「更新」。
+
+### English
+
+- Requires DSH `0.3.0-rc.1`. With permission to check usage and manage settings, the composer now shows remaining quota automatically for verified local file sign-ins with Devin or Codex. Click the meter to refresh and see the plan and other limits.
+- The visible composer refreshes every five minutes or at an earlier quota reset. Checks pause while hidden and resume when due. Concurrent requests for the same profile share a lookup.
+- The previous result can stay visible during an update while the same sign-in remains valid. Changes to the account, configuration or access invalidate it. A reported zero shows as 0%. When no limit is available, the gauge remains accessible.
+- To upgrade from an earlier RC, expand **Versions** in plugin details, select **Show prereleases**, then choose **Update** beside the target version.
+
+## 0.3.0-rc.1.3
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.1`。打开插件详情时，如果 DSH 正在检测 Agent，卡片会显示「检测中…」，完成后自动显示检查结果。查看进度不会重复启动 Agent。
+- 「检查全部 Agent」期间，各卡片会显示检测状态。更改启动配置后，旧配置的检测结果不会覆盖新状态。
+- 从旧版 RC 升级时，展开插件详情的「版本」，勾选「显示预发布版本」，在目标版本旁点击「更新」。
+
+### English
+
+- Requires DSH `0.3.0-rc.1`. When you open plugin details during an Agent check, the card shows “Checking…” and updates when the check finishes. Viewing progress does not start another Agent process.
+- **Check all Agents** now shows progress on each card. Results from an earlier launch configuration can no longer overwrite the new status.
+- To upgrade from an earlier RC, expand **Versions** in plugin details, select **Show prereleases**, then choose **Update** beside the version you want.
+
+## 0.3.0-rc.1.2
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.1`。输入框左下角显示 Agent 已确认的模式和选项，例如 **Smart · Fast**。速度选项跟随当前模型，切换或恢复会话时重新核对。
+- 在输入框查看适用的短时段剩余额度，点击可查看套餐、其他时段和个人席位。在插件详情中也能按需查询。对于可核实的同一 Devin 或 Codex 登录，刷新期间可预览有效的上次结果。未返回的额度保持未知。
+- 添加 Agent 时可搜索名称或命令，列表与按钮同宽。优化维护、兼容、审批和团队设置的窄屏与键盘操作，修复隔离模式下的菜单排版和连接误报。
+- 通过会话标题栏的 **排障与反馈** 查看近期记录、加载更早记录或导出脱敏摘要。需要恢复时可从提示直达排障页面。交接、排队与重试提示更明确。
+
+### English
+
+- Targets DSH `0.3.0-rc.1`. The composer shows confirmed Agent settings such as **Smart · Fast**. Speed follows the selected model and is checked again when you switch models or resume a session.
+- See the shortest applicable quota window in the composer. Open it or the Agent’s details to check plans, other windows and seat limits. During refresh, supported Devin and Codex logins can show a valid previous result for the same verified account. Missing usage stays unknown.
+- Search by name or command when adding an Agent. The list matches the button width. Maintenance, compatibility, approval and team controls work better on narrow screens and with a keyboard. Isolated views now preserve menu layouts and avoid false connection warnings.
+- Open diagnostics from the conversation header or recovery notice to review recent activity, load older records and export a redacted summary. Handoff, queue and retry messages clarify what happens next.
+
+## 0.3.0-rc.1.1
+
+### 中文
+
+- 适配 DSH `0.3.0-rc.1` 及正式版 Cordis 4.2.0。仍在使用 DSH `0.3.0-alpha.1` 的用户应继续使用插件 `0.3.0-alpha.1.1`。
+- 在会话面板点击成员可切换会话，点击行末按钮可在侧栏打开。模型菜单保留人工处理设置、批量中断和旧模型恢复，移除了重复的成员选择器。
+- 更新中英文指南，列出 21 项官方实验性功能的启用条件、账号和数据限制。ACP 模型不承接自动审查、自动标题和时间线报告等辅助请求。
+- Qwen Code 保留在未验证目录。升级会保留配置和历史，专用问答、后台任务、定时通知和 Windows npm 启动器适配已移除。
+
+### English
+
+- Targets DSH `0.3.0-rc.1` and Cordis 4.2.0. For DSH `0.3.0-alpha.1`, keep adapter `0.3.0-alpha.1.1`.
+- Select a member in the Session panel to switch chats, or use the row’s sidebar button to keep the lead visible. The model menu retains human input settings, group interruption and legacy model recovery without a second member picker.
+- The bilingual guides cover all 21 official experimental features, including setup and data handling. ACP routes decline auxiliary model requests such as automatic review, title generation and timeline reports.
+- Qwen Code remains in the unverified catalog. Upgrades retain settings and history. Support for its custom questions, background jobs, scheduled notifications and Windows npm launcher has ended.
+
+## 0.3.0-alpha.1.1
+
+### 中文
+
+- 本版适用于 DSH `0.3.0-alpha.1`。使用 DSH `0.2.3-alpha.4` 时请保留插件 `0.2.3-alpha.4.5`。仅保留旧 SSH 环境的会话会按本机执行。如需远程运行，请新建会话并选择主机和目录。
+- 在主会话的 **选择模型 → 子智能体** 设置人工介入方式，在 **插件 → 子智能体** 设置全局默认模型。成员和任务沿用会话面板，支持并排查看。
+- 跨工作区引用会提示接收方和分享范围。远程或仅有旧 SSH 记录的会话暂停自动交接，可手动复制编辑后的草稿。
+- 文件摘要优先采用 DSH 原生记录，补充显示 DSH 工具已确认的写入和编辑。程序调用保留子调用顺序和文件名，大文件按需加载详情。
+- Codex 读文件时若只报告标题和一个匹配的文件位置，活动记录会显示文件名。文件名仅作提示。
+- Antigravity CLI 明确返回地区限制时，额度面板会显示原因。
+- Web 和桌面端都可从 **设置 → 通用设置 → 数据管理** 导入 DeepSeek 会话。继续原对话时选择原生模型，使用 ACP 时可另开独立会话，保留导入的聊天和草稿。
+- 对于部分升级后被误标为空白的旧 ACP 会话，插件核实记录后刷新会话列表缓存。修复仅覆盖当前格式的 JSONL 会话，保留历史记录，不重发消息。
+- 启动时检查旧 ACP 模式会保留 DSH 原生 SQLite 会话的冷归档状态。导入旧聊天后若缺少模式信息，可在插件详情的 **旧版会话** 中重新启用。
+
+### English
+
+- This version requires DSH `0.3.0-alpha.1`. Keep adapter `0.2.3-alpha.4.5` on DSH `0.2.3-alpha.4`. Sessions with only a legacy SSH environment run locally. For remote work, start a new session and select the host and directory.
+- Set human input preferences in the lead’s **Select model → Subagents** menu. Set the default model in **Plugins → Subagent**. Open members from the session panel or alongside the lead.
+- The composer identifies the recipient and scope of cross-workspace references. For remote or legacy SSH sessions, copy the edited handoff for manual delivery.
+- Native file summaries take priority. The adapter can list confirmed writes and edits by DSH tools. Program calls preserve file names and subcall order. Large file details load on demand.
+- When Codex reports a read with only a title and one matching file location, the activity shows the file name as a label.
+- The quota panel identifies location restrictions reported by the Antigravity CLI.
+- Import DeepSeek chats under **Settings → General → Data management** on Web and Desktop. Choose a native model to continue the conversation or start an independent ACP session to keep the imported chat and its draft intact.
+- The adapter can restore some older ACP chats hidden by a stale blank entry in the session list. It verifies current-format JSONL records and refreshes the list cache without rewriting history or resending messages.
+- The startup check for legacy ACP mode leaves native DSH SQLite sessions in cold storage. If imported chats lack mode information, enable the mode under **Legacy sessions** in plugin details.
+
+## 0.2.3-alpha.4.5
+
+### 中文
+
+- 从较早的回复开启侧聊时，插件会核对 Agent 能否恢复到所选轮次。能确认切点时，子会话继承截至该回复的上下文。无法确认时，会在发送子会话消息前提示原因。
+- 打开或切回长会话时，先加载当前视口内的 ACP 工具，再补齐屏外工具。滚动到更早的历史仍可查看工具详情。
+- Agent 进程退出后，可以为下次续聊预选模式。恢复会话时，插件会重新核对 Agent 提供的选项，并在发送提示前应用可用的选择。
+- 在 **Agent 设置 → Agent 命令** 中搜索当前连接公布的命令、说明和参数提示。断开连接后清空旧目录，已有草稿保留在输入框。
+- 已识别的 Codex ACP 普通会话可以分别显示、更新和重开多份计划。只有计划正文的回复也能正常结束，实施计划仍按 Agent 的原生审批规则处理。
+- 会话诊断可区分等待人工、工具和连接。开启诊断后可比较 MCP 工具清单大小、原生审批答复与插件实际发起的独立审查次数。本机工作目录被移动时，提示原路径，并保留队列中或历史中已有的输入。
+- 命令目录打开后可直接输入搜索，按 Esc 回到 Agent 设置。审计页与诊断导出核对会话归属。较大的清单即使省略正文也能正确显示完成状态。
+- 升级至 ACP SDK 2.13.2。Qwen 已移出已验证列表，本版保留已有配置及专用兼容代码。
+
+### English
+
+- Start a side chat from an earlier reply when the adapter can verify that the Agent restores that point. The child inherits the conversation through the selected reply. If the point cannot be verified, the adapter explains why before sending a child prompt.
+- Opening or switching back to a long conversation loads ACP tools in the visible turns first, then fills in offscreen tools. Earlier tool details remain available when scrolling through history.
+- After the Agent process exits, choose a mode for the next turn. On resume, the adapter checks the options offered by the Agent and applies the available selection before sending the prompt.
+- Search the current Agent's commands, descriptions and argument hints under **Agent settings → Agent commands**. Disconnecting clears the old directory and preserves the composer draft.
+- Regular chats with a recognized Codex ACP runtime can show, update and reopen multiple plans independently. A plan-only reply can complete, and implementing a plan still follows the Agent's native approval rules.
+- Session diagnostics distinguish waits for a person, a tool or the connection. Opt-in tracing measures MCP tool catalog size, native approval replies and independent review attempts by the adapter. When a local working directory moves, the original path is reported and the pending or recorded input is preserved.
+- Search receives focus when the command directory opens. Escape returns focus to Agent settings. The audit panel and diagnostic export check the session identity. Large checklists retain their completion status when the body exceeds the display limit.
+- Updated the ACP SDK to 2.13.2. Qwen is retired from the verified list. This version retains existing configurations and Qwen-specific compatibility.
+
+## 0.2.3-alpha.4.4
+
+### 中文
+
+- 打开长会话时先显示每项 ACP 工具活动的最新状态，展开后可查看完整详情。同一活动连续收到相同更新时只保存一次，后续变化仍保留为独立修订。
+- 新建的 ACP 插件库自动无损压缩能节省空间的大详情。已有库可在 **插件详情 → ACP 插件存储 → 下次启动时整理** 安排整理并查看释放的空间。整理保留工具历史和审批记录，DSH 原生会话继续由宿主管理。
+- 降级到 `0.2.3-alpha.4.3` 时，未转换的旧库可以直接使用。新建库或已转换的旧库需要先退出共享该库的 DSH 实例，用当前插件运行 `restore-inline`，即使库里只有小详情。[还原步骤](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.4.4/docs/storage-maintenance.md)
+
+### English
+
+- Long sessions open with the latest state of each ACP tool activity. Expand an activity to read its full details. Consecutive identical updates to an activity are stored once, and later changes retain their own revisions.
+- New ACP plugin databases losslessly compress large details when doing so saves space. For an existing database, open **Plugin details → ACP plugin storage → Compact on next startup** to schedule compaction and check the space reclaimed afterward. Compaction preserves tool history and approvals. DSH continues to manage native conversations.
+- When downgrading to `0.2.3-alpha.4.3`, existing databases that still use the inline format can be used directly. For a new or converted database, quit all DSH instances using it and run `restore-inline` with the current plugin first, even if the database contains only small details. [Restore instructions](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.4.4/docs/storage-maintenance.md)
+
+## 0.2.3-alpha.4.3
+
+### 中文
+
+- 在本机 Windows 宿主上，插件可通过官方 npm 启动器连接 Codex、CodeBuddy、Qwen 和 GitHub Copilot，并读取 Codex 账号状态。OpenCode 的 npm 安装也可用于模型探测和项目级单工具授权。
+- 使用 Antigravity CLI 1.5.22 或更新版本时，点击套餐面板即可查询模型组的剩余百分比、次数和重置时间。CLI 未提供套餐名称时，已取得的额度仍会显示。
+- Windows 用户升级后可在原执行环境中继续会话。更换已识别的 Agent 数据目录时，插件会阻止向新位置投递旧会话 ID。仅盘符大小写不同的文件活动仍可打开。
+- 长权限问题可用键盘聚焦并滚动，方便在选择授权范围前查看完整命令和路径。
+
+### English
+
+- On a local Windows host, the adapter can launch Codex, CodeBuddy, Qwen and GitHub Copilot through their official npm launchers and read the Codex account status. npm installations of OpenCode also support model discovery and per-project, single-tool grants.
+- Open the quota panel with Antigravity CLI 1.5.22 or later to see remaining percentages or counts and reset times. Available quota stays visible when the CLI omits the plan name.
+- Windows sessions can resume after an upgrade in their original execution environment. Changing a tracked Agent data directory prevents delivery of the old session ID to the new location. File activity stays navigable when only the drive letter case changes.
+- Long permission questions support keyboard focus and scrolling so the full command and paths can be read before choosing the scope.
+
+## 0.2.3-alpha.4.2
+
+### 中文
+
+- 在 ACP 会话中从 Agent 菜单选择它提供的模式。切回 DSH 原生模型后可继续使用该会话的 DSH 权限预设。有审计权限的用户可从会话输入框查看最近的 AI 审批，展开具体命令、路径、审查理由和最终答复。旧记录缺少的字段会标为不可用。
+- 直接启动本机 OpenCode 时，适配器先在隔离配置中检查该 CLI 如何处理权限，再为指定项目和单个 DSH 工具生成 Build 规则。已有的明确 Ask 和 Deny 优先，能力检查失败时使用原生审批。该检查无需调用模型。
+- Devin 和 OpenCode 会分别验证独立审查进程的能力。工作进程检查和模型推理分别计时，停止会话会取消等待。连接使用不受支持的 ACP 协议版本时，在初始化阶段即可看到错误。
+
+### English
+
+- In an ACP chat, choose a mode from the connected Agent's menu. Switching back to a native DSH model restores that chat's DSH permission preset. Users with audit access can open recent AI approvals from the composer and expand the command, paths, review rationale and final response. Older records identify unavailable details.
+- For a directly launched local OpenCode CLI, the adapter checks permission behavior in an isolated configuration before generating a Build rule for one project and one DSH tool. Explicit Ask and Deny rules take precedence. If verification fails, OpenCode uses native approval. The check makes no model calls.
+- Devin and OpenCode verify the capabilities of their separate review processes. Worker verification and model inference have independent deadlines, and stopping the session cancels the wait. Connections using an unsupported ACP protocol version now report an error during initialization.
+
+## 0.2.3-alpha.4.1
+
+### 中文
+
+- 适配 DSH `0.2.3-alpha.4`。模型选择和跨 Agent 交接使用新版模型目录，ACP 工具调用沿用宿主的工具行与折叠展示。会话恢复、分叉检查与子 Agent 历史读取已迁移到新版会话接口。
+- 启用 DSH 的 Environment 插件时，面向所选主机的文件工具保留在 DSH MCP 中。本机 OpenCode 2.3.2 可按项目记住单项 DSH 工具，例如 `todo_write`。2.4.5 支持续聊，工具调用沿用 OpenCode 原生审批。切换主机和面向远端的文件调用继续走各自的权限规则。
+
+- 通过新版 IM 来源与线程核对断线后的新消息。选择 SSH 环境后也可以读取获准的交接历史，或在所属工作区创建独立 Agent 会话。首任务使用新 Agent 的执行环境。
+- 在 OpenCode 设置中可选择授权项目的目录。局域网 HTTP 可以完成会话交接与分叉恢复；在有送达凭据的原消息上可查看中断状态。DSH 程序调用带回有效收据时可展开原生子步骤。
+- 优化有大量外部子会话的启动与恢复、Teams 审批状态订阅和终端输出保留。健康状态共享保护启动参数和主动重探，外部协议错误保留诊断码并限制对用户公开的内容。
+
+使用 Claude ACP 0.115.1 时，默认随包的 Claude Code 已验证可用。手动设置 `CLAUDE_CODE_EXECUTABLE` 时需要 Claude Code 2.1.328 或更新版，旧版无法创建带 DSH MCP 的会话。
+
+### English
+
+- Targets DSH `0.2.3-alpha.4`. Model selection and cross-agent handoff use the new model catalog. ACP tool calls use the host's native tool rows and disclosure controls. Session recovery, fork checks and child-agent history use the updated session APIs.
+- With the DSH Environment plugin enabled, file tools targeting the selected host stay available through DSH MCP. Local OpenCode 2.3.2 supports per-project grants for individual DSH tools such as `todo_write`. OpenCode 2.4.5 can resume chats and uses its native tool permissions. Host selection and remote file tools use their own permission rules.
+
+- IM continuation rechecks the current source and thread. With SSH selected, authorized users can read handoff history or create an independent Agent session in its owning workspace. The first task uses the new Agent's execution environment.
+- OpenCode settings offer a project directory picker. Session handoff and fork recovery work on LAN HTTP. The affected message can open its delivery status, and DSH program calls can display their native subcalls when the peer returns a matching receipt.
+- Reduced work during external child-session recovery, Teams approval updates and terminal output retention. Shared health views protect launch settings and active probes. Public ACP errors preserve diagnostic codes and limit external diagnostic text.
+
+With Claude ACP 0.115.1, the bundled Claude Code works with DSH. If you set `CLAUDE_CODE_EXECUTABLE`, select Claude Code 2.1.328 or newer. Older executables cannot start a session with DSH MCP.
+
+## 0.2.3-alpha.3.4
+
+### 中文
+
+- 成员可以向你询问时，父会话分别显示子 Agent 和 Teams 成员的待审批操作与待回答问题。依次点「查看请求」时，不同成员共用一个临时侧栏标签。手动打开或已有草稿的成员会话会保留。
+- 审批卡分行列出命令、工作目录和目标文件，写入可能覆盖文件时会明确提示。Agent 自定义的授权范围仍可核对。
+- ACP 子成员默认在后台工作，Lead 可以询问。成员遇到必须人工处理的步骤时会拒绝或取消该步并回报原因。可在插件详情或当前团队改为全员可询问或全员后台。也可让同一 Agent 配置下的新成员沿用上级已确认的原生模式。
+- 本机直启 OpenCode 2.3.2 时，可在插件详情为 Build 模式指定一个项目目录和一个 DSH MCP 工具。OpenCode 原本会因缺少匹配规则而询问时，这项授权可省一次确认。已有 Ask、Deny 和 DSH 执行检查仍生效。[项目工具授权](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.3.4/docs/permission-policy.md#opencode-项目工具授权)
+- 自定义审批策略可按当前连接中已核验的 DSH 工具名处理单次请求。Devin、CodeBuddy、Claude 和 Qwen 的受测请求走 ACP 权限事件，Codex 的工具审批表单有独立事件。Antigravity 1.5.25 的动态 MCP 请求和 OpenCode 2.3.2 的合成动作缺少可核验的身份，继续使用原生规则与选项。[策略接入](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.3.4/docs/permission-policy.md)
+- 修改同一本地 Agent 的普通启动参数、包装脚本路径或环境变量后，可在原聊天直接发送下一条消息。插件优先接回原生会话，再发送新消息。Agent 明确缺少冷恢复能力且历史授权可核实时，插件可在原聊天中用获准的已完成问答续聊，并在时间线提示。结果未知的旧请求不会自动重发。
+- 默认 IM 分派器断线后，同一聊天和线程的新授权消息可以接回原会话。从回复分叉时，如果已知 Agent 缺少分叉能力，按钮会在原页说明原因。
+- 交接会话时，如果你允许读取历史，新模型可以按关键词或发言者查找交接前已完成的对话。跨 Agent 切换仍默认新建空白会话。取消切换时，即使另一个窗口也在选模型，插件也会保留你设置的默认模型。
+- 插件详情可分别关闭模型新建会话和查阅交接历史。关闭历史工具后，先前已获准的接收会话也会失去该工具，新的交接仍可发送摘要。
+- 从 Agent 目录添加 OpenCode 时会预填本机 CLI 命令。通过自定义启动脚本运行的 CodeBuddy 在报告其身份后，也能在停止回复后重新连接原会话。普通会话和 Teams 会按 Agent 公布的类别区分工作模式、模型和思考档。
+- 插件详情只在尚未配置 Agent 时显示连接步骤。AI 审批不可用时，设置页会提示原因。会话里的审查状态也可以用键盘查看。
+
+### English
+
+- When members can ask for your input, the parent chat counts pending approvals and questions separately for subagents and Teams members. **View request** reuses a temporary sidebar tab as you move between members. Member chats you opened yourself or have a draft in stay open.
+- Approval cards list the command, working directory and target files on separate lines and call out possible overwrites. Agent-specific permission scopes remain visible.
+- ACP members now work in the background by default, while the lead can ask you questions. A member declines or cancels a step that needs a person and reports why it stopped. In plugin details or the current team's settings, you can let everyone ask or run the whole team in the background. New members using the same Agent profile can also inherit the parent's confirmed native mode.
+- With a locally launched OpenCode 2.3.2 CLI, you can grant Build mode access to one DSH MCP tool in one project directory. This saves a confirmation where OpenCode would ask because no rule matched. Existing Ask and Deny rules and DSH execution checks still apply. [Project tool permissions](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.3.4/docs/permission-policy.en.md#opencode-project-tool-permissions)
+- Custom approval policies can handle individual requests using a DSH tool name verified on the current connection. Tested Devin, CodeBuddy, Claude and Qwen requests use ACP permission events. Codex tool approval forms have a separate event. Antigravity 1.5.25's dynamic MCP requests and OpenCode 2.3.2's synthesized actions retain their native rules and options when the tool identity cannot be verified. [Policy integration](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.3-alpha.3.4/docs/permission-policy.en.md)
+- After changing ordinary launch arguments, a wrapper path or an environment variable for the same local Agent, send your next message in the original chat. The adapter tries to restore the native session before sending it. If the Agent explicitly lacks cold restore support and history access can be verified, the chat can continue from permitted completed exchanges and shows this in the timeline. Requests with an unknown outcome are never automatically resent.
+- After a disconnect, a new authorized message in the same IM chat and thread can reconnect the default dispatcher to the original session. When you fork from a reply, the button explains in place if the Agent is known to lack fork support.
+- When you grant history access during a handoff, the new model can search completed turns by keyword or speaker. Switching Agents still defaults to a blank chat. Cancelling a switch preserves your default model even when another window is also choosing a model.
+- Plugin details now let you turn off chat creation and handoff history lookup independently. Turning off history lookup removes the tool from previously authorized receiving chats. New handoffs can still deliver a summary.
+- Adding OpenCode from the Agent catalog now fills in the local CLI command. CodeBuddy launched through a custom wrapper can reconnect to its original session after you stop a reply when it identifies itself at startup. Chats and Teams use the Agent’s declared categories to distinguish work mode, model and reasoning level.
+- Plugin details show setup instructions only while the Agent list is empty. AI approval settings explain why review is unavailable, and the review status in the composer is accessible by keyboard.
+
+## 0.2.3-alpha.3.3
+
+### 中文
+
+- 在标准、创造、PTC 和极简模式中，首轮发送前即可选择 Agent 提供的工作或权限模式。Agent 确认后才会收到消息。常用设置默认收在一个菜单中，也可在插件详情中设为展开。
+- 新安装默认使用 DSH 的四种模式。使用旧 ACP 预设的会话升级后可继续聊天，旧预设的入口可在插件详情中关闭。
+- 模型旁的盾牌显示当前会话的 AI 审查状态，拒绝原因可在对话和审计日志中查看。仪表图标可查看套餐和额度。macOS 上的 Antigravity 即使只返回配额也能显示结果。
+- 修复部分 ACP 会话重启后从侧栏消失的问题。使用 DSH 默认 JSONL 存储时，升级会自动找回受影响且未归档的会话，保留历史和 Agent 绑定。
+- 减少重复发送给 Agent 的上下文和工具说明，并在默认指令中明确 DSH 的客户端身份，避免 Agent 将自己误认为 DSH。
+
+### English
+
+- In Standard, Creator, PTC and Minimal modes, choose a work or permission mode offered by the Agent before the first message. DSH sends the message once the Agent confirms your choice. Common settings share one menu and can be expanded from plugin details.
+- New installations use DSH’s four native modes by default. Existing conversations using the legacy ACP preset can continue after upgrading. You can turn off the legacy preset in plugin details.
+- A shield beside the model picker shows the session’s AI review status. Decline reasons appear in the conversation and audit log. The gauge opens plan and quota details. On macOS, Antigravity can show quota even when its CLI omits the plan name.
+- Fixed an issue that could hide ACP conversations from the sidebar after a restart. With DSH’s default JSONL storage, upgrading restores affected unarchived sessions with their history and Agent binding intact.
+- Reduced repeated context and tool descriptions sent to Agents. The default instructions now identify DSH as the client so external Agents can retain their own identity.
+
+## 0.2.3-alpha.3.2
+
+### 中文
+
+- 从插件详情为 Devin 和 OpenCode 选一个共用的 AI 审查模型。会话输入区会显示审查状态。审查子任务时，模型可以参考已核实的父任务要求。
+- 首次开启 AI 审批后，高风险操作或与任务明确冲突的操作默认仅拒绝本次。可以在会话里查看原因，有合适的替代办法时也会显示。偏好人工复核时，在详情页开启「AI 判定应拒绝时由我确认」。升级前已开启 AI 审批的用户沿用人工复核。
+- 会话审计分别记录操作风险、任务授权和最终答复。审查信息不足或模型不可用时，仍由你确认。
+
+### English
+
+- Select one AI reviewer for supported Devin and OpenCode sessions. The composer shows review status, and the reviewer can use a verified parent assignment when assessing a child task.
+- When AI approval is first enabled, a high-risk action or an action that conflicts with the task is declined once. The conversation shows the reason and a safer next step when one is available. Enable **Ask me before AI declines an action** to review refusals yourself. Existing users who had AI approval enabled keep manual review of refusals.
+- The session audit distinguishes the action’s risk, the user’s authorization and the final answer. Incomplete evidence or an unavailable model still sends the request to you.
+
+## 0.2.3-alpha.3.1
+
+### 中文
+
+- 适配 DSH `0.2.3-alpha.3`。右栏发起的会话切换在右栏打开目标，Teams 成员设置与审批从所在会话的状态面板进入。
+- 在 Git 工作树中交接，目标会话会继续使用该工作树。Teams 创建成员的审批卡显示目标目录。继承旧版默认模型的成员可正常发起首轮对话，重启后也会保留手动选择。已开始对话的 ACP 成员保留当前模型，可创建新成员使用其他模型。
+- 交接摘要会为目标模型预留回复空间，超出预算的编辑稿可以缩短后重试。切回获准的模型服务商时，重启后的会话也能恢复历史回读。
+- 启用 DSH 客户端隔离时，ACP 首轮仍会等待预选设置确认。样式隔离下可从 DSH 原生入口调整工具权限。
+- 添加 Agent、更改启动配置或重命名后，详情页与模型菜单共用一次连接检查。
+- 套餐气泡可以显示 Codex 返回的月度席位额度。CodeBuddy Bash 的非零退出码会反映在工具卡上。
+- Devin 退出计划时提供的 Bypass 和自动接受编辑选项需要人工选择，宿主或 AI 的一次性放行不会改变会话模式。
+
+如果自行将宿主会话存储替换为 SQLite，升级 DSH 前请按[官方迁移说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/docs/upgrade-guide/v0.2.3-alpha.2/sqlite-event-rows/guide.zh.md)备份数据库，以便回退。
+
+### English
+
+- Added support for DSH `0.2.3-alpha.3`. Switching from a sidebar session opens the destination there. Team member settings and approvals are available in the session status panel.
+- Handing off from a Git worktree keeps the destination in that checkout. The approval to start a team member shows its target directory. Members that inherit a legacy default model can send their first message. Manual model selections survive a restart. A member that has started an ACP conversation keeps its current model. Create a new member to use another model.
+- Handoff summaries leave room for a reply. You can shorten an oversized draft and retry. Switching back to the authorized provider restores history access even after a restart.
+- With DSH client isolation enabled, the first ACP message waits for confirmation of the selected Agent settings. With style isolation, DSH tool permissions are available from their native control.
+- Adding or renaming an Agent or changing its launch configuration now shares one connection check between plugin details and the model picker.
+- The plan popover displays the monthly seat allowance when Codex reports one. CodeBuddy Bash cards show failures for commands that exit with a nonzero status.
+- Devin’s plan-exit options for bypassing permissions or accepting edits require a manual choice. A one-time approval from DSH or the AI reviewer cannot change the session’s permission mode.
+
+If your host uses the optional SQLite session store, back up its database before upgrading DSH so you can roll back. [SQLite migration guide](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/docs/upgrade-guide/v0.2.3-alpha.2/sqlite-event-rows/guide.md)
 
 ## 0.2.2-rc.5.7
 

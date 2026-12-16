@@ -7,7 +7,9 @@ import type {} from '@deepseek-ai/dsh-api-workspace-controller'
 import type {} from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-tool-present/types'
 import type { AcpRemoteService } from '../../src/remote/service.js'
-import { required } from './required.ts'
+import { openAudit, closeAudit } from './audit-entry.ts'
+import { required, requiredProjection } from './required.ts'
+import { activityRow, openSessionPanel, closeSessionPanel } from './session-panel.ts'
 import type { DownloadTestBrowser } from './browser.ts'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import type { ObservedEvent } from './types.ts'
@@ -19,7 +21,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
-import { launchAdapterWorld, root } from './scaffold.ts'
+import { launchAdapterWorld, installedAdapterDirectory, root } from './scaffold.ts'
 import { backToPluginList, openAcpPluginDetail, returnToConversation } from './plugin-panel.helpers.ts'
 import { createAcpSidecar } from '../../src/persistence/sidecar.ts'
 import { nativeParityProfiles } from '../../scripts/e2e-shards.ts'
@@ -350,39 +352,6 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     )
   }
 
-  it('edits ACP configuration through the native bundle detail with validation, cancel and persisted save', async () => {
-    let detail = await openAcpPluginDetail(page)
-    await detail.getByRole('button', { name: 'Edit', exact: true }).click()
-    const name = detail.getByLabel('Display name', { exact: true })
-    expect(await name.inputValue()).toBe(`Fixture ${profile}`)
-    await name.fill('Unsaved name')
-    await detail.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await detail.getByRole('button', { name: 'Edit', exact: true }).click()
-    expect(await name.inputValue()).toBe(`Fixture ${profile}`)
-    await name.fill('')
-    // Save stays usable and reports the unmet field; nothing is persisted.
-    await detail.getByRole('button', { name: 'Save', exact: true }).click()
-    await detail.getByText('Display name must not be empty.', { exact: true }).waitFor()
-    await name.fill(`Updated ${profile}`)
-    const evidence = join(root, '.local/e2e-settings')
-    mkdirSync(evidence, { recursive: true })
-    await page.screenshot({ path: join(evidence, `${profile}.png`), fullPage: true })
-    await detail.getByRole('button', { name: 'Save', exact: true }).click()
-    await page.getByRole('alert').filter({ hasText: 'Saved' }).waitFor()
-    await backToPluginList(detail)
-    await page.getByRole('alert').filter({ hasText: 'Saved' }).waitFor()
-    await returnToConversation(page)
-    await page.reload()
-    detail = await openAcpPluginDetail(page)
-    await detail.getByText(`Updated ${profile}`, { exact: true }).waitFor()
-    await detail.getByRole('button', { name: 'Edit', exact: true }).click()
-    await detail.getByLabel('Display name', { exact: true }).fill(`Fixture ${profile}`)
-    await detail.getByRole('button', { name: 'Save', exact: true }).click()
-    await page.getByRole('alert').filter({ hasText: 'Saved' }).waitFor()
-    await backToPluginList(detail)
-    await returnToConversation(page)
-  })
-
   it('localizes adapter-owned activity titles at 390px while preserving Agent titles', async () => {
     const { settled } = await send('E2E_RICH')
     const id = await settled
@@ -483,7 +452,105 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     }
   })
 
-  it('keeps the audit ledger and wrapped details in the native trajectory viewport', async () => {
+  it('reopens one native disclosure per AI reply and keeps withdrawn choices out of the allowed count', async () => {
+    const reason = 'Changing access exceeds the document review.'
+    const alternative = 'Read the document with the existing permissions.'
+    const { settled } = await send('E2E_RICH')
+    const id = await settled
+    const sidecar = createAcpSidecar({ root: required(host.ctx.dshHomePath)('dsh-acp') })
+    try {
+      const latest = required((await sidecar.activitySnapshot(id, 200)).at(-1))
+      const anchor = latest.promptAnchorMessageId
+      const record = (requestId: string, reply: 'allow_once' | 'reject_once' | 'withdrawn') =>
+        sidecar.upsertActivity({
+          dshSessionId: id,
+          ownerDshSessionId: id,
+          promptAnchorMessageId: anchor,
+          activityId: `${anchor}:review-decision:${requestId}`,
+          kind: 'review-decision',
+          time: Date.now(),
+          status: reply === 'withdrawn' ? 'cancelled' : 'completed',
+          presentation: reply,
+          rawDetail: JSON.stringify({
+            judgment: 'not_high',
+            scope: reply === 'reject_once' ? 'conflicts' : 'within_scope',
+            ...(reply === 'reject_once' && {
+              operation: 'execute',
+              detail: { argv: ['chmod', '+x', 'docs/review guide.md'] },
+              reason,
+              alternative,
+            }),
+          }),
+        })
+      await record('accepted', 'allow_once')
+      await record('declined', 'reject_once')
+      await record('revoked', 'allow_once')
+      await record('revoked', 'withdrawn')
+      await sidecar.flush()
+    } finally {
+      await sidecar.dispose()
+    }
+    const originalScheme = await page.evaluate(() => document.documentElement.style.colorScheme)
+    try {
+      for (let read = 0; read < 2; read++) {
+        const theme = read === 0 ? 'light' : 'dark'
+        await host.ctx.settings.replace('ui-theme', { preference: theme })
+        await page.reload()
+        await expect.poll(() => page.evaluate(() => document.documentElement.style.colorScheme)).toBe(theme)
+        const allowed = page.locator('[data-acp-review-reply="allow_once"]')
+        const refused = page.locator('[data-acp-review-reply="reject_once"]')
+        const revoked = page.locator('[data-acp-review-reply="withdrawn"]')
+        await revoked.getByText('AI approval withdrawn', { exact: true }).waitFor()
+        expect(await page.locator('[data-acp-review-reply]').count()).toBe(3)
+        expect(await allowed.count()).toBe(1)
+        const command = 'chmod +x "docs/review guide.md"'
+        if (read === 1) await page.setViewportSize({ width: 390, height: 844 })
+        const header = refused.getByRole('button')
+        await refused.getByText(command, { exact: true }).waitFor()
+        expect(await refused.getByText(reason).count()).toBe(0)
+        if (process.env.DSH_E2E_SCREENSHOTS) {
+          mkdirSync(process.env.DSH_E2E_SCREENSHOTS, { recursive: true })
+          await refused.screenshot({
+            path: join(process.env.DSH_E2E_SCREENSHOTS, `${profile}-approval-summary-${theme}.png`),
+          })
+        }
+        await header.focus()
+        await header.press('Enter')
+        await refused.getByText(command, { exact: true }).waitFor()
+        await refused.getByText(reason, { exact: true }).waitFor()
+        await refused.getByText(alternative, { exact: true }).waitFor()
+        expect(await header.getAttribute('aria-expanded')).toBe('true')
+        expect(
+          await header.evaluate(
+            (node) => document.activeElement === node && getComputedStyle(node).outlineStyle !== 'none',
+          ),
+        ).toBe(true)
+        const details = refused.locator('dl')
+        const geometry = await details.evaluate((node) => {
+          const groups = [...node.children].map((element) => element.getBoundingClientRect())
+          return {
+            right: node.getBoundingClientRect().right,
+            viewport: document.documentElement.clientWidth,
+            gaps: groups.slice(1).map((box, i) => box.top - groups[i]!.bottom),
+          }
+        })
+        expect(geometry.right).toBeLessThanOrEqual(geometry.viewport)
+        expect(geometry.gaps.every((gap) => gap >= 0 && gap <= 8)).toBe(true)
+        if (process.env.DSH_E2E_SCREENSHOTS) {
+          mkdirSync(process.env.DSH_E2E_SCREENSHOTS, { recursive: true })
+          await refused.screenshot({
+            path: join(process.env.DSH_E2E_SCREENSHOTS, `${profile}-approval-receipt-${theme}.png`),
+          })
+        }
+        await header.press('Space')
+        await refused.getByText(reason, { exact: true }).waitFor({ state: 'hidden' })
+      }
+    } finally {
+      await host.ctx.settings.replace('ui-theme', { preference: originalScheme })
+    }
+  })
+
+  it('keeps the audit ledger and wrapped details accessible inside the native troubleshooting dialog', async () => {
     page.setDefaultTimeout(10_000)
     const { settled } = await send('E2E_JOB_OTHER')
     const id = await settled
@@ -511,19 +578,18 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     }
 
     await page.getByText('Trajectory', { exact: true }).click()
-    const nativeBounds = required(await page.locator('[data-conversation-composer-overlay]').boundingBox())
-    await page.getByText('ACP Diagnostics', { exact: true }).click()
-    const audit = page.getByRole('region', { name: 'ACP Diagnostics', exact: true })
-    await audit.waitFor()
+    const audit = await openAudit(page)
     const toolbar = audit.getByRole('toolbar')
     const toolbarTop = required(await toolbar.boundingBox()).y
     const scroll = audit.locator('[data-audit-scroll]')
-    await audit.getByRole('button', { name: 'Load more', exact: true }).click()
+    await expect.poll(() => audit.locator('tbody tr').count()).toBe(50)
+    await audit.getByRole('button', { name: 'Load earlier records', exact: true }).click()
     await audit.getByText('All records in this view are shown', { exact: true }).waitFor()
     const bounds = required(await audit.boundingBox())
-    expect(Math.abs(bounds.y - nativeBounds.y)).toBeLessThan(2)
-    expect(Math.abs(bounds.height - nativeBounds.height)).toBeLessThan(2)
-    expect(await page.locator('[data-width-handle]:visible').count()).toBe(0)
+    const viewport = required(page.viewportSize())
+    expect(bounds.y).toBeGreaterThan(0)
+    expect(bounds.y + bounds.height).toBeLessThan(viewport.height)
+    expect(bounds.x + bounds.width).toBeLessThan(viewport.width)
 
     await scroll.evaluate((element) => {
       element.scrollTop = element.scrollHeight
@@ -531,7 +597,10 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     await scroll.hover()
     await page.mouse.wheel(0, 1000)
     expect(Math.abs(required(await toolbar.boundingBox()).y - toolbarTop)).toBeLessThan(2)
-    await audit.locator('tbody tr').last().click()
+    await scroll.evaluate((element) => {
+      element.scrollTop = 0
+    })
+    await audit.locator('tbody tr').first().click()
     const details = audit.getByRole('complementary')
     await details.waitFor()
     // Capture the clipboard boundary without overwriting the developer's clipboard.
@@ -543,7 +612,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       }
       try {
         const button = [...document.querySelectorAll('button')].find(
-          (item) => item.textContent === 'Copy selected record',
+          (item) => item.textContent === 'Copy technical details',
         )
         if (!button) throw new Error('Diagnostic copy action missing')
         button.click()
@@ -557,12 +626,15 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
         navigator.clipboard.writeText = original
       }
     })
-    expect(copiedRecord.adapterVersion).toBe(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version)
+    expect(copiedRecord.adapterVersion).toBe(
+      JSON.parse(readFileSync(join(installedAdapterDirectory, 'package.json'), 'utf8')).version,
+    )
     expect(copiedRecord.sessionId).toBe(id)
     expect(copiedRecord.record.detail).toContain('audit-layout-79')
-    const close = details.getByRole('button', { name: 'Close', exact: true })
+    expect(await details.innerText()).toContain('Includes the session ID')
+    const close = details.getByRole('button', { name: 'Close details', exact: true })
     expect(required(await close.boundingBox()).y).toBeGreaterThanOrEqual(toolbarTop)
-    expect(required(await close.boundingBox()).y).toBeLessThan(toolbarTop + 80)
+    expect(required(await close.boundingBox()).y).toBeLessThan(toolbarTop + 160)
     const tree = details.getByRole('tree', { name: 'Diagnostic record JSON', exact: true })
     // Long collapsed previews and expanded nested strings both stay in bounds.
     const checkWidth = async () => {
@@ -587,7 +659,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     await expect.poll(() => firstWrapLines.getAttribute('aria-pressed')).toBe('false')
 
     // A newly opened inspector samples the registration-scoped preference.
-    await audit.locator('tbody tr').nth(78).click()
+    await audit.locator('tbody tr').nth(1).click()
     const secondTree = details.getByRole('tree', { name: 'Diagnostic record JSON', exact: true })
     for (let index = 0; index < 10; index += 1) {
       await secondTree.getByRole('button', { name: 'Expand node', exact: true }).first().click()
@@ -602,7 +674,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       element.scrollTop = element.scrollHeight
     })
     expect(await detailScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
-    await audit.locator('tbody tr').nth(79).click()
+    await audit.locator('tbody tr').first().click()
     await expect.poll(() => detailScroll.evaluate((element) => element.scrollTop)).toBe(0)
     for (
       let index = 0;
@@ -615,8 +687,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     const chineseWrap = page.getByRole('button', { name: '自动换行', exact: true }).first()
     await expect.poll(() => chineseWrap.getAttribute('aria-pressed')).toBe('true')
     await host.ctx.settings.replace('locale', { preference: 'en' })
-    await page.setViewportSize({ width: 1100, height: 720 })
-    await page.getByRole('button', { name: 'Open right sidebar', exact: true }).click()
+    await page.setViewportSize({ width: 390, height: 844 })
     await expect.poll(async () => required(await audit.boundingBox()).width).toBeLessThan(500)
     await expect
       .poll(() =>
@@ -629,23 +700,26 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
         }),
       )
       .toBe(true)
-    // In a narrow pane the selected record overlays the table, even on a wide desktop.
+    // At 390px the selected record takes the full content width and hides table focus targets.
     await expect
       .poll(async () =>
         Math.abs(required(await details.boundingBox()).width - required(await audit.boundingBox()).width),
       )
       .toBeLessThan(2)
-    await page.getByRole('button', { name: 'Collapse right sidebar', exact: true }).click()
+    expect(await audit.locator('tbody tr:visible').count()).toBe(0)
+    await checkWidth()
+    await page.setViewportSize({ width: 1100, height: 720 })
     await expect
       .poll(async () => required(await details.boundingBox()).width < required(await audit.boundingBox()).width - 2)
       .toBe(true)
     await close.click()
     await page.setViewportSize({ width: 680, height: 720 })
-    await audit.locator('tbody tr').last().click()
+    await audit.locator('tbody tr').first().click()
     await details.waitFor()
     await checkWidth()
-    expect(required(await close.boundingBox()).y).toBeLessThan(200)
+    expect(required(await close.boundingBox()).y).toBeLessThan(300)
     await close.click()
+    await closeAudit(page)
     await page.setViewportSize({ width: 1680, height: 1000 })
     await page.getByText('Chat', { exact: true }).click()
     await expect.poll(() => page.locator('[data-width-handle]:visible').count()).toBe(2)
@@ -655,9 +729,10 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
     page.setDefaultTimeout(10_000)
     const { settled } = await send('E2E_JOB_OTHER')
     const id = await settled
-    await page.getByText('ACP Diagnostics', { exact: true }).click()
-    const panel = page.getByRole('region', { name: 'ACP Diagnostics', exact: true })
+    const panel = await openAudit(page)
     await panel.getByText('No recorded ACP issues.', { exact: true }).waitFor()
+    await panel.getByText('No task is running.', { exact: true }).waitFor()
+    expect(await panel.innerText()).not.toContain('The wait stage is unclear')
     expect(await panel.locator('tbody tr').count()).toBe(0)
     const sidecar = createAcpSidecar({ root: required(host.ctx.dshHomePath)('dsh-acp') })
     try {
@@ -785,6 +860,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       await panel.getByRole('button', { name: 'Refresh', exact: true }).click()
       await panel.getByText('Recovery status at last refresh', { exact: true }).waitFor({ state: 'hidden' })
       expect(await panel.locator('tbody tr').count()).toBe(1)
+      await closeAudit(page)
       // Change the real host language, including the plugin's settings label.
       await page.getByRole('button', { name: 'Account menu', exact: true }).click()
       await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
@@ -797,11 +873,11 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
         .getByRole('button', { name: '关闭', exact: true })
         .click()
       const detail = await openAcpPluginDetail(page, 'zh')
-      const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
+      const version = JSON.parse(readFileSync(join(installedAdapterDirectory, 'package.json'), 'utf8')).version
       await detail.getByText(`v${version}`, { exact: true }).waitFor()
       await backToPluginList(detail, 'zh')
       await returnToConversation(page)
-      const chinesePanel = page.getByRole('region', { name: 'ACP 诊断', exact: true })
+      const chinesePanel = await openAudit(page, 'zh')
       await chinesePanel.getByRole('button', { name: '异常', exact: true }).waitFor()
       await chinesePanel.getByText('已显示当前分类全部记录', { exact: true }).waitFor()
       expect(await chinesePanel.locator('tbody').innerText()).toContain('读取文件')
@@ -888,17 +964,57 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       return readActivityPage(sessionId, request, signal)
     })
 
-    await page.getByText('ACP Diagnostics', { exact: true }).click()
-    const panel = page.getByRole('region', { name: 'ACP Diagnostics', exact: true })
+    const panel = await openAudit(page)
+    const ledger = panel.locator('tbody tr')
+    await expect.poll(() => ledger.count()).toBe(50)
+    expect(await ledger.first().innerText()).toContain('ACP_EXPORT_SENTINEL_119')
+    const search = panel.getByRole('searchbox', { name: 'Search loaded records', exact: true })
+    await search.fill('ACP_EXPORT_SENTINEL_12')
+    await panel.getByText('No matching loaded records.', { exact: true }).waitFor()
+    await panel.getByRole('button', { name: 'Load earlier records', exact: true }).click()
+    await panel.getByRole('button', { name: 'Load earlier records', exact: true }).click()
+    await expect.poll(() => ledger.count()).toBe(1)
+    await ledger.first().click()
+    await panel.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await expect.poll(() => panel.locator('tr[aria-selected="true"]').count()).toBe(1)
+    await search.fill('')
+    expect(await ledger.first().innerText()).toContain('ACP_EXPORT_SENTINEL_119')
+    await panel.getByRole('button', { name: 'Export safe summary', exact: true }).click()
+    const preview = panel.locator('[data-audit-export]')
+    await preview.getByText('Recent records', { exact: true }).waitFor()
+    expect(await preview.innerText()).toContain('Excludes message text, commands, paths and raw session IDs.')
+    expect(await preview.innerText()).toContain('DSH session ZIP')
+    expect(auditSnapshotAttempts).toBe(0)
     const download = await browser.downloadFromClick(page, () =>
-      panel.getByRole('button', { name: 'Export safe summary', exact: true }).click(),
+      panel.getByRole('button', { name: 'Download JSON', exact: true }).click(),
     )
     expect(auditSnapshotAttempts).toBe(2)
     expect(activitySnapshotAttempts).toBe(2)
     const summary = panel.locator('[data-support-export-summary]')
     await summary.waitFor()
     expect(await summary.innerText()).toContain('Summary download started.')
-    expect(await summary.innerText()).toContain('excludes message text, commands, paths, and raw session IDs.')
+    expect(await summary.innerText()).toContain('Audit records')
+    const original = required(page.viewportSize())
+    for (const size of [original, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size)
+      await expect
+        .poll(() =>
+          summary.evaluate((element) => {
+            const bounds = element.getBoundingClientRect()
+            return (
+              bounds.y >= 0 &&
+              bounds.bottom <= innerHeight &&
+              [0.1, 0.5, 0.9].every((offset) =>
+                element.contains(
+                  document.elementFromPoint(bounds.x + bounds.width * offset, bounds.y + bounds.height / 2),
+                ),
+              )
+            )
+          }),
+        )
+        .toBe(true)
+    }
+    await page.setViewportSize(original)
     if (process.env.DSH_E2E_SCREENSHOTS) {
       mkdirSync(process.env.DSH_E2E_SCREENSHOTS, { recursive: true })
       await page.screenshot({ path: join(process.env.DSH_E2E_SCREENSHOTS, `${profile}-acp-support-export.png`) })
@@ -912,7 +1028,12 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       audit: { rows: { summaryCode: string }[]; truncated: boolean }
       unavailable: { providerPromptTrace: boolean; providerUsage: boolean; nativeSessionLog: boolean }
     }
-    expect(bundle).toMatchObject({ schema: 'dsh-acp-support', schemaVersion: 1, sessionAlias: 'session-1' })
+    expect(bundle).toMatchObject({
+      schema: 'dsh-acp-support',
+      schemaVersion: 1,
+      sessionAlias: 'session-1',
+      range: 'recent',
+    })
     expect(bundle.audit.rows.filter((row) => row.summaryCode === 'filesystem.read').length).toBeGreaterThanOrEqual(120)
     expect(bundle.audit.truncated).toBe(false)
     expect(bundle.unavailable).toMatchObject({ providerPromptTrace: true, providerUsage: true, nativeSessionLog: true })
@@ -1610,7 +1731,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
           await page.screenshot({ path: join(process.env.DSH_E2E_SCREENSHOTS, `${profile}-native-plan-diff.png`) })
         }
         const current = required(host.ctx.agents.get(id))
-        expect(host.ctx.sessionProjections.snapshot(current.session, ['todos']).values.todos).toEqual([
+        expect(requiredProjection(host, current.session, 'todos')).toEqual([
           { content: 'E2E_PLAN_REMAINS', status: 'in_progress' },
         ])
       }
@@ -1637,6 +1758,38 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       const failed = await send('E2E_CRASH', { expectError: true })
       const owner = await failed.settled
       await expectAutomaticRecovery(page)
+      const actions = page.getByRole('button', { name: 'View delivery status', exact: true })
+      const row = page.locator('[data-chat-flow-kind="user"]').filter({ hasText: 'E2E_CRASH' }).last()
+      await row.hover()
+      const delivery = row.getByRole('button', { name: 'View delivery status', exact: true })
+      await delivery.click()
+      expect(await actions.count()).toBe(1)
+      const details = page.getByRole('dialog', { name: 'View delivery status', exact: true })
+      await details.waitFor()
+      const evidence = process.env.DSH_E2E_EVIDENCE_DIR
+      if (evidence) {
+        mkdirSync(evidence, { recursive: true })
+        await page.screenshot({ path: join(evidence, 'interrupted-message-delivery.png'), animations: 'disabled' })
+      }
+      // Recovery detail is Host diagnostic text in its original language.
+      // The message-level action starts with localized status in either locale.
+      const diagnostics = details.locator('details')
+      expect(await diagnostics.getAttribute('open')).toBeNull()
+      await diagnostics.getByText('View recovery diagnostics', { exact: true }).click()
+      const rawDetail = await diagnostics.locator('pre').innerText()
+      expect(rawDetail.length).toBeGreaterThan(0)
+      try {
+        await host.ctx.settings.replace('locale', { preference: 'zh' })
+        const chineseDetails = page.getByRole('dialog', { name: '查看送达状态', exact: true })
+        await chineseDetails.getByText('查看恢复诊断', { exact: true }).waitFor()
+        expect(await chineseDetails.locator('pre').innerText()).toBe(rawDetail)
+        if (evidence)
+          await page.screenshot({ path: join(evidence, 'interrupted-message-delivery-zh.png'), animations: 'disabled' })
+      } finally {
+        await host.ctx.settings.replace('locale', { preference: 'en' })
+      }
+      await page.keyboard.press('Escape')
+      await details.waitFor({ state: 'hidden' })
       const marker = loadFailureMarker(host.workspaceCwd)
       writeFileSync(marker, 'disconnect\ndisconnect')
       try {
@@ -1646,6 +1799,7 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
         rmSync(marker, { force: true })
       }
       await page.getByText('E2E_RECOVERED_DONE', { exact: true }).waitFor()
+      await delivery.waitFor({ state: 'hidden' })
       expect(await page.getByRole('button', { name: 'Recovery options', exact: true }).count()).toBe(0)
       const log = readFileSync(agentLog, 'utf8').slice(offset)
       const originalId = required(/regression prompt=.*E2E_CRASH.* session=(\S+)$/m.exec(log)?.[1])
@@ -1719,7 +1873,46 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
         rmSync(marker, { force: true })
       }
       await retry.click()
+      // Reopening the original Agent session cannot acknowledge the interrupted operation.
       await trigger.waitFor({ state: 'hidden' })
+      await page
+        .getByText(
+          'Reconnected to the original Agent session. You can send a new message. The previous request’s outcome is still unknown.',
+          { exact: true },
+        )
+        .waitFor()
+      const sidecar = createAcpSidecar({ root: required(host.ctx.dshHomePath)('dsh-acp') })
+      try {
+        const recovery = required(await sidecar.readRecoveryState(owner))
+        expect(recovery).toMatchObject({ kind: 'outcome-unknown', lastUserAction: 'retry-original' })
+        const interrupted = required(recovery.disconnectedDispatchKey)
+        const wal = await sidecar.readDispatch(owner, interrupted)
+        expect(wal).toMatchObject({ state: 'dispatch-uncertain' })
+        const evidence = process.env.DSH_ACP_UI_EVIDENCE
+        if (evidence) {
+          mkdirSync(evidence, { recursive: true })
+          writeFileSync(
+            join(evidence, 'reconnected-before-new-send.json'),
+            JSON.stringify(
+              {
+                owner,
+                acpSessionId: recovery.acpSessionId,
+                lastUserAction: recovery.lastUserAction,
+                outcome: recovery.kind,
+                interruptedDispatchKey: interrupted,
+                dispatchState: wal?.state,
+                recoveryButtons: await trigger.count(),
+                body: await page.locator('body').innerText(),
+              },
+              null,
+              2,
+            ),
+          )
+          await page.screenshot({ path: join(evidence, 'reconnected-before-new-send.png'), fullPage: true })
+        }
+      } finally {
+        await sidecar.dispose()
+      }
       const next = await send('E2E_RECOVERED')
       expect(await next.settled).toBe(owner)
       await page.getByText('E2E_RECOVERED_DONE', { exact: true }).waitFor()
@@ -1865,7 +2058,15 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       await page.getByText('Reconnecting to recovery status…', { exact: true }).waitFor()
       await reconnectStarted
       const reconnectingStatus = page.getByRole('status').filter({ hasText: 'Reconnecting to recovery status…' })
-      expect(await reconnectingStatus.getByRole('button').count()).toBe(0)
+      // While the recovery stream is paused, only read-only diagnostics may open.
+      const troubleshoot = reconnectingStatus.getByRole('button', { name: 'Troubleshoot', exact: true })
+      await troubleshoot.waitFor()
+      expect(await reconnectingStatus.getByRole('button').count()).toBe(1)
+      await troubleshoot.click()
+      await page.getByRole('dialog', { name: 'Troubleshooting and feedback', exact: true }).waitFor()
+      await closeAudit(page)
+      await expect.poll(() => troubleshoot.evaluate((node) => node === document.activeElement)).toBe(true)
+      expect(await page.getByRole('button', { name: 'Recovery options', exact: true }).count()).toBe(0)
       releaseRecoveryReconnect()
       await page.getByRole('button', { name: 'Recovery options', exact: true }).waitFor()
     } catch (error) {
@@ -2862,8 +3063,23 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       })
     const parent = required(host.ctx.sessions.get(child.header.parentSession!))
     await expect
-      .poll(() => host.ctx.sessionProjections.snapshot(parent, ['subagentCatalog']).values.subagentCatalog)
-      .toEqual(expect.arrayContaining([expect.objectContaining({ id: child.header.id })]))
+      .poll(() => requiredProjection(host, parent, 'subagentCatalog'))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: child.header.id, mode: 'one-shot' })]))
+    // ACP publishes a local one-shot transcript. It can open from the native
+    // panel even though it cannot accept input or resume the external Agent.
+    const record = activityRow(await openSessionPanel(page), 'subagents', child.header.id)
+    // The RC puts the sidebar action in place of the old arrow. The row body
+    // still opens the read-only transcript in the main conversation.
+    await record.locator('[data-subagent-open-aside]').waitFor()
+    expect(await record.locator('[data-stop-state]').count()).toBe(0)
+    await record.locator(':scope > button').click()
+    const transcript = page.locator(`[data-conversation-session="${child.header.id}"]:visible`)
+    await transcript.getByText('External Agent record', { exact: true }).waitFor()
+    await transcript.getByText('E2E_CHILD_RESULT', { exact: profile === 'claude' }).waitFor()
+    expect(await page.locator('[data-composer-input][contenteditable="true"]:visible').count()).toBe(0)
+    await page.locator(`[data-row-key="session:${parent.id}"]`).click()
+    await page.locator(`[data-conversation-session="${parent.id}"]:visible`).waitFor()
+    await closeSessionPanel(page)
     await expandProcess()
     await page.getByRole('button', { name: 'Open read-only record', exact: true }).first().click()
     const sidebar = page.locator('[data-sidebar-chat]')
@@ -2873,7 +3089,8 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       await sidebar.getByText('External Agent record', { exact: true }).waitFor()
       expect(await sidebar.locator('[data-composer-input][contenteditable="true"]:visible').count()).toBe(0)
       expect(await page.locator('[data-composer-input][contenteditable="true"]:visible').count()).toBe(1)
-      await page.getByRole('tab', { name: 'ACP Diagnostics', exact: true }).waitFor()
+      await openAudit(page)
+      await closeAudit(page)
     }
   })
 
@@ -2899,8 +3116,33 @@ describe.each(profiles)('native product parity: %s protocol fixture', (profile) 
       const { settled } = await send('E2E_NATIVE')
       await settled
       await page.getByText('E2E_NATIVE_DONE', { exact: true }).waitFor()
-      expect(await page.locator('[data-acp-team-management]').count()).toBe(0)
-      expect(await page.getByRole('button', { name: /^Session ·/ }).count()).toBe(0)
+      await closeSessionPanel(page)
+      const panel = await openSessionPanel(page)
+      expect(await panel.locator('[data-acp-team-management]').count()).toBe(0)
+      await closeSessionPanel(page)
+
+      // The model menu owns delegation. For a native lead it must read both
+      // policy and existing members before deciding whether to offer the pane.
+      const [preference, members] = await Promise.all([
+        page.waitForResponse((reply) => new URL(reply.url()).pathname === '/api/dshAcp/teamInteraction'),
+        page.waitForResponse((reply) => new URL(reply.url()).pathname === '/api/dshAcp/teamMembers'),
+        page
+          .getByRole('button', { name: /^Select model/ })
+          .first()
+          .click(),
+      ])
+      expect(preference.ok()).toBe(true)
+      expect(await preference.json()).toMatchObject({
+        result: { ok: true, value: { availableBeforeMembers: false } },
+      })
+      expect(members.ok()).toBe(true)
+      expect(await members.json()).toMatchObject({ result: { ok: true, value: [] } })
+      const menu = page.locator('[data-model-menu]')
+      await menu.waitFor({ state: 'visible' })
+      expect(await menu.locator('[data-model-menu-pane="acp-delegation"]').count()).toBe(0)
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'hidden' })
+      expect(await page.locator('[data-acp-agent-menu-trigger]').count()).toBe(0)
       expect(observed).toContain('native-control')
       expect(calls).toEqual(['pre', 'post'])
       expect(promptCount()).toBe(before)

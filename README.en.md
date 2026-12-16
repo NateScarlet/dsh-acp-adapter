@@ -2,148 +2,166 @@
 
 [中文](README.md)
 
-Use ACP Agents in DSH with native sessions, tool approvals, and team collaboration.
+Connect ACP Agents to DSH for native conversations, tool approvals and team collaboration.
 
 ## Install
 
-This guide covers DSH `0.2.2-rc.5` with plugin [`0.2.2-rc.5.7`](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/tag/v0.2.2-rc.5.7). For DSH `0.2.2-rc.4`, use [plugin `0.2.2-rc.4.1`](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/tag/v0.2.2-rc.4.1).
+Check your DSH version in **About**. Paste the matching package name into **Plugins → Add plugin**, install it and enable it. Without a version, npm installs `latest`, which may be incompatible with your host.
 
-**Recommended:** In DSH Creator mode, send:
+| DSH version                                                                                      | Published plugin                             | Release notes                                                                                 |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [0.3.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-alpha.1) | `@zaimokuza/dsh-acp-adapter@0.3.0-alpha.1.1` | [Alpha](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/tag/v0.3.0-alpha.1.1) |
+| [0.3.0-rc.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)       | `@zaimokuza/dsh-acp-adapter@0.3.0-rc.2.2`    | [RC](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/tag/v0.3.0-rc.2.2)       |
 
-> Install and enable the ACP plugin: `@zaimokuza/dsh-acp-adapter@0.2.2-rc.5.7`.
+**Upgrading an installed RC?** Expand **Versions** in plugin details, select **Show prereleases**, then choose **Update** beside the release you want. The summary only recommends stable releases. If you are still on DSH RC.1, keep the [matching RC.1 release](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/tag/v0.3.0-rc.1.5).
 
-Confirm the installation when prompted. Alternatively, open **Plugins → Add plugin**, paste `@zaimokuza/dsh-acp-adapter@0.2.2-rc.5.7`, and install it. If prompted, select **Enable now**.
+Quit DSH and back up your profile and data directory before upgrading. The new host skips incompatible plugins. Install the matching version, restart DSH and reopen your session.
+
+**Sessions with only a legacy SSH environment run locally.** To run supported DSH tools over SSH, [enable the Host option](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/client-ui-exec-host/README.md#use-this-package), then start a new session and select a host and directory. The Agent process, login and built-in tools keep their configured location. [Host migration guide](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/docs/upgrade-guide/v0.2.3-alpha.4/exec-host-rename/guide.md)
 
 <details>
-<summary>Other installation methods: CLI, Git, and archive</summary>
+<summary>CLI installation and desktop downloads</summary>
 
-CLI: On Desktop, use its bundled `dsh` command. On Web, use `npx` to run the official DSH CLI npm package without a global install.
+These commands use the RC. For Alpha, use both versions from the Alpha row. To install a release `.tgz` file, use its absolute path in place of the plugin package name.
 
-Before using the Desktop CLI, fully quit the app; reopen it after the command completes. To update with the CLI, replace the version after the package name with your target version and rerun the corresponding `add` command; no uninstall is needed.
+On **Desktop**, install the CLI from **Manage dsh command…** in the app menu. Quit the app completely, run this command and reopen the app.
 
-```bash
-# Desktop
-dsh plugin --profile desktop add @zaimokuza/dsh-acp-adapter@0.2.2-rc.5.7
-
-# Web
-npx @deepseek-ai/dsh@0.2.2-rc.5 plugin --profile web add @zaimokuza/dsh-acp-adapter@0.2.2-rc.5.7
+```sh
+dsh plugin --profile desktop add @zaimokuza/dsh-acp-adapter@0.3.0-rc.2.2 --save-exact
 ```
 
-To install from Git or an archive, paste the Git address or .tgz download URL into the plugin manager.
+For **Web**, install pnpm and Node.js 24.22.3–24.x or ≥26.13.1.
 
-| Source                         | Example                                                                                                                                                    |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Git                            | `git+https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter.git#v0.2.2-rc.5.7`                                                                             |
-| Prebuilt plugin archive (.tgz) | [Download 0.2.2-rc.5.7](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases/download/v0.2.2-rc.5.7/zaimokuza-dsh-acp-adapter-0.2.2-rc.5.7.tgz) |
+```sh
+npx @deepseek-ai/dsh@0.3.0-rc.2 plugin --profile web add @zaimokuza/dsh-acp-adapter@0.3.0-rc.2.2 --save-exact
+```
 
-This archive includes compiled output and matches the npm package. GitHub's automatically generated Source code ZIP/TAR.GZ files are source archives, not built plugin packages. Uncached dependencies still require network access.
+DSH 0.3.0-rc.2 desktop downloads · [macOS (Apple silicon)](https://download.deepseek.com/dsh-desk/bin/mac-arm64/stable/deepseek-harness-0.3.0-rc.2-mac-arm64.dmg) · [Windows x64](https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.2-win-x64.exe)
 
 </details>
-
-To update, choose a version matching DSH in the plugin manager. Select prereleases manually. If a restart is required, wait for the current task to finish, then restart DSH Desktop or restart the Web service and refresh the page. Uninstalling the plugin leaves your Agent CLIs and their sign-ins in place.
 
 ## Connect an Agent
 
 1. Install the Agent CLI on the computer running DSH and sign in if required.
-2. Open **Plugins → ACP adapter**. Choose an Agent from the [official catalog](https://agentclientprotocol.com/registry) or enter its command manually, then save. Saving starts a connection check. If it fails, resolve the issue shown and select **Re-check**.
-3. Start a chat and choose the Agent and model in the model menu. If the Agent lists no models, select its current configuration.
+2. Open **Plugins → ACP adapter**. Choose an Agent from the [official catalog](https://agentclientprotocol.com/registry) or enter its command manually. Saving starts a connection check. If it fails, resolve the issue shown and select **Re-check**.
+3. Start a session and choose the Agent and model. With more than four models, use the search box to filter by name or ID. If the connection succeeds but the Agent lists no models, select **Agent current configuration**.
 
-Launch and sign-in commands for common Agents:
+For the quota meter and plan details, see [Check your account and usage](#check-your-account-and-usage).
+
+The catalog marks these six entries as tested with the adapter. Capabilities vary by CLI version, platform and account.
 
 | Agent                                                      | ACP command        | Authentication                |
 | ---------------------------------------------------------- | ------------------ | ----------------------------- |
-| Devin (3000.14.30821+)                                     | `devin acp`        | `devin auth login`            |
-| CodeBuddy CLI (WorkBuddy)                                  | `codebuddy --acp`  | `codebuddy`                   |
+| Devin                                                      | `devin acp`        | `devin auth login`            |
+| CodeBuddy CLI (WorkBuddy Code CLI)                         | `codebuddy --acp`  | `codebuddy`                   |
 | OpenCode                                                   | `opencode acp`     | Configure your model provider |
 | [Antigravity CLI](https://antigravity.google/docs/cli/acp) | `agy acp`          | `agy acp --login`             |
 | Claude                                                     | `claude-agent-acp` | `claude`                      |
 | Codex                                                      | `codex-acp`        | `codex login`                 |
-| Qwen Code                                                  | `qwen --acp`       | `qwen`                        |
 
-Choose **Usage** next to the model picker to refresh the current Agent’s account information. The panel stays open while you write. Choose **Usage** again or use its close button to dismiss it. Codex shows its plan, credits and remaining quota for each reported window, Devin reports its plan, and Antigravity on macOS can check both on request. Plugin details also offer account information. CodeBuddy (including WorkBuddy), Claude, Qwen, OpenCode and GitHub Copilot link to official usage guides.
+WorkBuddy Code CLI shares the CodeBuddy CLI entry. Tencent provides separate interfaces for the WorkBuddy desktop runtime and cloud task API. [Tencent ACP documentation](https://www.codebuddy.cn/docs/cli/acp)
 
-## Choose a mode
+Qwen Code supports generic ACP connections from the unverified catalog. [Migrate existing profiles](docs/agent-compatibility.en.md#existing-qwen-code-profiles)
 
-Standard mode works with ACP Agents. Choose **Creator mode** to create plugins through conversation.
+### Check your account and usage
 
-Choose the optional **ACP** mode to let the Agent manage conversation context. This mode provides DSH tools and omits DSH plugin management, subagent, and compaction tools.
+With permission to query accounts and edit settings, select the quota meter or gauge at the lower left of the composer for your plan, other limits, update time and resets. The plugin page requests usage only when you expand the Agent’s account details.
 
-Use the selector beside the ACP composer to choose a work or permission mode offered by the current Agent. You can choose before your first message. The adapter waits for the Agent to confirm before sending. Use `/permission` to change permissions for DSH bridge tools.
+Starting with `0.3.0-rc.1.4`, the visible composer automatically checks Devin and Codex usage for verified local file sign-ins. It refreshes every five minutes or at an earlier reset. Hidden pages pause checks and catch up only when due.
 
-**Switch models within a conversation.** Choose a CodeBuddy or OpenCode model directly in the model menu. The adapter confirms the model with the Agent before sending. You can continue in the same main conversation when switching models within one Agent.
+The meter shows the shortest applicable period for the current model. An exhausted personal seat takes precedence. While refreshing, the last result for the same sign-in can remain visible for up to ten minutes or until the first reset. A gauge indicates that the limit is unknown.
 
-When switching Agents or moving between ACP and a native DSH model, the default is a blank chat in the same mode. The conversation and unsent drafts stay in the original chat. To continue the work with the new model, choose **Hand off session**. The source model drafts a summary for you to review, edit or discard. You can also choose whether the new model may read user and assistant messages from turns completed before the handoff. The new model receives the summary when you select **Send**.
+- **Devin** · The Host uses your standard local CLI sign-in to ask Devin for daily and weekly limits and any on-demand balance in USD. Only reported values appear. You can also check [Devin usage](https://app.devin.ai/settings/usage).
+- **Codex, Antigravity and Claude Agent** · View subscription limits and resets reported by the local CLI. For a custom Claude service or API key, check with its provider.
+- **OpenCode** · Check Go limits for your local Console sign-in in settings or in the composer with a Go model selected. Other models link to provider guidance.
+- **CodeBuddy and GitHub Copilot** · Open the plan page or usage guide. Check which account is signed into your browser.
 
-From your main chat, you can ask the Agent to open an independent session with a named model from an installed Agent. The `create_agent_session` tool accepts an optional first task. You can open the new chat from the original conversation. The independent chat has no access to the source history.
+## Choose a mode and permissions
+
+Use **Standard** for everyday tasks and **Creator** to build plugins through conversation. Turn on **Coding Tools** in **Settings → General** to make PTC and Minimal available in new sessions.
+
+- The composer shows confirmed Agent options, such as **Smart · Fast**. Speed depends on the selected model. Preselected values are checked when the Agent connects.
+- Adjust **Agent permissions** in the composer’s mode menu. You can preselect a mode found during the connection check before sending your first message. The Agent decides when to ask about its own tools and MCP calls.
+- **DSH tools** reach the Agent through MCP. DSH checks the tool, arguments and sandbox even after you approve an Agent request. With the required permissions, run `/permission <preset>` to change this session’s DSH tool policy. [Permission scopes and project grants](docs/permission-policy.en.md)
+- If every request requires **human review**, leave AI approval off and check the Agent’s native mode. For eligible local Devin and OpenCode profiles on macOS and Linux, you can enable an independent reviewer in plugin details. This can consume model tokens. [AI approval limits](docs/permission-policy.en.md#ai-approval)
 
 ## Working in a session
 
-- **AI approval.** If your organization restricts an Agent’s automatic modes, turn on AI approval in plugin details to reduce manual prompts. It is off by default. Eligible Devin and OpenCode requests can be allowed once after review. You decide when the model flags a request as high risk or cannot assess it. Each assessment appears in the session audit. [Supported configurations](docs/permission-policy.en.md#ai-approval)
-- **CodeBuddy security review.** The session audit shows security outcomes CodeBuddy reports for tools in this session, including blocked calls, results, and sandbox requests, and sensitive data protection. Choose CodeBuddy’s Default mode in the ACP preset when writes need individual confirmation.
-- **Queue and stop.** Press Enter during a turn to queue the next message. Agents that support continuation handle it in the same session. **Stop** cancels the current turn. Agents are responsible for stopping their own tools. Tools without a reported result stay unfinished.
-- **Members and tasks.** View subagent progress and handle member approvals in the main session. To share tasks, turn on **Agent Teams** in that session.
+These controls apply to DSH 0.3.0-rc.2. Check the Agent and workspace before sending. The Agent and its model provider may receive your messages, attachments and referenced chats.
 
-<details>
-<summary>View real session examples from an earlier DSH version</summary>
+- **Switch models** within the same CodeBuddy or OpenCode profile in a main session when the adapter can verify the Agent’s identity, available models and session recovery support. When changing Agents or returning to a native model, the default choice is **Start blank**. To continue the task, choose **Hand off session** and check the summary and history access before sending. [Session tools and permissions](docs/permission-policy.en.md#session-tools)
+- **Import chats** on Web or Desktop using **Settings → General → Data management → Import DeepSeek chats**. Choose a native model to continue with the imported history. If ACP is the default, select **Create an independent session** after import. When switching to ACP manually, choose **Start blank**. Both keep the original chat and draft intact.
+- Open the menu showing the current mode or **Session** in the composer. Select **Agent commands** to view commands advertised by the connection. DSH may handle a command with the same name in the composer. With AI approval enabled and audit access, select the badge after connecting to view recent approvals.
+- **Enter** queues a message during a turn by default. If you set **Send behavior while busy** to **Steer**, use **Cmd/Ctrl+Enter** to queue. Steering can interrupt the current request if the Agent cannot accept input mid-turn. Select **Stop generating** when the draft is empty.
+- Expand each Codex plan separately and respond when the Agent asks to implement it.
 
-![An Agent working in the native DSH session UI](assets/readme/acp-session.en.png)
+### Work with a team
 
-![Native DSH approval card](assets/readme/acp-permission.en.png)
+- Open the lead’s **Session panel** to see members and background jobs. Select a member to enter the chat or use **Open in sidebar** at the end of the row to see both conversations. Enable **Agent Teams** to share tasks.
+- Set the global default model under **Plugins → Subagent**. If you allow Agents to choose models, they can use an authorized model for each delegation.
+- Use **Select model → Subagents → When human input is needed** in the lead session. By default, only the lead can ask. Background ACP members decline or cancel steps that need a person and report the reason. The same menu offers **Interrupt all running members** when you can interrupt a running member. [Team approvals and restoring defaults](docs/permission-policy.en.md#team-scoped-rules-and-background-runs)
 
-![Read-only subagent details](assets/readme/acp-subagent.en.png)
-
-![ACP Diagnostics records](assets/readme/acp-diagnostics.en.png)
-
-</details>
+On macOS or Windows, turn on **Computer Use** under **Plugins → Built-in plugin configuration**. Access still requires your permission and support from the current mode and Agent. For a standalone MCP server, run `dsh --profile cua-mcp`.
 
 ## DSH experimental features with ACP
 
-These are the official experimental plugins in DSH `0.2.2-rc.5`. Tool-based features require a mode that provides the corresponding DSH tools and an Agent that can call them. [Official RC.5 list](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/util/official-bundles/src/plugin-manager.ts)
-
-| DSH feature                      | In an ACP session          | What you can use                                                                                                                                                                                            |
-| -------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Voice input                      | Supported                  | Transcription goes into the draft. The Agent receives text when you send it.                                                                                                                                |
-| Machine translation of reasoning | Supported                  | Expand reasoning reported by the Agent to see its translation or the original.                                                                                                                              |
-| Session search                   | Supported                  | The Agent can search authorized history in the current workspace through DSH tools.                                                                                                                         |
-| Ralph loops                      | Supported                  | Each round starts a fresh ACP child with a task handoff. You can cancel the loop.                                                                                                                           |
-| Developer tools                  | Partial                    | Inspect DSH session events and statistics. Internal operations, usage and costs that the Agent never reports cannot be reconstructed.                                                                       |
-| DeepSeek chat import             | Partial                    | Imported history remains readable. Choosing ACP opens a blank session and leaves the original history and draft in place.                                                                                   |
-| Change requests & worktrees      | Partial                    | Link a GitHub PR manually in the DSH sidebar. A push from the Agent’s own terminal may go undetected.                                                                                                       |
-| Git worktrees                    | Conditional                | Enable through **Change requests & worktrees**. Moving a bound ACP session to a new directory through a tool requires an Agent that can fork its context.                                                   |
-| Auto authorization review        | Unsupported for ACP review | DSH’s same-model reviewer cannot use an ACP model or take over the Agent’s own approval requests. Devin and OpenCode can use the plugin’s separate [AI approval](docs/permission-policy.en.md#ai-approval). |
-| Conversation-following titles    | Requires a native model    | The current ACP model cannot generate these titles. You can configure a separate native model for the DSH title service.                                                                                    |
-| Custom plugin indexes            | Host feature               | Discover and install DSH plugins in the Plugins page’s Discover tab. Use the Agent registry in plugin details to add an ACP Agent.                                                                          |
-| DSH badge skill                  | Via DSH skills             | Modes with the DSH skill tool can load `dsh-badge`. Badge generation has no ACP-specific end-to-end verification.                                                                                           |
-| Computer use                     | Unverified                 | The official entry requires a macOS host, PTC mode and system permissions. Operating a real app from ACP through PTC is unverified.                                                                         |
-| Personalized recommendations     | Unverified                 | Plugin suggestions and page creation cards require the main session to load the relevant skill first. The complete ACP flow through enabling a plugin or generating a page is unverified.                   |
-| LiveShare Session Sharing        | Unverified                 | DSH manages sharing and access. A remote viewer continuing a conversation, answering approvals or forking private ACP history is unverified.                                                                |
-
-**Other optional features.** RC.5 persistent terminals have no separate plugin switch. When DSH supplies the terminal tools, an ACP Agent can open, read, write and interrupt its own session’s terminals. Agent Teams has a per-session switch. The on-demand Claude Code and Codex subagents handle delegated tasks separately from choosing an ACP main session in the model menu.
-
 <details>
-<summary>DSH experiments that require manual deployment</summary>
+<summary>Requirements and limits for 19 official experimental features</summary>
 
-| Component                                             | ACP scope                                                                                                                                                         |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OAR subagents                                         | A configured runtime and the `subagent_oar` tool allow an ACP Agent to delegate a separate task. Individual runtime combinations have no end-to-end verification. |
-| Claude Code and Codex command hooks, Claude Code Mods | These integrate with DSH events or tools. The external Agent’s CLI still controls execution and approvals for its own tools.                                      |
-| Browser control, alternative CUA drivers, Python PTC  | These require explicit host configuration. ACP use with each runtime is unverified.                                                                               |
-| GitHub webhooks                                       | DSH receives deliveries and creates sessions. The complete path from a webhook to an ACP task is unverified.                                                      |
-| Browser Web Worker preview                            | A browser-only worker cannot launch a local Agent CLI.                                                                                                            |
+This table follows the [DSH 0.3.0-rc.2 plugin list](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/util/official-bundles/src/plugin-manager.ts). Most features are under **Plugins** or **Plugins → More**. Tool access requires a mode that exposes the tool and an Agent that can call it over MCP. See the [test guide](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/test/e2e/README.md) for individual scenarios.
 
-[RC.5 experimental component catalog](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5/packages/experimental)
+| Feature                                                     | In an ACP session                                                | Requirements and limits                                                                                                                     |
+| ----------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Voice input and read aloud                                  | Dictate drafts and listen to completed replies                   | Local transcription is available. DeepSeek charges for cloud recognition and read aloud, which upload audio and text respectively.          |
+| Machine translation of reasoning                            | Translate expanded reasoning                                     | The translation service receives the reasoning text you expand.                                                                             |
+| Developer tools                                             | Session diagnostics and usage statistics                         | Missing usage may appear as zero. Host `fetch` logs are unredacted by default. Check for sensitive data before sharing.                     |
+| Office read-only preview                                    | Preview files on Desktop                                         | Requires native rendering support. Adds no Agent tools.                                                                                     |
+| Connectors                                                  | Manage accounts and MCP servers                                  | Disabling the tab only hides the controls. Turn off each connector or server to stop its tools.                                             |
+| Custom plugin indexes and DSH badge skill                   | Install plugins under **Discover** or load `dsh-badge` on demand | Creator can use `plugin_market`. The badge requires a mode that can load DSH skills.                                                        |
+| Session search                                              | Search workspace history                                         | Only readable sessions are included. Enter `@deepseek-ai/dsh-experimental-session-search` in **Add plugin**.                                |
+| Persistent terminals                                        | Run and interrupt commands                                       | The lead Agent can also read terminals you open in this chat by default. Set `readUserTerminals: false` to disable this.                    |
+| Timeline                                                    | The Agent updates the task tree through Timeline tools           | Replaces DSH Todo by default. ACP models **cannot generate scheduled reports**.                                                             |
+| Auto authorization review and conversation-following titles | **Unavailable with the current ACP model**                       | Failed Auto review blocks the tool call. Configure a native provider and model separately for automatic titles.                             |
+| Session auto-resume                                         | Send a new continuation after restart                            | May consume additional tokens. Check delivery status for earlier operations.                                                                |
+| Ralph loops                                                 | Start a fresh ACP child each round with a handoff                | Enter `@deepseek-ai/dsh-experimental-ralph-bundle` in **Add plugin**.                                                                       |
+| Change requests & worktrees, standalone Git worktrees       | View associated PRs or MRs and start sessions in worktrees       | Enable **Change requests & worktrees** on Web or Desktop. Switching worktrees in a bound session requires Agent support for `session/fork`. |
+| Host                                                        | Route SSH-capable DSH tools to a selected host                   | Enable in the profile and start a new session. The Agent process and built-in tools stay where configured.                                  |
+| LiveShare                                                   | Configure a sharing service and access scope                     | Visitor approvals and forks in ACP sessions remain unverified. Check the Agent’s built-in tool permissions separately.                      |
+
+Setup guides · [Host](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/client-ui-exec-host/README.md#use-this-package) · [Computer use MCP server](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/computer-use/cua-mcp/README.md#use-this-package) · [LiveShare](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.2/packages/experimental/liveshare/README.md#default-visibility-and-enabling)
+
+**Other optional extensions**
+
+- With side chats installed, use `/side` on an idle chat to branch from the latest progress, or fork at an earlier reply. Both require Agent support for that fork point.
+- Authorize the messaging bot’s sources and replies. After a disconnect, send a new authorized message in the same chat and thread.
+- Signed GitHub webhooks can start sessions under configured rules. Posting back requires separate authorization.
+- DSH hooks apply only to operations that go through DSH.
 
 </details>
 
 ## Troubleshooting and feedback
 
-| Symptom                              | First check                                                                                                                                                                                  |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Command will not start               | Check the Agent executable path and try an absolute path.                                                                                                                                    |
-| Sign-in or authentication fails      | Sign in through the Agent CLI and check configured environment variables.                                                                                                                    |
-| Older subagent details will not open | Follow the native recovery notice; incompatible old details remain in local history with an error shown.                                                                                     |
-| Session requests recovery            | Send a new message after a disconnect. The adapter retries the original session automatically. If reconnecting fails, select **Reconnect original session** above the composer to try again. |
+| Symptom                      | First check                                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Plugin missing after upgrade | Check the exact host and plugin pair. Ask the native DSH Creator to inspect startup logs and inactive plugins with `dsh-upgrade-plugin`. |
+| Launch or sign-in failure    | Try the absolute executable path, sign in through the Agent CLI and check its environment variables.                                     |
+| Disconnected conversation    | A new desktop message tries to reconnect the original session. If that fails, select **Reconnect original session** above the composer.  |
+| Unconfirmed delivery         | If **View delivery status** appears below the original message, check the outcome before retrying to avoid duplicate work.               |
 
-Export the safe summary JSON from **ACP Diagnostics**; it excludes message text, commands, paths, raw session IDs, and ACP credentials. DSH's native session-log ZIP may contain prompts, tool arguments, file paths, and attachments; inspect and redact it before sharing.
+**Continue after editing launch settings**
 
-For help, open an [issue](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues) with the error reference, DSH/plugin versions, and redacted log excerpts. For this version, see the [native reuse boundaries](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.2.2-rc.5.7/docs/native-reuse.en.md).
+After changing ordinary arguments, a wrapper path or environment variables for the same local Agent profile, send a new message in the original chat. The account, endpoint, state directory and workspace must still match. The adapter first tries to restore the original Agent session. If the Agent explicitly lacks recovery support, the adapter can start a new Agent session with up to four authorized, completed exchanges and flag it in the timeline. It never automatically resends requests with unknown outcomes.
+
+**Reclaim storage**
+
+Choose **Plugin details → Maintenance and compatibility → ACP plugin storage → Compact on next startup**, quit all DSH instances sharing the database and reopen DSH. Compaction preserves tool and approval history. Before downgrading, check the [storage restoration steps](docs/storage-maintenance.md#english) and the matching DSH version.
+
+**Review records and export a summary**
+
+In an established ACP chat, choose **More actions → Troubleshooting and feedback** in the session header. You can also select **Troubleshoot** beside a recovery notice. Check the status and time of the last refresh before reviewing past issues. Search covers loaded records only. Use **Load earlier records** to widen the search. Reviewing records never resends a message or answers an approval request.
+
+Select **Export safe summary**, review the range and choose **Download JSON**. The default range covers recent records. You can also start at the beginning. Each export covers up to 5,000 audit records and 5,000 activity revisions, independent of search and filters. The file downloads locally. **Copy technical details** may include commands and paths. DSH’s native session ZIP can also include messages, tool arguments and attachments. Check for sensitive data and redact it before sharing. Include the error reference and versions when [reporting an issue](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues).
+
+## Extensions and maintenance
+
+[Organization policies](docs/policy-plugins.en.md) · [Agent compatibility](docs/agent-compatibility.en.md) · [DSH and ACP responsibilities](docs/native-reuse.en.md) · [Release and rollback guide (Chinese)](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/docs/releasing.md)

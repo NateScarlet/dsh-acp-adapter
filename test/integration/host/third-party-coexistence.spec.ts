@@ -1,3 +1,4 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Config } from '../../../src/host/composition/config.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,10 +10,12 @@ import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { apply, inject } from '../../../src/host/composition/index.ts'
+import { registerActivityCodec } from '../../../src/persistence/activity-detail-codec.ts'
 
 function sidecarSnapshot(path: string) {
   const db = new DatabaseSync(path, { readOnly: true })
   try {
+    registerActivityCodec(db)
     const tables = db
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
       .all() as { name: string }[]
@@ -54,6 +57,7 @@ describe('third-party host coexistence', () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-acp-coexistence-'))
     const ctx = new Context()
     try {
+      await ctx.plugin(MemorySessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       // This registry-only fixture never dispatches an ACP AgentLoop turn.
       ctx.provide('permissionPresets', {})
@@ -104,11 +108,12 @@ describe('third-party host coexistence', () => {
 
       const database = join(home, 'dsh-acp', 'sidecar.sqlite')
       const before = sidecarSnapshot(database)
-      const { native_fork_scope: scope, ...sessionTables } = before
+      const { native_fork_scope: scope, profile_instances: profiles, ...sessionTables } = before
       expect(scope).toEqual([
         { singleton: 1, scope_id: expect.stringMatching(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/) },
       ])
-      // Installation initializes the ordinary-fork scope; no session business data exists yet.
+      expect(profiles).toEqual([{ profile_id: 'codex', present: 1, incarnation: null }])
+      // Installation records the available profiles and fork scope before any session sends input.
       expect(Object.keys(sessionTables).length).toBeGreaterThan(0)
       for (const [table, rows] of Object.entries(sessionTables)) expect(rows, table).toEqual([])
 

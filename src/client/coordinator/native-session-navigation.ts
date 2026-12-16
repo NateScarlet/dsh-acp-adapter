@@ -1,6 +1,7 @@
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 /** Navigation through DSH's Session ownership and native resource presentation. */
-import type { SessionCreateError, ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ISidebarRight } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
+import type { SessionCreateError, ISessions, SessionRetainInfo } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISidebarRight, PaneId } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/remote'
@@ -11,11 +12,15 @@ import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import type { CrossBackendLocation } from '../data/cross-backend-controller.ts'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 
-export function isMainSession(sessions: ISessions, sessionId: SessionId): boolean {
-  return (sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView ?? 0) > 0
+export function retainsConversation(info: SessionRetainInfo | null | undefined): boolean {
+  return (info?.retainedBy.mainView ?? 0) > 0 || (info?.retainedFacets?.conversation ?? 0) > 0
 }
 
-// RC.3 can load the contributing client and the Host service in different bundles.
+export function isConversationRetained(sessions: ISessions, sessionId: SessionId): boolean {
+  return retainsConversation(sessions.retainInfo(sessionId).getSnapshot())
+}
+
+// DSH can load the contributing client and the Host service in different bundles.
 export function sessionCreateFailure(error: unknown): SessionCreateError['rpcError'] | undefined {
   if (error instanceof Error && error.name === 'SessionCreateError') return (error as SessionCreateError).rpcError
   return undefined
@@ -28,6 +33,20 @@ export async function sourcePresetUnavailable(ctx: Context, preset: string): Pro
   if (!roster?.ok) return false
   const row = roster.value.presets.find((entry) => entry.id === preset)
   return row === undefined || row.broken !== undefined
+}
+
+export async function readLegacyPresetStatus(ctx: Context) {
+  const registry = ctx.get('remote.agentPresets') as TypertClientRemote['agentPresets'] | undefined
+  const roster = await registry?.list?.().catch(() => undefined)
+  if (!roster?.ok || !roster.value.presets.some((preset) => preset.isDefault)) return undefined
+  const row = roster.value.presets.find((preset) => preset.id === 'acp-adapter')
+  return { registered: row !== undefined, broken: row?.broken !== undefined, isDefault: row?.isDefault === true }
+}
+
+export async function readDefaultAgentPreset(ctx: Context): Promise<string | undefined> {
+  const registry = ctx.get('remote.agentPresets') as TypertClientRemote['agentPresets'] | undefined
+  const roster = await registry?.list?.().catch(() => undefined)
+  return roster?.ok ? roster.value.presets.find((preset) => preset.isDefault)?.id : undefined
 }
 
 export function createIndependentChild(
@@ -52,11 +71,16 @@ export function withDefaultPreset({ agentPreset: _preset, ...location }: CrossBa
   return location
 }
 
-export function openIndependentChild(ctx: Context, child: SessionId): void {
+export function openIndependentChild(ctx: Context, child: SessionId, paneId?: PaneId): void {
   const access = ctx.get('remoteAccess') as unknown as ClientRemoteAccess | undefined
   if (access?.source('session', child, 'session/follow').getSnapshot() !== true)
     throw new Error('Session history is unavailable.')
-  ctx.uiWorkspace.openSession(child)
+  if (paneId !== undefined) {
+    ctx.sidebarRight.openResource(`dsh-resource://subagentchat/session/${encodeURIComponent(child)}`, {
+      kind: 'subagentchat',
+      paneId,
+    })
+  } else ctx.uiWorkspace.openSession(child)
 }
 
 /** The Host may retain a ready client list after a failed pull. An absent row
@@ -137,9 +161,7 @@ export class DefaultPresetRepair {
         return child
       throw new Error('Default mode activation has not been confirmed')
     }
-    const registry = ctx.get('remote.agentPresets') as TypertClientRemote['agentPresets'] | undefined
-    const roster = await registry?.list?.().catch(() => undefined)
-    this.expected = roster?.ok ? roster.value.presets.find((preset) => preset.isDefault)?.id : undefined
+    this.expected = await readDefaultAgentPreset(ctx)
     if (!current()) throw new Error('Session creation was interrupted')
     this.attempted = true
     try {
@@ -173,7 +195,7 @@ export function nextIndependentAction(outcome: IndependentSessionOutcome | 'busy
 export function independentSessionNavigation(
   sessions: Pick<ISessions, 'create'>,
   locate: (source: SessionId) => CrossBackendLocation | undefined,
-  open: (child: SessionId) => void,
+  open: (child: SessionId, source: SessionId) => void,
   reconcile: (child: SessionId, location: CrossBackendLocation) => Promise<'missing' | 'created' | 'ungrouped'>,
   unavailable?: (preset: string) => Promise<boolean>,
   repairDefault?: (repair: DefaultPresetRepair, child: SessionId, current: () => boolean) => Promise<SessionId>,
@@ -209,7 +231,7 @@ export function independentSessionNavigation(
         const location = locate(source)
         if (location === undefined) return 'create-failed'
         destination = {
-          child: `session-${globalThis.crypto.randomUUID()}` as SessionId,
+          child: `session-${randomUUID()}` as SessionId,
           location,
           phase: 'uncertain',
           attempted: false,
@@ -259,11 +281,11 @@ export function independentSessionNavigation(
         }
       }
       if (!current()) return 'idle'
-      // RC.3 has no remote attachment repair. Reissuing create for an ungrouped
+      // The workspace create protocol has no attachment repair. Reissuing create for an ungrouped
       // child in the original workspace would silently mint a second Session.
       if (destination.phase === 'ungrouped' && action !== 'open-existing') return 'ungrouped'
       try {
-        open(destination.child)
+        open(destination.child, source)
       } catch {
         return destination.phase === 'ungrouped' ? 'ungrouped-open-failed' : 'open-failed'
       }
@@ -276,15 +298,16 @@ export function independentSessionNavigation(
 }
 
 /**
- * The alpha.2 ui-subagent resource provider owns retention, restoration and rendering.
+ * The ui-subagent resource provider owns retention, restoration and rendering.
  * Keep its wire address here; do not import the upstream private source helper or
  * mount another Conversation implementation. Both direct-parent identity and mode
  * are required so a restored tab cannot turn a read-only projection into a live child.
  */
-export function openSubagentAside(sidebar: ISidebarRight, address: SubagentAddress): void {
+export function subagentResourceAddress(address: SubagentAddress): string {
   const query = new URLSearchParams({ parent: address.parentSessionId, mode: address.mode })
-  sidebar.openResource(`dsh-resource://subagentchat/session/${encodeURIComponent(address.childSessionId)}?${query}`, {
-    kind: 'subagentchat',
-    preferNewPane: true,
-  })
+  return `dsh-resource://subagentchat/session/${encodeURIComponent(address.childSessionId)}?${query}`
+}
+
+export function openSubagentAside(sidebar: ISidebarRight, address: SubagentAddress): void {
+  sidebar.openResource(subagentResourceAddress(address), { kind: 'subagentchat', preferNewPane: true })
 }

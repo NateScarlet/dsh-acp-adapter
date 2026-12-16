@@ -3,9 +3,10 @@ import type { AttachmentStore, ImageAttachmentLimits, ImageAttachmentRef } from 
 import type * as acp from '@agentclientprotocol/sdk'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
-import type { ModelContextSnapshot } from './model-context-snapshots.ts'
+import { currentModelContextSnapshots, type ModelContextSnapshot } from './model-context-snapshots.ts'
 import {
   generatedContextBlock,
+  hostInstructionsLead,
   generatedContextSeparator,
   type AcpPromptProjection,
 } from '../../runtime/text-block-boundary.ts'
@@ -82,6 +83,8 @@ export function undeliveredHistoryText(
     if (message.role === 'user') {
       if (current.has(String(message.id))) continue
       const kind = (message.source as { readonly kind?: unknown } | undefined)?.kind
+      // A previous recall has no current caller or fresh access decision.
+      if (kind === 'session-reference') continue
       // Host instructions and context snapshots are re-supplied through their own channels.
       if (kind === 'agent-instructions' || kind === 'runtime-context' || kind === 'skill-catalog') continue
     }
@@ -327,15 +330,20 @@ export async function prepareAcpPrompt(
     blocks.unshift({
       type: 'text',
       text: generatedContextBlock(
-        'Current host instructions (replace earlier host instructions for this request). ' +
-          'Use only tools available in your agent; these instructions do not add tools or grant permissions.\n\n' +
-          (options.system || 'No additional host instructions.'),
+        hostInstructionsLead + '\n\n' + (options.system || 'No additional host instructions.'),
       ),
     })
   }
   const admittedBlockCount = blocks.length
   if (options.modelContextSnapshots !== undefined) {
-    const currentIds = new Set(admittedMessages.map((message) => String(message.id)))
+    // A restored or replacement snapshot can acquire a different message ID. Only the
+    // latest valid Host snapshot of the same kind and exact text can supply it in-band.
+    const admittedSnapshots = currentModelContextSnapshots(admittedMessages, canDeliverSkillCatalog)
+    // ACP peers can join adjacent text blocks differently. Across IDs only one block
+    // proves that the wire text itself matches the projected snapshot.
+    const singleBlockIds = new Set(
+      admittedMessages.filter((message) => message.content.length === 1).map((message) => String(message.id)),
+    )
     const snapshotsByKind = new Map(
       snapshots
         .filter((snapshot) => snapshot.source !== 'skill-catalog' || canDeliverSkillCatalog)
@@ -348,8 +356,16 @@ export async function prepareAcpPrompt(
         if (snapshot === undefined) {
           return `${kind}: no current snapshot; do not apply older DSH ${kind === 'skill-catalog' ? 'skill names' : 'context'}.`
         }
-        if (snapshot.id !== undefined && currentIds.has(snapshot.id))
-          return `${kind}: current replacement snapshot is already present in this request.`
+        if (
+          admittedSnapshots.some(
+            (entry) =>
+              entry.source === kind &&
+              entry.text === snapshot.text &&
+              entry.id !== undefined &&
+              (entry.id === snapshot.id || singleBlockIds.has(entry.id)),
+          )
+        )
+          return `${kind}: supplied below.`
         const route = kind === 'skill-catalog' && skillRoute === 'ptc' ? `\n\n${PTC_SKILL_ROUTE_NOTICE}` : ''
         return `[${kind}]\n${snapshot.text}${route}`
       })
@@ -358,7 +374,7 @@ export async function prepareAcpPrompt(
       type: 'text',
       text: generatedContextBlock(
         [
-          'Complete current DSH model context projection. This replaces earlier DSH runtime-context and skill-catalog projections for this ACP session; it does not add tools or permissions:',
+          'Replace prior DSH runtime-context and skill-catalog with these snapshots. Tool access is unchanged:',
           ...contextLines,
         ].join('\n\n'),
       ),

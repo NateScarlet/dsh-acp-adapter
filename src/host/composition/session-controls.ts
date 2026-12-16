@@ -6,13 +6,14 @@ import type {
   AcpAgentSessionOptionWrite as AgentSessionOptionWrite,
   AcpAgentModeView as AgentSessionModeView,
 } from '../../contract/remote.ts'
+import { memberModeError } from './delegated-member-mode.ts'
 import { teamModeChoices } from '../../contract/session-modes.ts'
-import { isAcpModelOrReasoningOption, normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
+import { acpConfigOptionKind, isAcpModelOrReasoningOption } from '../../contract/config-options.ts'
 import { modeIntentBindingKey } from '../../persistence/sidecar.ts'
 import type { AcpBindingData, AcpBindingLookup, AcpModeIntent, AcpRecoveryState } from '../../persistence/sidecar.ts'
 import type { AcpOptionsSnapshotRecord } from '../../persistence/options-snapshot.ts'
-import type { AcpRuntimeContextUsage } from '../../runtime/session/session-runtime.ts'
-import { confirmsAgentOption } from './first-turn-options.ts'
+import type { AcpRuntimeContextUsage, AcpSessionRuntime } from '../../runtime/session/session-runtime.ts'
+import { confirmsAgentOption, preselectionUnavailable } from './first-turn-options.ts'
 
 /** The control owner may inspect and configure an established runtime, never start a prompt. */
 interface SessionControlRuntime {
@@ -23,8 +24,8 @@ interface SessionControlRuntime {
   readonly cancelledSessionRefreshPending?: boolean | undefined
   readonly cancelledSessionRefreshBindingId?: string | undefined
   readonly isBusy?: boolean
-  setConfigOption?(id: string, value: string | boolean, signal?: AbortSignal): Promise<void>
-  setMode?(id: string, signal?: AbortSignal): Promise<void>
+  setConfigOption?: AcpSessionRuntime['setConfigOption']
+  setMode?: AcpSessionRuntime['setMode']
 }
 
 /** Control facts and intents only; the adapter retains the writer and binding lifecycle. */
@@ -37,16 +38,26 @@ interface SessionControlStorage {
 }
 
 interface SessionControlAccess<Runtime extends SessionControlRuntime> {
+  locale?(): string | undefined
   readonly storage?: SessionControlStorage
   runtime(sessionId: string): Runtime | undefined
   owner(runtime: Runtime): object | undefined
   sessionOwner(sessionId: string): object | undefined
   handoffPending(sessionId: string): boolean
+  running?(sessionId: string): boolean
   bindingCompatible(binding: AcpBindingData): Promise<boolean>
   recovery(sessionId: string): Promise<AcpRecoveryState | undefined>
   restoreCancelledRuntime(sessionId: string, runtime: Runtime): Promise<void>
   persistSnapshot(sessionId: string, runtime: Runtime): Promise<void>
   changed(sessionId: string): void
+}
+
+function sameOptionWrite(left: AgentSessionOptionWrite, right: AgentSessionOptionWrite): boolean {
+  return (
+    left.kind === right.kind &&
+    left.id === right.id &&
+    (left.kind !== 'config' || (right.kind === 'config' && left.value === right.value))
+  )
 }
 
 interface UserModeChoice {
@@ -73,6 +84,39 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
     private readonly profileId: string,
     private readonly access: SessionControlAccess<Runtime>,
   ) {}
+
+  /** Retain the identity of an explicit choice only while this owner and live ACP binding still confirm it. */
+  confirmedNativeMode(sessionId: string, runtime: Runtime, binding: AcpBindingData, ownMemberChoice: boolean) {
+    const choice = this.confirmedModes.get(sessionId)
+    if (
+      !choice ||
+      choice.needsRestore ||
+      binding.profileId !== this.profileId ||
+      binding.provider !== `acp-${this.profileId}` ||
+      choice.bindingKey !== modeIntentBindingKey(binding) ||
+      choice.agentSessionId !== binding.agentSessionId ||
+      this.access.runtime(sessionId) !== runtime ||
+      this.access.owner(runtime) !== choice.owner ||
+      this.access.sessionOwner(sessionId) !== choice.owner ||
+      !this.admitsOwner(choice.owner)
+    )
+      return undefined
+    const id = choice.kind === 'legacy' ? choice.id : choice.value
+    const offered = this.nativeModeChoice(sessionId, runtime, id)
+    if (
+      !offered?.current ||
+      (choice.kind === 'config' && (offered.write.kind !== 'config' || offered.write.id !== choice.id)) ||
+      (choice.kind === 'legacy' && offered.write.kind !== 'mode')
+    ) {
+      if (ownMemberChoice) throw preselectionUnavailable()
+      return undefined
+    }
+    return { id: offered.id, selection: choice }
+  }
+
+  nativeModeChoice(sessionId: string, runtime: Runtime, id: unknown) {
+    return teamModeChoices(this.liveAgentSessionSnapshot(sessionId, runtime)).find((candidate) => candidate.id === id)
+  }
 
   /** Narrow session-scoped control/read surface for the additive Agent dock. */
   async agentSessionSnapshot(sessionId: string): Promise<AgentSessionSnapshotView> {
@@ -104,7 +148,10 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
       binding.binding.committedPromptOrdinal > 0
         ? { firstPromptCommitted: true }
         : {}),
-      modeWritable: compatible && (snapshot.freshness === 'stale' || snapshot.editable),
+      modeWritable:
+        compatible &&
+        this.access.running?.(sessionId) !== true &&
+        (snapshot.freshness === 'stale' || snapshot.editable),
       pendingModeId:
         pending !== null &&
         !teamModeChoices(snapshot).some(
@@ -115,22 +162,37 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
     }
   }
 
-  /** Mode changes for dormant members are durable settings; they never create a session or send a prompt. */
-  async setTeamMemberMode(sessionId: string, modeId: string): Promise<AgentSessionSnapshotView> {
+  /** Mode changes for dormant sessions are durable settings; they never create a session or send a prompt. */
+  async setTeamMemberMode(
+    sessionId: string,
+    modeId: string,
+    expected?: { readonly owner: object | undefined; readonly write: AgentSessionOptionWrite },
+    signal?: AbortSignal,
+  ): Promise<AgentSessionSnapshotView> {
+    signal?.throwIfAborted()
     if (this.access.storage === undefined)
       throw LlmError.fromFailure({
         message: 'This member mode cannot be changed',
         code: 'ACP_SESSION_OPTIONS_READ_ONLY',
       })
     await this.serializeSessionControlWrite(sessionId, async (owner) => {
+      if (expected !== undefined && owner !== expected.owner)
+        throw LlmError.fromFailure({
+          message: 'Session owner changed before its mode could be saved',
+          code: 'ACP_SESSION_OPTIONS_READ_ONLY',
+        })
       const current = await this.readAgentSessionSnapshotView(sessionId)
       const currentChoice = teamModeChoices(current).find((candidate) => candidate.id === modeId)
-      if (!current.modeWritable || currentChoice === undefined)
+      if (
+        !current.modeWritable ||
+        currentChoice === undefined ||
+        (expected !== undefined && !sameOptionWrite(currentChoice.write, expected.write))
+      )
         throw LlmError.fromFailure({
           message: 'This member mode cannot be changed',
           code: 'ACP_SESSION_OPTIONS_READ_ONLY',
         })
-      if (this.access.handoffPending(sessionId))
+      if (this.access.handoffPending(sessionId) || this.access.running?.(sessionId) === true)
         throw LlmError.fromFailure({
           message: 'Member started running; retry after it settles',
           code: 'ACP_SESSION_OPTIONS_READ_ONLY',
@@ -149,8 +211,14 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
         })
       if (currentRuntime !== undefined) this.assertRuntime(sessionId, currentRuntime)
       this.assertSessionOwner(sessionId, owner)
+      if (this.access.running?.(sessionId) === true)
+        throw LlmError.fromFailure({
+          message: 'Session started running; retry after it settles',
+          code: 'ACP_SESSION_OPTIONS_READ_ONLY',
+        })
       const intent = { bindingKey: modeIntentBindingKey(binding.binding), modeId }
       // Save before contacting the Agent: a disconnected write remains visible and is retried before the next prompt.
+      signal?.throwIfAborted()
       await this.access.storage!.writeModeIntent(sessionId, intent)
       try {
         if (current.freshness === 'live' && currentRuntime && !currentRuntime.isBusy) {
@@ -173,23 +241,15 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
       await this.access.storage?.clearModeIntent(sessionId, intent)
       return
     }
-    const choice = teamModeChoices(this.liveAgentSessionSnapshot(sessionId, runtime)).find(
-      (choice) => choice.id === intent.modeId,
-    )
-    if (choice === undefined)
-      throw LlmError.fromFailure({
-        message: 'The saved member mode is no longer supported; choose another mode before continuing',
-        code: 'ACP_CONFIG_UNSUPPORTED',
-      })
+    const choice = this.nativeModeChoice(sessionId, runtime, intent.modeId)
+    if (choice === undefined) throw memberModeError(this.access.locale?.(), 'unsupported')
     this.assertRuntimeOwner(sessionId, runtime)
     if (!choice.current) {
       if (choice.write.kind === 'mode') {
-        if (!runtime.setMode)
-          throw LlmError.fromFailure({ message: 'Agent mode control is unavailable', code: 'ACP_CONFIG_UNSUPPORTED' })
+        if (!runtime.setMode) throw memberModeError(this.access.locale?.(), 'controlUnavailable')
         await runtime.setMode(choice.write.id)
       } else {
-        if (!runtime.setConfigOption)
-          throw LlmError.fromFailure({ message: 'Agent mode control is unavailable', code: 'ACP_CONFIG_UNSUPPORTED' })
+        if (!runtime.setConfigOption) throw memberModeError(this.access.locale?.(), 'controlUnavailable')
         await runtime.setConfigOption(choice.write.id, choice.write.value)
       }
       if (
@@ -197,10 +257,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
           (choice) => choice.id === intent.modeId && choice.current,
         )
       )
-        throw LlmError.fromFailure({
-          message: 'Agent did not confirm the saved member mode',
-          code: 'ACP_CONFIG_SYNC_FAILED',
-        })
+        throw memberModeError(this.access.locale?.(), 'settingUnconfirmed')
     }
     this.assertRuntimeOwner(sessionId, runtime)
     await this.access.persistSnapshot(sessionId, runtime)
@@ -249,13 +306,15 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
             name: option.name,
             ...(option.category === null ? {} : { category: option.category }),
             currentValue: option.value,
-            options: (option.values ?? []).map((value) => ({
+            options: (option.values ?? []).map((value, index) => ({
               value,
               name:
-                (normalizeAcpConfigOptionKey(option.id) === 'mode' ||
-                normalizeAcpConfigOptionKey(option.category ?? '') === 'mode'
-                  ? snapshot.modes?.availableModes.find((mode) => mode.id === value)?.name
-                  : undefined) ?? value,
+                (acpConfigOptionKind(option) === 'mode'
+                  ? (snapshot.modes?.availableModes.find((mode) => mode.id === value)?.name ??
+                    (option.modeNames?.[index] || value))
+                  : value === option.value
+                    ? option.selectedName
+                    : undefined) ?? value,
             })),
           },
     )
@@ -279,12 +338,27 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
                   : 0,
               cost: snapshot.contextUsage.cost ?? null,
             },
-      note: 'Last known Agent session state; controls are read-only until the Agent reconnects.',
+      note: 'Last known Agent session state; supported modes may be saved for the next run. Other settings require a connection.',
     }
   }
 
-  async setAgentSessionOption(sessionId: string, request: AgentSessionOptionWrite): Promise<AgentSessionSnapshotView> {
+  async setAgentSessionOption(
+    sessionId: string,
+    request: AgentSessionOptionWrite,
+    signal?: AbortSignal,
+  ): Promise<AgentSessionSnapshotView> {
+    signal?.throwIfAborted()
+    if (this.access.runtime(sessionId) === undefined) {
+      const owner = this.access.sessionOwner(sessionId)
+      const snapshot = await this.agentSessionSnapshot(sessionId)
+      signal?.throwIfAborted()
+      this.assertSessionOwner(sessionId, owner)
+      const choice = teamModeChoices(snapshot).find(({ write }) => sameOptionWrite(write, request))
+      if (choice !== undefined && snapshot.modeWritable)
+        return await this.setTeamMemberMode(sessionId, choice.id, { owner, write: request }, signal)
+    }
     return await this.serializeSessionControlWrite(sessionId, async () => {
+      signal?.throwIfAborted()
       const runtime = this.access.runtime(sessionId)
       if (runtime === undefined || this.access.handoffPending(sessionId))
         throw LlmError.fromFailure({
@@ -303,6 +377,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
           code: 'ACP_BINDING_UNAVAILABLE',
         })
       this.assertRuntime(sessionId, runtime)
+      signal?.throwIfAborted()
       if (request.kind === 'mode') {
         if (runtime.setMode === undefined)
           throw LlmError.fromFailure({
@@ -314,7 +389,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
             message: `Agent mode "${request.id}" is not available`,
             code: 'ACP_CONFIG_UNSUPPORTED',
           })
-        await runtime.setMode(request.id)
+        await runtime.setMode(request.id, undefined, signal)
       } else {
         const option = runtime.configOptions?.find((candidate) => candidate.id === request.id)
         if (option === undefined || isAcpModelOrReasoningOption(option)) {
@@ -341,7 +416,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
             message: 'This Agent does not expose session controls',
             code: 'ACP_CONFIG_UNSUPPORTED',
           })
-        await runtime.setConfigOption(request.id, request.value)
+        await runtime.setConfigOption(request.id, request.value, undefined, signal)
       }
       this.assertRuntimeOwner(sessionId, runtime)
       await this.access.persistSnapshot(sessionId, runtime)
@@ -383,13 +458,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
   private modeSelectionForRequest(runtime: Runtime, request: AgentSessionOptionWrite): UserModeChoice | undefined {
     if (request.kind === 'mode') return { kind: 'legacy', id: request.id }
     const option = runtime.configOptions?.find((candidate) => candidate.id === request.id)
-    if (
-      option === undefined ||
-      (normalizeAcpConfigOptionKey(option.id) !== 'mode' &&
-        normalizeAcpConfigOptionKey(option.category ?? '') !== 'mode')
-    )
-      return undefined
-    if (typeof request.value !== 'string') return undefined
+    if (!option || acpConfigOptionKind(option) !== 'mode' || typeof request.value !== 'string') return undefined
     return { kind: 'config', id: request.id, value: request.value }
   }
 
@@ -698,6 +767,7 @@ export class SessionControls<Runtime extends SessionControlRuntime> {
     if (
       this.access.runtime(sessionId) !== runtime ||
       runtime.isBusy === true ||
+      this.access.running?.(sessionId) === true ||
       (owner !== undefined && this.access.owner(runtime) !== owner)
     )
       throw LlmError.fromFailure({

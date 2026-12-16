@@ -11,7 +11,7 @@ import {
   defaultRedactStderrLine,
 } from './stderr.ts'
 import type { AcpSubprocessHandle, SubprocessSeam } from './subprocess.ts'
-import { stopSubprocess } from './cleanup.ts'
+import { observeSubprocessExit, stopSubprocess } from './cleanup.ts'
 import { processWarningReporter } from './warnings.ts'
 import { isSubprocessLaunchFailure } from './subprocess.ts'
 import { waitWithin } from './timeout.ts'
@@ -70,7 +70,7 @@ export class AcpAgentProcess {
   private processFailureError: Error | undefined
   private syncSpawnFailure: Error | undefined
   private exitInfo: AcpProcessExit | null = null
-  private readonly exitPromise: Promise<AcpProcessExit>
+  readonly exitPromise: Promise<AcpProcessExit>
   /**
    * 启动或 provider 失败臂（同步抛错或 done reject）：协议层所有 RPC
    * 与之竞速。构造时已挂兜底 catch，未被竞速消费不触发 unhandledRejection。
@@ -197,6 +197,15 @@ export class AcpAgentProcess {
 
   /** True only after the provider confirms that the entire managed range exited. */
   get isCleanupConfirmed(): boolean {
+    return this.cleanupConfirmed
+  }
+
+  /** Recheck the same provider-owned range after an inconclusive teardown. */
+  async confirmExit(): Promise<boolean> {
+    if (!this.closePromise) return false
+    await this.closePromise
+    if (!this.handle || this.cleanupConfirmed) return true
+    this.cleanupConfirmed = await observeSubprocessExit(this.handle, this.exitWaitMs)
     return this.cleanupConfirmed
   }
 

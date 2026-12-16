@@ -1,3 +1,4 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { describe, expect, it } from 'vitest'
 import { PassThrough } from 'node:stream'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -60,6 +61,7 @@ describe('real Cordis ACP composition settings lifecycle', () => {
   it('registers initial settings and follows later mutations through the real injected plugin', async () => {
     expect(inject).not.toContain('settings')
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     // This registry-only fixture never dispatches an ACP AgentLoop turn.
     ctx.provide('permissionPresets', {})
@@ -99,7 +101,10 @@ describe('real Cordis ACP composition settings lifecycle', () => {
         const stdin = new PassThrough()
         const stdout = new PassThrough()
         const stderr = new PassThrough()
-        queueMicrotask(() => stdout.end(isVersion ? 'codex-acp 1.6.2\n' : ''))
+        queueMicrotask(() => {
+          stdout.end(isVersion ? 'codex-acp 1.6.2\n' : '')
+          stderr.end()
+        })
         return {
           stdin,
           stdout,

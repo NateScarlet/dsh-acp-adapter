@@ -18,8 +18,14 @@
  * @module @zaimokuza/dsh-acp-adapter/domain/policy/events
  */
 
+import {
+  readReviewOperationDetail,
+  safeReviewExplanation,
+  type AcpReviewOperationDetail,
+} from '../../contract/review-operation-detail.ts'
+import type { AcpReviewHistoryEntry } from '../../contract/review-history.ts'
 import { createHash } from 'node:crypto'
-import type { ApprovalReviewFailureCode } from '../../contract/approval-review.ts'
+import type { ApprovalReviewDecision, ApprovalReviewFailureCode } from '../../contract/approval-review.ts'
 import type { AcpPermissionCheck } from './permission-check.ts'
 import { createSensitiveFieldMatcher, redactSecretText as redactCommonSecretText } from '../observability/redaction.ts'
 import type { PermissionOption, ToolCallLocation, ToolCallUpdate } from '@agentclientprotocol/sdk'
@@ -38,6 +44,7 @@ export type AcpSessionForkOutcome = 'inherited' | 'blank'
 export type AcpSessionForkReason =
   | 'inherited'
   | 'agent-does-not-advertise-fork'
+  | 'agent-does-not-advertise-historical-fork'
   | 'parent-not-idle'
   | 'parent-recovery-required'
   | 'parent-binding-unavailable'
@@ -111,7 +118,7 @@ export interface AcpDegradationAuditData {
 /** Legacy approval outcome retained only to decode older permission audit rows. */
 export type AcpApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 
-const RAW_INPUT_SUMMARY_VERSION = 4
+const RAW_INPUT_SUMMARY_VERSION = 5
 
 /**
  * The tool-call snapshot persisted in the `asked` phase: id/title/kind/
@@ -252,12 +259,53 @@ export function summarizeRawInputForAudit(rawInput: unknown): { summary: string;
   return { summary: rawInputAuditSummary(rawInput), hash }
 }
 
-/** Old snapshots may contain a full input or a clipped JSON prefix. Keep their original IDs and digests. */
+/** Redact a display field without altering a stored row's request, tool or option identity. */
+function redactStoredField(value: unknown, key: string): unknown {
+  if (!isPlainObjectValue(value) || typeof value[key] !== 'string') return value
+  return { ...value, [key]: redactSecretText(value[key]) }
+}
+
+// Preserve correlators needed by the audit ledger. Unknown provider payloads and nested
+// values are never part of an independent review fact, including when reading an old database.
+const reviewFactStrings = [
+  'phase',
+  'requestId',
+  'attemptId',
+  'agentSessionId',
+  'toolCallId',
+  'actorAgent',
+  'actorProfileId',
+  'actorIdentity',
+  'reviewAgent',
+  'reviewProfileId',
+  'reviewIdentity',
+  'model',
+  'policyVersion',
+  'highRiskAction',
+  'operation',
+  'operationHash',
+  'status',
+  'effect',
+  'taskScope',
+  'failureCode',
+] as const
+
+/** Old snapshots may contain a full input, a clipped JSON prefix or credentials in a display label. */
 export function redactLegacyPermissionInput(payload: Record<string, unknown>): Record<string, unknown> {
+  if (payload.phase === 'ai-review-started' || payload.phase === 'ai-review-result') {
+    const facts: Record<string, unknown> = {}
+    for (const key of reviewFactStrings) if (typeof payload[key] === 'string') facts[key] = payload[key]
+    for (const key of ['operationHashVersion', 'durationMs'])
+      if (typeof payload[key] === 'number' && Number.isSafeInteger(payload[key]) && payload[key] >= 0)
+        facts[key] = payload[key]
+    const detail = readReviewOperationDetail(payload.detail)
+    const reason = safeReviewExplanation(payload.reason)
+    const alternative = safeReviewExplanation(payload.alternative)
+    return { ...facts, ...(detail && { detail }), ...(reason && { reason }), ...(alternative && { alternative }) }
+  }
   if (payload.phase !== 'asked' || !isPlainObjectValue(payload.toolCall)) return payload
   const { rawInput, rawInputSummary, rawInputSummaryVersion, ...snapshot } = payload.toolCall
-  if (rawInput === undefined && (rawInputSummary === undefined || rawInputSummaryVersion === RAW_INPUT_SUMMARY_VERSION))
-    return payload
+  if (rawInput === undefined && rawInputSummaryVersion === RAW_INPUT_SUMMARY_VERSION) return payload
 
   let summary: string | undefined
   if (rawInput !== undefined) summary = rawInputAuditSummary(rawInput)
@@ -268,7 +316,20 @@ export function redactLegacyPermissionInput(payload: Record<string, unknown>): R
       // A truncated or unreadable legacy summary cannot be safely redacted field by field.
     }
   }
-  return { ...payload, toolCall: { ...snapshot, ...(summary === undefined ? {} : { rawInputSummary: summary }) } }
+  return {
+    ...payload,
+    toolCall: {
+      ...snapshot,
+      ...(typeof snapshot.title === 'string' && { title: redactSecretText(snapshot.title) }),
+      ...(Array.isArray(snapshot.locations) && {
+        locations: snapshot.locations.map((location) => redactStoredField(location, 'path')),
+      }),
+      ...(summary === undefined ? {} : { rawInputSummary: summary }),
+    },
+    ...(Array.isArray(payload.options) && {
+      options: payload.options.map((option) => redactStoredField(option, 'name')),
+    }),
+  }
 }
 
 /** The operation fields shared by the review prompt and its audit fingerprint. */
@@ -356,6 +417,7 @@ export interface AcpPermissionDecidedAuditData {
     | 'native-question'
     | 'native-approval'
     | 'external-policy'
+    | 'unattended-delegation'
     | 'devin-ai'
     | 'opencode-ai'
   readonly presentation?: AcpPermissionPresentation
@@ -381,6 +443,15 @@ export type AcpPermissionAuditData =
     }
   | AcpPermissionCheckAuditData
   | AcpPreToolDenialAuditData
+  | {
+      readonly phase: 'elicitation-policy'
+      readonly requestId: string
+      readonly agentSessionId: string
+      readonly toolCallId: string
+      readonly toolName: string
+      /** The policy answer before the final prompt/lease delivery check. */
+      readonly decision: import('../../contract/permission-policy.ts').AcpExternalPolicyOutcome
+    }
   | AcpCodeBuddyReviewAuditData
   | AcpAiReviewAuditData
 
@@ -397,20 +468,37 @@ export type AcpCodeBuddyReviewAuditData = {
 )
 
 export type AiReviewOutcome =
-  | { readonly status: 'high' | 'not_high'; readonly reason: string }
-  | { readonly status: 'cancelled' | 'timeout' }
+  | {
+      readonly status: ApprovalReviewDecision['risk']
+      readonly reason: string
+      readonly effect?: ApprovalReviewDecision['effect']
+      /** Absent from older rows. Credential-shaped field names are redacted in audit exports. */
+      readonly taskScope?: ApprovalReviewDecision['authorization']
+      readonly alternative?: string
+    }
+  | { readonly status: 'cancelled' }
+  | { readonly status: 'timeout' }
   | { readonly status: 'error'; readonly failureCode?: ApprovalReviewFailureCode }
 
-/** All phases share the original asked record, which owns the operation summary and its hash. */
+/** The independent review uses the original wire operation, even if the approval UI changes its presentation. */
 export type AcpAiReviewAuditData = {
   readonly requestId: string
   readonly attemptId: string
   /** Older review records were produced exclusively by Devin. */
   readonly reviewAgent?: 'devin' | 'opencode'
+  /** Present from the first release supporting cross-profile review. */
+  readonly actorAgent?: 'devin' | 'opencode'
+  readonly actorProfileId?: string
+  readonly actorIdentity?: string
+  readonly reviewProfileId?: string
+  readonly reviewIdentity?: string
   readonly agentSessionId: string
   readonly toolCallId: string
   readonly model: string
   readonly policyVersion: string
+  readonly highRiskAction?: 'ask' | 'deny'
+  readonly operation?: NonNullable<AcpReviewHistoryEntry['operation']>
+  readonly detail?: AcpReviewOperationDetail
   /** Digest of the reviewed operation, including file deltas received without rawInput. */
   readonly operationHash: string
   /** Absent in the original fingerprint, which included diffs but omitted tool content text. */

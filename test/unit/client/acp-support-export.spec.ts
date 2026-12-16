@@ -83,6 +83,29 @@ function remoteOf(
 }
 
 describe('ACP content-free support export', () => {
+  it('omits the restricted recovery read and labels it unavailable', async () => {
+    const remote = remoteOf()
+    const result = await collectAcpSupportExport(
+      remote,
+      'raw-session-id',
+      'test',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'earliest',
+      false,
+    )
+    expect(remote.recoverySnapshot).not.toHaveBeenCalled()
+    expect(result.recovery.status).toBe('unavailable')
+  })
+  it('rejects a recent export if the Host did not confirm the requested range', async () => {
+    const remote = remoteOf()
+    await expect(
+      collectAcpSupportExport(remote, 'raw-session-id', 'test', undefined, undefined, undefined, undefined, 'recent'),
+    ).rejects.toMatchObject({ code: 'invalid-page' })
+    expect(remote.activityPage).not.toHaveBeenCalled()
+  })
   it('exports each public AI review outcome but never a private status, subject or diagnostic body', async () => {
     const statuses = [
       'high',
@@ -318,17 +341,44 @@ describe('ACP content-free support export', () => {
       ...recovery,
       kind: 'healthy',
       localStatus: 'storage-error',
+      waitStage: 'permission',
     }
     const remote = remoteOf({
       recoverySnapshot: vi.fn(async () => ({ ok: true as const, value: view })),
     })
     const result = await collectAcpSupportExport(remote, 'raw-session-id', '0.2.0')
     expect(result.recovery.localStatus).toBe('storage-error')
+    expect(result.recovery.waitStage).toBe('unknown')
+    const originalSeat = {}
+    const captured = await collectAcpSupportExport(
+      remote,
+      'raw-session-id',
+      '0.2.0',
+      undefined,
+      undefined,
+      undefined,
+      () => originalSeat,
+    )
+    expect(captured.recovery.waitStage).toBe('human')
+    const replaced = await collectAcpSupportExport(
+      remote,
+      'raw-session-id',
+      '0.2.0',
+      undefined,
+      undefined,
+      undefined,
+      () => ({}),
+    )
+    expect(replaced.recovery.waitStage).toBe('unknown')
     const serialized = JSON.stringify(result.recovery)
     expect(serialized).not.toContain('PRIVATE_BODY')
     expect(serialized).not.toContain('/private/secret-path')
 
-    const invalidView = { ...view, localStatus: 'PRIVATE_STATUS' } as unknown as AcpRecoveryView
+    const invalidView = {
+      ...view,
+      waitStage: 'PRIVATE_STATUS',
+      localStatus: 'PRIVATE_STATUS',
+    } as unknown as AcpRecoveryView
     const invalidRemote = remoteOf({
       recoverySnapshot: vi.fn(async () => ({ ok: true as const, value: invalidView })),
     })
@@ -473,6 +523,35 @@ describe('ACP content-free support export', () => {
       await expect(pending).rejects.toMatchObject({ code: 'session-changed' })
       await vi.runAllTimersAsync()
       expect(remote.auditTimeline).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('releases the export when a cancelled page never answers', async () => {
+    const remote = remoteOf({ auditTimeline: vi.fn(() => new Promise<never>(() => {})) })
+    const controller = new AbortController()
+    const pending = collectAcpSupportExport(remote, 'raw-session-id', 'test', undefined, undefined, controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'session-changed' })
+    expect(remote.activityPage).not.toHaveBeenCalled()
+  })
+
+  it('stops after the finite retry schedule is exhausted', async () => {
+    vi.useFakeTimers()
+    try {
+      const remote = remoteOf({
+        auditTimeline: vi.fn(async () => {
+          throw new Error('offline')
+        }),
+      })
+      const result = expect(collectAcpSupportExport(remote, 'raw-session-id', 'test')).rejects.toMatchObject({
+        code: 'unavailable',
+      })
+      await vi.runAllTimersAsync()
+      await result
+      expect(remote.auditTimeline).toHaveBeenCalledTimes(7)
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
     }

@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto'
+import { hasLocalToolHost, transferHostError } from './execution-host.ts'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { RemoteError, type Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AcpHandoffCommand, AcpHandoffView } from '../../contract/handoff.ts'
-import { sameTransferLocation } from '../../contract/handoff.ts'
+import { deliveryPrompt, sameTransferLocation } from '../../contract/handoff.ts'
 import type { AcpSidecar } from '../../persistence/sidecar.ts'
 import type { HandoffRecord } from '../../persistence/handoff.ts'
 import {
   mainAgent,
+  handoffInboxReady,
+  HandoffWorktreeChanged,
   UnlistedHandoffModel,
   checkHandoffModel,
   changedSession,
@@ -20,9 +23,12 @@ import {
   handoffSessions,
   transferLocation,
 } from './destination.ts'
-import { deliveryPrompt, handoffReceipt, ownsHandoffMessage, summaryPrompt } from './messages.ts'
+import { handoffInputBudget, handoffReceipt, ownsHandoffMessage, summaryPrompt } from './messages.ts'
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'dsh-acp/handoff-delivered'(agent: Agent, signal: AbortSignal): Promise<void>
+  }
   interface Context {
     acpHandoffs: AcpHandoffs
   }
@@ -43,9 +49,6 @@ function view(record: HandoffRecord): AcpHandoffView {
   }
 }
 
-function emptyInbox(agent: Agent) {
-  return !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
-}
 function pending(agent: Agent, id: string, part: 'summary' | 'delivery') {
   return [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find((m) => ownsHandoffMessage(m, id, part))
 }
@@ -65,6 +68,7 @@ export class AcpHandoffs extends Service {
     ctx: Context,
     private readonly store: Pick<AcpSidecar, 'readHandoff' | 'writeHandoff'>,
     private readonly profileIdentity: (provider: string) => string | null,
+    private readonly historyEnabled: () => boolean = () => true,
   ) {
     super(ctx, 'acpHandoffs')
     // A picker in another window can change the route after the user clicks Send.
@@ -75,24 +79,31 @@ export class AcpHandoffs extends Service {
         const decision = await next()
         if (decision.kind !== 'enter' || !decision.messages.some((m) => m.source.kind === 'acp-handoff'))
           return decision
-        const messages = decision.messages.filter((m) => {
-          if (m.source.kind !== 'acp-handoff') return true
+        const messages = decision.messages.flatMap<(typeof decision.messages)[number]>((m) => {
+          if (m.source.kind !== 'acp-handoff') return [m]
           const record = this.store.readHandoff(agent.id, m.source.operationId)
-          if (!record || record.automatic || this.closed || !this.sameProfiles(record)) return false
+          if (!record || record.automatic || this.closed || !this.sameProfiles(record)) return []
           if (
             m.source.launchScope &&
             !sameTransferLocation(transferLocation(ctx, agent.session, 'execution'), m.source.launchScope)
           )
-            return false
-          return m.source.part === 'summary'
-            ? record.phase === 'summarizing' &&
+            return []
+          const matches =
+            m.source.part === 'summary'
+              ? record.phase === 'summarizing' &&
                 record.sourceSessionId === agent.id &&
                 record.sourceProvider === modelSelection.provider &&
                 record.sourceModel === modelSelection.model
-            : record.phase === 'queued' &&
+              : record.phase === 'queued' &&
                 record.destinationSessionId === agent.id &&
                 record.target.provider === modelSelection.provider &&
                 record.target.model === modelSelection.model
+          if (!matches) return []
+          if (m.source.part === 'delivery' && !hasLocalToolHost(ctx, agent.session)) throw transferHostError(ctx)
+          // Settings may have changed since delivery was queued. Leave the committed transcript intact.
+          if (m.source.part === 'delivery' && record.allowHistory && !this.historyEnabled())
+            return [{ ...m, content: [{ type: 'text', text: deliveryPrompt({ ...record, allowHistory: false }) }] }]
+          return [m]
         })
         return messages.length ? { ...decision, messages } : { kind: 'reject' }
       },
@@ -112,13 +123,23 @@ export class AcpHandoffs extends Service {
     if (!registry || registry.archivedSessionIds.includes(SessionId(id))) return undefined
     const workspace = registry.list().find((row) => row.sessionIds.includes(SessionId(id)))
     const session = handoffSessions(this.ctx).get(SessionId(id))
-    const cwd = workspace?.path ?? (session && this.ctx.get('workingDirectory')?.get(session)) ?? headerCwd
-    return cwd ? { workspaceId: workspace?.id ?? null, sourceCwd: cwd } : undefined
+    const execution = (session && this.ctx.get('workingDirectory')?.get(session)) ?? headerCwd
+    if (!execution) return undefined
+    const cwd = workspace?.path ?? execution
+    return {
+      workspaceId: workspace?.id ?? null,
+      sourceCwd: cwd,
+      ...(cwd !== execution && { sourceExecutionCwd: execution }),
+    }
   }
 
   private sourceStillLocated(record: HandoffRecord, headerCwd: string | undefined) {
     const current = this.sourceLocation(record.sourceSessionId, headerCwd)
-    return current?.workspaceId === record.workspaceId && current?.sourceCwd === record.sourceCwd
+    return (
+      current?.workspaceId === record.workspaceId &&
+      current?.sourceCwd === record.sourceCwd &&
+      current?.sourceExecutionCwd === record.sourceExecutionCwd
+    )
   }
 
   async close(): Promise<void> {
@@ -177,11 +198,12 @@ export class AcpHandoffs extends Service {
         }
         if (command.kind === 'save' || command.kind === 'send') {
           if (current.phase !== 'draft') return current
+          const allowHistory = this.historyEnabled() && command.allowHistory
           if (current.revision !== command.revision) {
             if (
               command.kind === 'save' &&
               current.document === command.document &&
-              current.allowHistory === command.allowHistory &&
+              current.allowHistory === allowHistory &&
               current.instruction === command.instruction
             )
               return current
@@ -191,7 +213,7 @@ export class AcpHandoffs extends Service {
             ...current,
             document: command.document,
             instruction: command.instruction,
-            allowHistory: command.allowHistory,
+            allowHistory,
           }
           return command.kind === 'save' ? this.store.writeHandoff(edited) : this.send(edited, allowed, principal)
         }
@@ -204,7 +226,8 @@ export class AcpHandoffs extends Service {
       authorize(record.sourceSessionId)
       // An edited draft can contain private input from the destination even after it disappears.
       if (record.destinationSessionId) authorize(record.destinationSessionId)
-      return view(record)
+      const result = view(record)
+      return this.historyEnabled() ? result : { ...result, allowHistory: false, historyToolDisabled: true }
     } finally {
       if (this.requests.get(key) === operation) this.requests.delete(key)
     }
@@ -231,14 +254,17 @@ export class AcpHandoffs extends Service {
     const initialProvider = agent.session.requestHeader()?.config.provider
     const sourceIdentity = initialProvider === undefined ? null : this.profileIdentity(initialProvider)
     if (agent.status !== 'idle') throw changedSession()
-    const target = await checkHandoffModel(this.ctx, command.target)
+    let inputBudget: number | undefined
+    const target = await checkHandoffModel(this.ctx, command.target, (window) => {
+      inputBudget = handoffInputBudget(window)
+    })
     return agent.runMaintenance(async (signal) => {
       using observed = await observeHandoffSession(this.ctx, agent.id, signal)
       const source = agent.session.requestHeader()?.config
       const active = agent.model.current() ?? source
       const through = observed.events.findLast((e) => e.type === 'turn/end' && e.data.reason.kind === 'completed')?.seq
       if (
-        !emptyInbox(agent) ||
+        !handoffInboxReady(agent, true) ||
         !source ||
         !active ||
         through === undefined ||
@@ -264,6 +290,7 @@ export class AcpHandoffs extends Service {
         sourceIdentity,
         targetIdentity,
         ...location,
+        ...(location.sourceExecutionCwd && { destinationWorktree: location.sourceExecutionCwd }),
         destinationSessionId: null,
         requestedDestinationId: 'session-' + randomUUID(),
         throughSeq: through,
@@ -272,7 +299,7 @@ export class AcpHandoffs extends Service {
         document: '',
         instruction: '',
         locale: command.locale,
-        allowHistory: true,
+        allowHistory: this.historyEnabled(),
         revision: 0,
       })
       agent.followup(
@@ -286,7 +313,7 @@ export class AcpHandoffs extends Service {
             launchScope,
             ...(principal && { principal }),
           },
-          content: [{ type: 'text', text: summaryPrompt(record.locale) }],
+          content: [{ type: 'text', text: summaryPrompt(record.locale, inputBudget) }],
         }),
       )
       await handoffSessions(this.ctx).flush(agent.session)
@@ -351,13 +378,20 @@ export class AcpHandoffs extends Service {
           if (!this.sameProfiles(record) || !this.sourceStillLocated(record, observedCwd)) throw changedSession()
           if (id) authorize(id)
         },
-        record.creationAttempted === true,
-        () => {
-          record = this.store.writeHandoff({ ...record, creationAttempted: true })
+        {
+          existingOnly: record.creationAttempted === true,
+          ...(record.destinationWorktree && { destinationWorktree: record.destinationWorktree }),
+          beforeCreate: () => {
+            record = this.store.writeHandoff({ ...record, creationAttempted: true })
+          },
         },
       )
     } catch (error) {
-      if (!(error instanceof UnlistedHandoffModel)) throw error
+      const worktreeUnavailable =
+        record.destinationWorktree !== undefined &&
+        (error instanceof HandoffWorktreeChanged ||
+          (error instanceof HarnessError && error.code === 'WORKING_DIRECTORY_NOT_FOUND'))
+      if (!(error instanceof UnlistedHandoffModel) && !worktreeUnavailable) throw error
       authorize(record.sourceSessionId)
       return this.store.writeHandoff({ ...record, phase: 'interrupted', document: receipt.text })
     }
@@ -424,7 +458,15 @@ export class AcpHandoffs extends Service {
     const target = view(record).target
     if (agent.status !== 'idle') throw changedSession()
     return agent.runMaintenance(async (signal) => {
-      await checkHandoffModel(this.ctx, target)
+      let inputBudget: number | undefined
+      await checkHandoffModel(this.ctx, target, (window) => {
+        inputBudget = handoffInputBudget(window)
+      })
+      // A checkout may have disappeared while the draft was open. DSH recovers its own
+      // directory on ensure; never deliver the document to that replacement directory.
+      const directories = this.ctx.get('workingDirectory', false)
+      if (record.destinationWorktree && !directories) throw changedSession()
+      const verifiedWorktree = record.destinationWorktree && (await directories!.ensure(agent, signal))
       using origin = await observeHandoffSession(this.ctx, SessionId(record.sourceSessionId), signal)
       using observed = await observeHandoffSession(this.ctx, agent.id, signal)
       const current = agent.model.current()
@@ -432,17 +474,39 @@ export class AcpHandoffs extends Service {
       signal.throwIfAborted()
       authorize(record.sourceSessionId)
       authorize(id)
-      const launchScope = { workspaceId: record.workspaceId, cwd: record.sourceCwd }
+      if (
+        !hasLocalToolHost(this.ctx, agent.session) ||
+        !hasLocalToolHost(this.ctx, record.sourceSessionId, origin.data)
+      ) {
+        // Send may beat the editor's debounced save. Keep the exact edits
+        // in the current draft without queuing a message or granting history.
+        this.store.writeHandoff(record)
+        throw new RemoteError('session/agent-busy', transferHostError(this.ctx).message, {
+          reason: 'HANDOFF_EXECUTION_HOST',
+        })
+      }
+      if (verifiedWorktree !== record.destinationWorktree)
+        return this.store.writeHandoff({ ...record, phase: 'interrupted', allowHistory: false })
+      const launchScope = { workspaceId: record.workspaceId, cwd: record.destinationWorktree ?? record.sourceCwd }
       if (
         !this.sourceStillLocated(record, observedWorkingDirectory(origin.header, origin.events)) ||
         !sameTransferLocation(transferLocation(this.ctx, agent.session, 'execution'), launchScope) ||
-        !emptyInbox(agent) ||
+        !handoffInboxReady(agent, record.destinationWorktree !== undefined) ||
         current?.provider !== target.provider ||
         current.model !== target.model ||
         current.reasoningEffort !== target.reasoningEffort ||
         observed.events.some((e) => e.type === 'turn/start')
       )
         throw changedSession()
+      if (!this.historyEnabled()) record = { ...record, allowHistory: false }
+      const delivery = deliveryPrompt(record)
+      if (inputBudget !== undefined && Buffer.byteLength(delivery) > inputBudget) {
+        // Send can beat the editor's debounced save. Keep the exact edits durable for retry.
+        const saved = this.store.writeHandoff(record)
+        throw new RemoteError('dsh-acp/handoff-budget', 'Shorten the handoff document or the current request.', {
+          revision: saved.revision,
+        })
+      }
       // This decision is committed before the real first input. A crash between the two leaves a
       // visible interrupted operation; an unknown delivery must never be billed a second time.
       const queued = this.store.writeHandoff({ ...record, phase: 'queued' })
@@ -457,16 +521,25 @@ export class AcpHandoffs extends Service {
             launchScope,
             ...(principal && { principal }),
           },
-          content: [{ type: 'text', text: deliveryPrompt(record) }],
+          content: [{ type: 'text', text: delivery }],
         }),
       )
       await handoffSessions(this.ctx).flush(agent.session)
+      // Prepare scoped history while maintenance still holds the destination's first step.
+      if (queued.allowHistory) {
+        try {
+          await this.ctx.parallel('dsh-acp/handoff-delivered', agent, signal)
+        } catch {
+          this.ctx.logger.warn('Cannot prepare the handoff history tool for the destination.')
+        }
+      }
       return queued
     })
   }
 
-  async historyFor(destinationId: string) {
-    if (this.closed) return undefined
+  /** Verify delivery even when a restored destination currently uses another provider. */
+  async historyCandidateFor(destinationId: string) {
+    if (this.closed || !this.historyEnabled()) return undefined
     const record = this.store.readHandoff(destinationId, undefined, true)
     if (
       !record?.allowHistory ||
@@ -482,13 +555,34 @@ export class AcpHandoffs extends Service {
       using observed = await observeHandoffSession(this.ctx, agent.id)
       if (!handoffReceipt(observed.events, record.id, 'delivery').accepted) return undefined
     }
-    // Native model selection can change providers in the same DSH conversation.
-    if (agent.model.current()?.provider !== record.target.provider) return undefined
+    const { id, revision } = record
     return {
-      sourceSessionId: record.sourceSessionId,
-      sourceCwd: record.sourceCwd,
-      throughSeq: record.throughSeq,
-      ...(record.workspaceId && { workspaceId: record.workspaceId }),
+      grant: {
+        sourceSessionId: record.sourceSessionId,
+        sourceCwd: record.sourceCwd,
+        ...(record.destinationWorktree && { destinationWorktree: record.destinationWorktree }),
+        ...(record.sourceExecutionCwd && { sourceExecutionCwd: record.sourceExecutionCwd }),
+        throughSeq: record.throughSeq,
+        ...(record.workspaceId && { workspaceId: record.workspaceId }),
+      },
+      // The delivery receipt is durable. Check everything that can change before
+      // reusing it, including a revised/withdrawn grant and a replaced Agent CLI.
+      isCurrent: () => {
+        if (this.closed || !this.historyEnabled() || this.ctx.get('agents', false)?.get(agent.id) !== agent)
+          return false
+        const current = this.store.readHandoff(destinationId, undefined, true)
+        return (
+          current?.id === id &&
+          current.revision === revision &&
+          agent.model.current()?.provider === current.target.provider &&
+          this.sameProfiles(current)
+        )
+      },
     }
+  }
+
+  async historyFor(destinationId: string) {
+    const candidate = await this.historyCandidateFor(destinationId)
+    return candidate?.isCurrent() ? candidate.grant : undefined
   }
 }

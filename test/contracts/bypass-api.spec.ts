@@ -1,6 +1,6 @@
 // bypass-api.spec.ts — 「插件旁路 API」的可执行回归门。
 //
-// 浏览器业务 API 只经 Typert；唯一网络例外是会话绑定的 Teams MCP transport。
+// 浏览器业务 API 只经 Typert。Host 仅在用户主动查询时向 Devin 官方固定 HTTPS 地址读取套餐额度。
 // 其 loopback、Origin、随机能力地址、工具白名单和生命周期由 team-bridge.spec.ts 验证。
 // 官方 agy 钩子另用进程私有 Unix socket，不绑定 TCP 地址。
 // 全部浏览器宿主交互只经 typert
@@ -51,6 +51,7 @@ const HTTP_SURFACE_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ['createServer', /\bcreateServer\b/],
   ['.listen(', /\.listen\s*\(/],
   ['fetch(', /\bfetch\s*\(/],
+  ['undici import', /(?:from\s+|import\(\s*)['"]undici(?:\/[^'"]*)?['"]/],
   ['XMLHttpRequest', /\bXMLHttpRequest\b/],
   ['node:http(s)/node:net import', /from\s+['"]node:(?:https?|net)['"]/],
 ]
@@ -58,6 +59,8 @@ const HTTP_SURFACE_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
 /** 钉版的完整 Remote invocation 集合。 */
 const PINNED_REMOTE_METHODS: readonly string[] = [
   'accountUsage',
+  'activityCurrentPage',
+  'activityCurrentWindows',
   'activityDetail',
   'activityFollow',
   'activityPage',
@@ -66,6 +69,7 @@ const PINNED_REMOTE_METHODS: readonly string[] = [
   'agentSessionSnapshot',
   'approvalChildren',
   'auditTimeline',
+  'recentApprovalReviews',
   'backendOf',
   'boundSessions',
   'clearAgentPreselection',
@@ -79,19 +83,24 @@ const PINNED_REMOTE_METHODS: readonly string[] = [
   'recoverySnapshot',
   'registerNativeFork',
   'nativeForkScope',
+  'nativeForkUnsupported',
   'restoreHandoffSource',
   'retryOriginal',
   'retryModelSwitchInput',
+  'scheduleStorageCompaction',
   'selectBlankSessionModel',
   'setAgentSessionOption',
+  'setTeamInteraction',
   'setTeamMemberMode',
   'setTeamMemberModel',
+  'storageUsage',
+  'teamInteraction',
   'teamMemberModels',
   'teamMembers',
 ]
 
 describe(' 旁路 API 消除门', () => {
-  it('limits transport primitives to the MCP bridge, the private agy callbacks and the local OpenCode generation client', () => {
+  it('limits transport primitives to the MCP bridge, the private agy callbacks the local OpenCode generation client and the fixed Devin account client', () => {
     const violations: string[] = []
     for (const abs of walkTsFiles(SRC_DIR)) {
       const rel = path.relative(SRC_DIR, abs).split(path.sep).join('/')
@@ -108,6 +117,8 @@ describe(' 旁路 API 消除门', () => {
       'remote/account/antigravity.ts: createServer',
       'remote/account/antigravity.ts: .listen(',
       'remote/account/antigravity.ts: node:http(s)/node:net import',
+      'remote/account/devin.ts: fetch(',
+      'remote/account/devin.ts: undici import',
       'runtime/process/agy-hook-client.ts: node:http(s)/node:net import',
       'runtime/process/agy-hook-workspace.ts: createServer',
       'runtime/process/agy-hook-workspace.ts: .listen(',

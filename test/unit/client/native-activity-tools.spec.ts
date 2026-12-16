@@ -357,6 +357,53 @@ describe('ACP presentation normalization into native tool blocks', () => {
     expect(JSON.stringify(unknown)).not.toContain('[exit code: 0]')
   })
 
+  it.each(['/project/review.txt', 'C:\\project\\review.txt'])(
+    'shows an argument-free exec_command read as a label only for %s',
+    (path) => {
+      const detail = { toolKind: 'read', toolName: 'exec_command', locations: [{ path }] }
+      const presentation = 'Read review.txt'
+      const started = normalize(detail, { presentation, status: 'running' })
+      const completed = normalize({ ...detail, rawOutput: 'file text' }, { presentation })
+      for (const block of [started, completed]) {
+        expect(block.name).toBe('read')
+        expect(block.args.text('description')).toBe('review.txt')
+        expect(block.args.has('file_path')).toBe(false)
+        expect(block.args.has('path')).toBe(false)
+        expect(block).not.toHaveProperty('meta')
+        expect(JSON.stringify(block)).not.toContain('project')
+      }
+      expect(completed).toMatchObject({ content: [{ type: 'text', text: 'file text' }] })
+    },
+  )
+
+  it('keeps real commands, MCP tools, program calls and ambiguous locations on their original display paths', () => {
+    const detail = { toolKind: 'read', toolName: 'exec_command', locations: [{ path: '/project/review.txt' }] }
+    const render = (patch: Record<string, unknown>, presentation = 'Read review.txt') =>
+      normalize({ ...detail, ...patch }, { presentation })
+    for (const rawInput of [{ cmd: 'cat review.txt' }, { command: 'cat review.txt' }]) {
+      const shell = render({ rawInput })
+      expect(shell.name).toBe('bash')
+      expect(shell.args.text('command')).toBe('cat review.txt')
+    }
+    for (const patch of [
+      { toolKind: 'execute' },
+      { toolName: 'another_reader' },
+      { toolSource: 'other:read' },
+      { rawInput: {} },
+      { rawInput: { tool: 'exec_command', arguments: {} } },
+      { toolName: 'mcp__server__exec_command' },
+      { hostProgramCalls: { rootCallId: 'ptc', calls: [] } },
+      { locations: [] },
+      { locations: [...detail.locations, ...detail.locations] },
+      { locations: [{ path: 'relative/review.txt' }] },
+      { locations: [{ path: '/project/review.txt/' }] },
+    ])
+      expect(render(patch).name).not.toBe('read')
+    expect(render({}, 'Read other.txt').name).toBe('exec_command')
+    expect(render({ locations: [{ path: '/project/unsafe\nname' }] }, 'Read unsafe\nname').name).toBe('exec_command')
+    expect(render({ locations: [{ path: '/project/[redacted]' }] }, 'Read [redacted]').name).toBe('exec_command')
+  })
+
   it('keeps numbered read output without inventing a file total and retains complete diff sides', () => {
     const read = normalize({ toolKind: 'read', rawInput: { path: 'file.ts' }, rawOutput: '1\tconst n = 1\n2\tn++\n' })
     expect(read).toMatchObject({
@@ -390,6 +437,10 @@ describe('ACP presentation normalization into native tool blocks', () => {
     ['./src/file.ts', '/old/workspace/src/file.ts'],
     ['src\\file.ts', 'C:\\old\\workspace\\src\\file.ts'],
     ['src/file.ts', '\\\\server\\share\\src\\file.ts'],
+    ['c:/work/file.ts', 'C:\\work\\file.ts'],
+    ['C:\\work\\file.ts', 'c:/work/file.ts'],
+    ['//server/share/file.ts', '\\\\server\\share\\file.ts'],
+    ['\\\\server\\share\\file.ts', '//server/share/file.ts'],
   ])('records the operation-time location for %s without rewriting tool arguments', (file, location) => {
     const block = normalize({
       toolKind: 'read',
@@ -413,6 +464,9 @@ describe('ACP presentation normalization into native tool blocks', () => {
   })
 
   it.each([
+    { file: 'D:/old/file.ts', locations: [{ path: 'C:/old/file.ts' }] },
+    { file: 'c:/Old/file.ts', locations: [{ path: 'C:/old/file.ts' }] },
+    { file: '//other/share/file.ts', locations: [{ path: '\\\\server\\share\\file.ts' }] },
     { file: 'file.ts', locations: [{ path: '/old/file.ts' }, { path: '/other/file.ts' }] },
     { file: 'file.ts', locations: [{ path: '/old/other.ts' }] },
     { file: '/new/file.ts', locations: [{ path: '/old/file.ts' }] },

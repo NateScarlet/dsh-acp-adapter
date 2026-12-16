@@ -1,4 +1,3 @@
-import { reviewPeerStatus } from './review-peer.ts'
 import type { AcpAgentConfig } from './agent-config.ts'
 import { ACP_CONFIG_IDENTIFIER_MAX } from './config-options.ts'
 
@@ -9,16 +8,16 @@ export function isOpenCodeReviewTool(name: string | null | undefined): boolean {
   return name != null && reviewTools.has(name)
 }
 
-export function isLocalOpenCodeReviewProfile(profile: Pick<AcpAgentConfig, 'command' | 'args'>): boolean {
+export function isLocalOpenCodeReviewProfile(
+  profile: Pick<AcpAgentConfig, 'command' | 'args'>,
+  includeNpmShim = false,
+): boolean {
+  const executable = profile.command.split(/[\\/]/).at(-1)?.toLowerCase()
   return (
-    /^opencode(?:\.exe)?$/i.test(profile.command.split(/[\\/]/).at(-1) ?? '') &&
+    (executable === 'opencode' || executable === 'opencode.exe' || (includeNpmShim && executable === 'opencode.cmd')) &&
     profile.args.length === 1 &&
     profile.args[0] === 'acp'
   )
-}
-
-export function isOpenCodeReviewerAgent(info: Parameters<typeof reviewPeerStatus>[1]): boolean {
-  return reviewPeerStatus('opencode', info) === 'verified'
 }
 
 /** A model explicitly chosen from the native catalog; OpenRouter IDs may include another slash. */

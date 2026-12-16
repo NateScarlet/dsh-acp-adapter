@@ -16,14 +16,13 @@ describe('Agent compatibility boundaries', () => {
     expect(executableOverrideEnvFor(undefined)).toBeUndefined()
   })
 
-  it('discovers CodeBuddy and Qwen model-specific configuration by actual handshake identity', () => {
+  it('discovers CodeBuddy model-specific configuration by actual handshake identity', () => {
     expect(hasModelSpecificConfiguration('codebuddy-code')).toBe(true)
-    expect(hasModelSpecificConfiguration('qwen-code')).toBe(true)
     for (const name of ['codebuddy', 'CodeBuddy', 'custom', undefined])
       expect(hasModelSpecificConfiguration(name)).toBe(false)
   })
 
-  it('scopes cancellation refresh to explicit CodeBuddy and verified direct launches', () => {
+  it('requires the actual CodeBuddy peer or a verified anonymous fallback after Stop', () => {
     const profile = { command: '/opt/bin/codebuddy', args: ['--acp'] }
     const explicit = sessionCompatibilityOptions('codebuddy').refreshSessionAfterCancelledPrompt
     expect(explicit?.(undefined)).toBe(true)
@@ -36,8 +35,11 @@ describe('Agent compatibility boundaries', () => {
       { ...profile, command: 'custom-wrapper' },
       { ...profile, args: ['--acp', '--custom'] },
       { command: 'npx', args: ['-y', '@tencent-ai/codebuddy-code', '--acp'] },
-    ])
-      expect(sessionCompatibilityOptions(undefined, launch).refreshSessionAfterCancelledPrompt).toBeUndefined()
+    ]) {
+      const refresh = sessionCompatibilityOptions(undefined, launch).refreshSessionAfterCancelledPrompt
+      expect(refresh?.(undefined)).toBe(false)
+      expect(refresh?.('codebuddy-code')).toBe(true)
+    }
   })
 
   it('keeps other runtime opt-ins on their explicit bindings', () => {

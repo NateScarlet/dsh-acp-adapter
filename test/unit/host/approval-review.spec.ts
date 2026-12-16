@@ -1,10 +1,14 @@
+import type { ApprovalReviewRequest } from '../../../src/host/approval-review/backend.ts'
+import { profileLaunchIdentityHash } from '../../../src/domain/session/launch-fingerprint.ts'
+import type { AcpPermissionAuditRecord } from '../../../src/domain/policy/permissions.ts'
 import { supportsLocalApprovalReview } from '../../../src/contract/approval-review.ts'
 import { ACP_CURRENT_CONFIG_MODEL_ID, acpDeclaredModelRoute } from '../../../src/contract/model-selection.ts'
 import { ACP_PROBE_CACHE_OK_TTL_MS, acpProbeConfigKey } from '../../../src/domain/session/agent-config.ts'
-import { checkedDevinModels, type AcpProbeCacheEntry } from '../../../src/host/composition/llm-stub.ts'
+import { checkedReviewModels, type AcpProbeCacheEntry } from '../../../src/host/composition/llm-stub.ts'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { expect, it, vi } from 'vitest'
-import { ApprovalReviewScope, approvalReviewInput } from '../../../src/host/approval-review/scope.ts'
+import { ApprovalReviewScope } from '../../../src/host/approval-review/scope.ts'
+import { approvalReviewInput } from '../../../src/host/subagent/approval-intent.ts'
 import { createAcpNativePermissionHandler } from '../../../src/domain/policy/permissions.ts'
 import type { AcpPermissionReviewContext } from '../../../src/runtime/session/session-runtime.ts'
 
@@ -12,13 +16,17 @@ const profile = { name: 'Devin', command: 'devin', args: ['acp'], env: {} }
 const context: AcpPermissionReviewContext = {
   task: () => 'Fix a typo',
   toolCall: { toolCallId: 'actual', rawInput: { path: 'README.md' } },
-  agent: { name: 'affogato', title: 'Devin Agent', version: '3000.14.30821' },
+  agent: { name: 'affogato', title: 'Devin Agent', version: '3000.16.16' },
   humanOnly: false,
   current: () => true,
 }
 const cancel = { outcome: { outcome: 'cancelled' as const } }
 const worker = () => ({
-  review: vi.fn(async () => ({ risk: 'not_high' as const, reason: 'Reversible edit' })),
+  review: vi.fn(async () => ({
+    risk: 'not_high' as const,
+    authorization: 'within_scope' as const,
+    reason: 'Reversible edit',
+  })),
   dispose: vi.fn(async () => {}),
 })
 
@@ -121,7 +129,7 @@ it.skipIf(process.platform === 'win32')(
           expect(deps).toEqual({ humanReviewOnly: 'review-model-unavailable' })
           return cancel
         },
-        checkedDevinModels(profile, snapshot),
+        checkedReviewModels('devin', profile, snapshot),
       )
       expect(spawn).not.toHaveBeenCalled()
       for (const inconclusive of [
@@ -130,10 +138,10 @@ it.skipIf(process.platform === 'win32')(
         { ...snapshot, at: Date.now() - ACP_PROBE_CACHE_OK_TTL_MS },
         { ...snapshot, result: { ...snapshot.result, agentInfo: null } },
       ])
-        expect(checkedDevinModels(profile, inconclusive)).toBeUndefined()
+        expect(checkedReviewModels('devin', profile, inconclusive)).toBeUndefined()
       for (const catalog of [
         undefined,
-        checkedDevinModels(profile, { ...snapshot, result: { ...snapshot.result, models: [named] } }),
+        checkedReviewModels('devin', profile, { ...snapshot, result: { ...snapshot.result, models: [named] } }),
       ]) {
         await scope.handle(
           profile,
@@ -171,7 +179,14 @@ it('sends only fully represented current user or delegated inputs to the reviewe
       text('user', 'Local changes only'),
       text('agent-message', 'Fix typo'),
     ]),
-  ).toBe('Local changes only\n\nDelegated message: Fix typo')
+  ).toBe(
+    JSON.stringify({
+      currentInputs: [
+        { role: 'user', text: 'Local changes only' },
+        { role: 'reference', text: 'Fix typo' },
+      ],
+    }),
+  )
   expect(approvalReviewTask([text('runtime-context', 'background data')])).toBeUndefined()
   expect(
     approvalReviewTask([
@@ -221,33 +236,81 @@ it('routes to manual approval before any model call on an unverified execution p
   }
 })
 
-it('keeps the native human card on Windows even with a saved opt-in, valid handshake, model and request', async () => {
-  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!
-  const spawn = vi.fn(worker)
-  const scope = new ApprovalReviewScope('devin', spawn, vi.fn())
-  try {
-    Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' })
-    scope.configure(profile, 'swe-2-high')
-    await scope.handle(profile, context, 'en', new AbortController().signal, async (deps) => {
-      expect(deps).toEqual({ humanReviewOnly: 'review-unavailable' })
-      return cancel
-    })
-    expect(spawn).not.toHaveBeenCalled()
-  } finally {
-    Object.defineProperty(process, 'platform', descriptor)
-    await scope.close()
-  }
-})
+it.each(['devin', 'opencode'] as const)(
+  'keeps the original %s refusal on Windows after a saved reviewer opt-in',
+  async (source) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+    const actor = reviewProfiles[source]
+    const spawn = vi.fn(worker)
+    const scope = new ApprovalReviewScope(actor.id, spawn, vi.fn())
+    const asked = vi.fn()
+    const owner = {}
+    try {
+      if (process.platform !== 'win32') Object.defineProperty(process, 'platform', { ...original, value: 'win32' })
+      scope.configure(actor.profile, actor.model)
+      const request = {
+        ...context,
+        agent: actor.peer,
+        verifiedActorCwd: process.cwd(),
+        toolCall: {
+          toolCallId: 'requested-read',
+          name: 'read',
+          kind: 'read' as const,
+          rawInput: { path: 'README.md' },
+        },
+      }
+      const reply = await scope.handle(
+        actor.profile,
+        request,
+        'en',
+        new AbortController().signal,
+        async (settings, signal) => {
+          expect(settings).toEqual({ humanReviewOnly: 'review-unavailable' })
+          return createAcpNativePermissionHandler({
+            ...settings,
+            ...(source === 'devin' ? { permissionProfile: 'devin' as const } : {}),
+            getAgent: () => owner,
+            permissionQuestions: {
+              ask: async ({ questions }) => {
+                const [question] = questions
+                expect(question!.options!.map((option) => option.label)).toEqual(['Allow once', 'Reject once'])
+                asked()
+                return { answers: [{ id: question!.id, selected: ['Reject once'] }] }
+              },
+            },
+          })(
+            {
+              sessionId: 'original',
+              toolCall: request.toolCall,
+              options: [
+                { optionId: 'agent-allow-once', kind: 'allow_once', name: 'Allow once' },
+                { optionId: 'agent-refuse-once', kind: 'reject_once', name: 'Reject once' },
+              ],
+            },
+            signal,
+          )
+        },
+      )
+      expect(asked).toHaveBeenCalledOnce()
+      expect(reply.outcome).toEqual({ outcome: 'selected', optionId: 'agent-refuse-once' })
+      expect(spawn).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(process, 'platform', original)
+      await scope.close()
+    }
+  },
+)
 
-it.skipIf(process.platform === 'win32')(
-  'revokes an in-flight permission when settings change, and drains its audit on shutdown',
-  async () => {
+it.skipIf(process.platform === 'win32').each(['model', 'disposition'])(
+  'revokes an in-flight permission when its %s changes, and drains its audit on shutdown',
+  async (setting) => {
     const first = worker()
     const scope = new ApprovalReviewScope('devin', () => first, vi.fn())
     const admitted = Promise.withResolvers<void>()
     const audit = Promise.withResolvers<void>()
     scope.configure(profile, 'swe-2-high')
     const operation = scope.handle(profile, context, 'zh-CN', new AbortController().signal, async (deps, signal) => {
+      expect(deps.riskReviewer!.highRiskAction).toBe('ask')
       await deps.riskReviewer!.review(deps.riskReviewer!.toolCall!, signal)
       expect(first.review).toHaveBeenCalledWith(
         expect.objectContaining({ task: 'Fix a typo', toolCall: context.toolCall, locale: 'zh-CN' }),
@@ -258,7 +321,8 @@ it.skipIf(process.platform === 'win32')(
       return cancel
     })
     await admitted.promise
-    scope.configure(profile, 'another-model')
+    if (setting === 'model') scope.configure(profile, 'another-model')
+    else scope.configure(profile, 'swe-2-high', undefined, 'deny')
     expect(first.dispose).toHaveBeenCalledOnce()
     const closed = vi.fn()
     const drain = scope.close().then(closed)
@@ -280,9 +344,9 @@ it.skipIf(process.platform === 'win32')(
     const signal = new AbortController().signal
     const request = {
       ...context,
-      agent: { name: 'OpenCode', version: '2.3.2' },
+      agent: { name: 'OpenCode', version: '2.4.5' },
       toolCall: { ...context.toolCall, name: 'read' },
-      verifiedActorCwd: '/tmp/work',
+      verifiedActorCwd: process.cwd(),
       sessionModel: 'private/fast',
     }
     try {
@@ -291,7 +355,7 @@ it.skipIf(process.platform === 'win32')(
         { ...request, verifiedActorCwd: undefined },
         { ...request, sessionModel: '' },
         { ...request, sessionModel: 'unqualified' },
-        { ...request, agent: { name: 'OpenCode', version: '2.3.1' } },
+        { ...request, agent: { name: 'Unrecognized', version: request.agent.version } },
         { ...request, toolCall: { ...request.toolCall, name: 'question' } },
         { ...request, humanOnly: true },
       ]) {
@@ -316,3 +380,136 @@ it.skipIf(process.platform === 'win32')(
     }
   },
 )
+
+const reviewProfiles = {
+  devin: { id: 'devin', profile, peer: context.agent, model: 'swe-2-high' },
+  opencode: {
+    id: 'open-work',
+    profile: { name: 'OpenCode', command: 'opencode', args: ['acp'], env: {} },
+    peer: { name: 'OpenCode', version: '2.3.2' },
+    model: 'open/test',
+  },
+}
+
+it.skipIf(process.platform === 'win32').each([
+  ['devin', 'devin'],
+  ['opencode', 'opencode'],
+  ['devin', 'opencode'],
+  ['opencode', 'devin'],
+] as const)('preserves the %s actor and uses only the selected %s reviewer account', async (source, destination) => {
+  const actor = reviewProfiles[source],
+    target = reviewProfiles[destination]
+  const actorProfile = { ...actor.profile, env: { MOCK_ACCOUNT: 'actor' } }
+  const reviewProfile = { ...target.profile, env: { MOCK_ACCOUNT: 'selected' } }
+  const verifyOrigin = vi.fn(async (_profile: { env: Record<string, string> }, _cwd: string) => {})
+  const review = vi.fn(async (request: ApprovalReviewRequest) => {
+    await request.beforeInference!()
+    request.inference?.requestAttempt()
+    return { risk: 'not_high' as const, authorization: 'within_scope' as const, reason: 'Ordinary local read' }
+  })
+  const spawn = vi.fn(() => ({ dispose: vi.fn(async () => {}), review }))
+  const scope = new ApprovalReviewScope(actor.id, spawn, vi.fn(), true, verifyOrigin)
+  const checked = vi.fn(() => [{ id: target.model }])
+  const selection = {
+    profileId: target.id,
+    identity: profileLaunchIdentityHash(target.id, reviewProfile),
+    profile: reviewProfile,
+    model: target.model,
+    checkedModels: checked,
+  }
+  const owner = {}
+  try {
+    scope.configure(actorProfile, target.model, selection)
+    expect(scope.reviewerUnavailable).toBe(false)
+    const call = { toolCallId: 'actual', name: 'read', kind: 'read' as const, rawInput: { path: 'README.md' } }
+    const request = { ...context, agent: actor.peer, toolCall: call, verifiedActorCwd: '/verified/actor' }
+    const records: AcpPermissionAuditRecord[] = []
+    const dispatch = vi.fn<(requestId: string | undefined) => void>()
+    const ask = vi.fn(async () => ({ answers: [{ id: 'permission', selected: ['Reject'] }] }))
+    const reply = (optionId: string) =>
+      scope.handle(
+        actorProfile,
+        request,
+        'en',
+        new AbortController().signal,
+        (settings, signal) =>
+          createAcpNativePermissionHandler({
+            ...settings,
+            ...(source === 'devin' ? { permissionProfile: 'devin' as const } : {}),
+            getAgent: () => owner,
+            audit: {
+              append: async (row) => {
+                records.push(row)
+              },
+            },
+            permissionQuestions: { ask },
+          })(
+            {
+              sessionId: 'acting-acp-session',
+              toolCall: call,
+              options: [
+                { kind: 'allow_once', optionId, name: 'Only this time' },
+                { kind: 'reject_once', optionId: 'reject', name: 'Reject' },
+              ],
+            },
+            signal,
+          ),
+        undefined,
+        (_signal, requestId, reviewer) => {
+          expect(reviewer).toBe(destination)
+          return { finish: vi.fn(), inference: { requestAttempt: () => dispatch(requestId), usage: vi.fn() } }
+        },
+      )
+    expect((await reply('original-once')).outcome).toEqual({ outcome: 'selected', optionId: 'original-once' })
+    expect(spawn).toHaveBeenCalledWith(destination)
+    expect(review).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ profile: reviewProfile, model: target.model }),
+    )
+    expect(verifyOrigin).toHaveBeenCalledTimes(source === 'opencode' ? 2 : 0)
+    if (source === 'opencode')
+      expect(verifyOrigin.mock.calls.every(([p, cwd]) => p === actorProfile && cwd === '/verified/actor')).toBe(true)
+    expect(records.map((record) => record.data.phase)).toEqual([
+      'asked',
+      'ai-review-started',
+      'ai-review-result',
+      'decided',
+    ])
+    expect(records[1]?.data).toMatchObject({
+      actorAgent: source,
+      actorProfileId: actor.id,
+      reviewAgent: destination,
+      reviewProfileId: target.id,
+      model: target.model,
+      agentSessionId: 'acting-acp-session',
+      actorIdentity: profileLaunchIdentityHash(actor.id, actorProfile),
+      reviewIdentity: selection.identity,
+    })
+    expect(records[3]?.data).toMatchObject({ decisionVia: destination + '-ai', optionId: 'original-once' })
+    const asked = records.find((r) => r.data.phase === 'asked')?.data
+    expect(asked?.phase).toBe('asked')
+    if (asked?.phase === 'asked') {
+      expect(dispatch.mock.calls).toEqual([[asked.requestId]])
+      expect(records[3]?.data).toMatchObject({ requestId: asked.requestId })
+    }
+    expect(ask).not.toHaveBeenCalled()
+    if (source === 'devin') {
+      await reply('plan_bypass')
+      expect(ask).toHaveBeenCalledOnce()
+      expect(review).toHaveBeenCalledTimes(1)
+    }
+    scope.configure(actorProfile, target.model, {
+      ...selection,
+      profile: { ...reviewProfile, env: { MOCK_ACCOUNT: 'replacement' } },
+    })
+    expect(scope.enabled).toBe(true)
+    expect(scope.reviewerUnavailable).toBe(true)
+    await reply('original-once')
+    expect(review).toHaveBeenCalledTimes(1)
+    scope.configure(actorProfile, target.model, { ...selection, profile: undefined })
+    expect(scope.reviewerUnavailable).toBe(true)
+    await reply('original-once')
+    expect(review).toHaveBeenCalledTimes(1)
+  } finally {
+    await scope.close()
+  }
+})

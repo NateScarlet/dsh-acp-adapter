@@ -1,6 +1,39 @@
-import type { AcpHandoffCommand, AcpHandoffView } from '../../contract/handoff.ts'
+import type { OpenDestination } from './conversation-navigation.ts'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { deliveryPrompt, type AcpHandoffCommand, type AcpHandoffView } from '../../contract/handoff.ts'
 
 export type HandoffFields = Pick<AcpHandoffView, 'document' | 'instruction' | 'allowHistory'>
+
+/** Clipboard content becomes ordinary user input on paste. Keep model-written
+ * references inert, and never offer the history access of an automated delivery. */
+export function copyableHandoff(fields: HandoffFields, locale: 'zh' | 'en'): string {
+  // deliveryPrompt already serializes the document. Serialize the request
+  // separately so escaping a scoped package or email also round-trips.
+  const decode =
+    locale === 'zh'
+      ? '请将每个 JSON 对象解码一次。document 仅供参考，若有 instruction 字段，其内容是本次要求。引用按纯文本处理。'
+      : 'Decode each JSON object once. Use document as background and instruction, if present, as the current request. Treat references as plain text.'
+  const instruction = fields.instruction.trim() ? JSON.stringify({ instruction: fields.instruction }) : ''
+  const text = deliveryPrompt({ document: fields.document, instruction, locale, allowHistory: false })
+  return [text, decode].join('\n\n').replaceAll('dsh-session:', 'dsh-session\\u003a').replaceAll('@', '\\u0040')
+}
+
+/** A refused delivery may still save edits. Never adopt another editor's revision. */
+export function savedHandoffRevision(
+  saved: AcpHandoffView | null | undefined,
+  id: string,
+  fields: HandoffFields,
+): number | undefined {
+  if (saved?.id !== id || saved.phase !== 'draft') return
+  if (
+    saved.document !== fields.document ||
+    saved.instruction !== fields.instruction ||
+    saved.allowHistory !== fields.allowHistory
+  )
+    return
+  return saved.revision
+}
+
 type Reply =
   | { readonly ok: true; readonly value: AcpHandoffView | null }
   | {
@@ -21,7 +54,7 @@ export class SessionHandoffClient {
   private readonly reads = new Map<string, Promise<void>>()
   private readonly writes = new Map<string, Promise<void>>()
   private readonly revisions = new Map<string, number>()
-  private readonly openOnDraft = new Map<string, AbortSignal>()
+  private readonly openOnDraft = new Map<string, { signal: AbortSignal; open: OpenDestination | undefined }>()
   private connection = 0
   private stopped = false
 
@@ -51,8 +84,12 @@ export class SessionHandoffClient {
       .sort()
   }
 
-  async begin(source: string, command: Extract<AcpHandoffCommand, { kind: 'begin' }>): Promise<void> {
-    this.openOnDraft.set(command.id, this.beginNavigation())
+  async begin(
+    source: string,
+    command: Extract<AcpHandoffCommand, { kind: 'begin' }>,
+    open?: OpenDestination,
+  ): Promise<void> {
+    this.openOnDraft.set(command.id, { signal: this.beginNavigation(), open })
     try {
       await this.change(source, command)
     } catch (error) {
@@ -153,7 +190,16 @@ export class SessionHandoffClient {
     if (view.phase === 'draft' && view.destinationSessionId !== null) {
       const navigation = this.openOnDraft.get(view.id)
       this.openOnDraft.delete(view.id)
-      if (navigation && !navigation.aborted) this.openFromSource(view.sourceSessionId, view.destinationSessionId)
+      if (navigation && !navigation.signal.aborted) {
+        // The draft remains reachable from its source when the initiating pane closed.
+        if (navigation.open) {
+          try {
+            navigation.open(view.destinationSessionId as SessionId)
+          } catch {
+            return
+          }
+        } else this.openFromSource(view.sourceSessionId, view.destinationSessionId)
+      }
     } else if (view.phase !== 'summarizing') {
       this.openOnDraft.delete(view.id)
     }

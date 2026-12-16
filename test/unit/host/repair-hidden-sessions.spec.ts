@@ -1,0 +1,291 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, type SessionHeader } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionProjectionCache from '@deepseek-ai/dsh-session-projection-cache'
+import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
+import SessionStore, { Session, appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import Storage from '@deepseek-ai/dsh-storage'
+import * as storageDomain from '@deepseek-ai/dsh-storage-domain'
+import * as storageJson from '@deepseek-ai/dsh-storage-json'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { firstTurnOptionsRecord } from '../../../src/domain/session/first-turn-options.ts'
+import { repairHiddenAcpSessions } from '../../../src/host/composition/repair-hidden-sessions.ts'
+import { AcpSessionFacts } from '../../../src/host/composition/session-facts.ts'
+
+class HistoryQuery extends SessionQueryEngine {
+  override async searchSessions(): Promise<never> {
+    throw new Error('Unexpected search')
+  }
+  override async searchEvents(): Promise<never> {
+    throw new Error('Unexpected search')
+  }
+}
+
+const roots: string[] = []
+const contexts: Context[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
+})
+
+async function mount(root: string, compression: JsonlPersistence.JsonlCompression = 'none') {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(Storage)
+  await ctx.plugin(storageJson, { root })
+  await ctx.plugin(storageDomain, { backend: 'json' })
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions'), compression })
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(HistoryQuery)
+  await ctx.plugin(AcpSessionFacts)
+  await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+  return ctx
+}
+
+function metadata(ctx: Context, header: SessionHeader) {
+  return ctx.sessionProjections.getProjectionsFromCache(header, ['sessionListMetadata'])
+}
+
+const id = SessionId('acp-history')
+type Scenario = 'complete' | 'interrupted' | 'foreign' | 'empty' | 'inherited' | 'visible'
+
+async function storeHistory(ctx: Context, root: string, id: SessionId, scenario: Scenario) {
+  const data = await ctx.sessionData.create(id, { cwd: root })
+  const session = Session.fromData(data, { mode: 'create' })
+  try {
+    await data.flush()
+    await ctx.sessionProjectionCache.write(session)
+    session.append('turn/start', { turn: 1 })
+    session.append(
+      'user/message',
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: scenario === 'empty' ? '   ' : 'Continue' }],
+      }),
+      { surfaceOp: 'append' },
+    )
+    if (scenario !== 'foreign')
+      appendPluginRecord(session, firstTurnOptionsRecord, {
+        provider: 'acp-demo',
+        generation: 'g1',
+        choices: [],
+        consumed: true,
+      })
+    if (scenario !== 'interrupted') session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await data.flush()
+    if (scenario === 'visible') await ctx.sessionProjectionCache.write(session)
+    return session
+  } finally {
+    await data.close()
+  }
+}
+
+async function history(scenario: Scenario = 'complete', compression: JsonlPersistence.JsonlCompression = 'none') {
+  const root = await mkdtemp(join(tmpdir(), 'acp-repair-'))
+  roots.push(root)
+  const ctx = await mount(root, compression)
+  const session = await storeHistory(ctx, root, id, scenario)
+  const record = (await ctx.sessionPersistence.stat(id))!
+  const file = record.location!.path
+  const archivedSessionIds: SessionId[] = []
+  const bound = [id]
+  const listed = async () => ({
+    items: (await ctx.sessionQuery.listSessions()).map(({ header }) => ({
+      sessionId: header.id,
+      blank: metadata(ctx, header)?.values.sessionListMetadata?.blank ?? false,
+    })),
+  })
+  const list = vi.fn(listed)
+  ctx.provide('workspaceRegistry', { archivedSessionIds } as never)
+  ctx.provide('sessionController', { list } as never)
+  const added = vi.fn()
+  ctx.on('api-session/added', added)
+  const run = (signal = new AbortController().signal) =>
+    repairHiddenAcpSessions(
+      ctx,
+      { listBindings: async () => bound.map((dshSessionId) => ({ dshSessionId, binding: {} as never })) },
+      signal,
+    )
+  const write = vi.spyOn(ctx.sessionProjectionCache, 'write')
+  const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+  return { root, ctx, session, record, file, archivedSessionIds, bound, list, listed, added, run, write, warn }
+}
+
+describe('recovering historical ACP sessions hidden by an old blank checkpoint', () => {
+  it.each([
+    ['complete', 'none'],
+    ['interrupted', 'none'],
+    ['complete', 'zstd'],
+    ['interrupted', 'zstd'],
+  ] as const)(
+    'restores a %s conversation (%s) across a cache restart without changing the JSONL or projecting synthetic events',
+    async (scenario, compression) => {
+      const h = await history(scenario, compression)
+      const before = await readFile(h.file)
+      expect(metadata(h.ctx, h.session.header)?.values.sessionListMetadata?.blank).toBe(true)
+      const opened = await h.ctx.sessionData.open(id, { mode: 'read' })
+      expect(opened.persistedEventCount).toBe(h.session.seq)
+      expect(opened.seq).toBe(h.session.seq + (scenario === 'interrupted' ? 1 : 0))
+      await h.run()
+      expect(h.warn).not.toHaveBeenCalled()
+      expect(h.write).toHaveBeenCalledOnce()
+      expect(h.added.mock.calls).toEqual([[{ sessionId: id, blank: false }]])
+      const physical = h.write.mock.calls[0]![0]
+      expect(physical.readonlyView().seq).toBe(h.session.seq)
+      expect(await physical.readEvents()).toEqual(await h.session.readEvents())
+      expect(physical.deriveMessages()).toEqual(h.session.deriveMessages())
+      expect(() => physical.append('turn/start', { turn: 2 })).toThrow(/read-only/)
+      await h.ctx.fiber.dispose()
+      const cold = await mount(h.root, compression)
+      expect(metadata(cold, h.session.header)).toMatchObject({
+        meta: { sessionListMetadata: { seq: h.session.seq - 1 } },
+        values: { sessionListMetadata: { blank: false } },
+      })
+      expect(cold.sessionProjectionCache.checkpointRowsForHeader(h.session.header)?.acpExecution).toMatchObject({
+        seq: h.session.seq - 1,
+        val: { turnOpen: scenario === 'interrupted' },
+      })
+      expect(await readFile(h.file)).toEqual(before)
+      expect(await cold.sessionPersistence.stat(id)).toEqual(h.record)
+    },
+  )
+
+  it.each([false, true])(
+    'holds the lease until cache writes settle, including on disposal (cancelled=%s)',
+    async (cancelled) => {
+      const h = await history()
+      const abort = new AbortController()
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      h.write.mockImplementationOnce(async (session) => {
+        entered.resolve()
+        await release.promise
+        await SessionProjectionCache.prototype.write.call(h.ctx.sessionProjectionCache, session)
+      })
+      const running = h.run(abort.signal)
+      await entered.promise
+      if (cancelled) abort.abort()
+      try {
+        await expect(h.ctx.sessionPersistence.open(id, 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+        expect(h.added).not.toHaveBeenCalled()
+      } finally {
+        release.resolve()
+        await running
+      }
+      expect(h.warn).not.toHaveBeenCalled()
+      expect(h.added).toHaveBeenCalledTimes(cancelled ? 0 : 1)
+      await (await h.ctx.sessionPersistence.open(id, 'write')).close()
+    },
+  )
+
+  it('continues to the next summary after an announcement listener fails and excludes unrelated history', async () => {
+    const h = await history()
+    const other = SessionId('second-history')
+    await storeHistory(h.ctx, h.root, other, 'complete')
+    await storeHistory(h.ctx, h.root, SessionId('another-agent'), 'visible')
+    h.bound.push(other)
+    h.added.mockImplementationOnce(() => {
+      throw new Error('listener unavailable')
+    })
+    await h.run()
+    expect(h.added.mock.calls.map(([summary]) => summary.sessionId).sort()).toEqual([id, other])
+    expect(h.warn).toHaveBeenCalledOnce()
+  })
+
+  it.each(['disabled', 'archived'])(
+    'does not publish a stale row when %s as the final list resolves',
+    async (change) => {
+      const h = await history()
+      const abort = new AbortController()
+      h.list.mockImplementationOnce(async () => {
+        const rows = await h.listed()
+        if (change === 'disabled') abort.abort()
+        else h.archivedSessionIds.push(id)
+        return rows
+      })
+      await h.run(abort.signal)
+      expect(h.list).toHaveBeenCalledOnce()
+      expect(h.added).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['unbound', 'visible', 'active', 'archived', 'old-format', 'foreign-jsonl'] as const)(
+    'does not open a %s record',
+    async (reason) => {
+      const h = await history(reason === 'visible' ? 'visible' : 'complete')
+      const open = vi.spyOn(h.ctx.sessionPersistence, 'open')
+      if (reason === 'unbound') h.bound.length = 0
+      if (reason === 'active') vi.spyOn(h.ctx.sessions, 'get').mockReturnValue(h.session)
+      if (reason === 'archived') h.archivedSessionIds.push(id)
+      if (reason === 'old-format')
+        vi.spyOn(h.ctx.sessionPersistence, 'stat').mockResolvedValue({
+          ...h.record,
+          formatStatus: 'migration-required',
+        })
+      if (reason === 'foreign-jsonl') {
+        const other = new Context()
+        contexts.push(other)
+        other.provide('sessionPersistence', { stat: vi.fn(async () => h.record), open } as never)
+        other.provide('workspaceRegistry', { archivedSessionIds: [] } as never)
+        other.provide('sessionProjections', h.ctx.sessionProjections)
+        other.provide('sessionProjectionCache', h.ctx.sessionProjectionCache)
+        await repairHiddenAcpSessions(
+          other,
+          { listBindings: async () => [{ dshSessionId: id, binding: {} as never }] },
+          new AbortController().signal,
+        )
+      } else await h.run()
+      expect(open).not.toHaveBeenCalled()
+      expect(h.list).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['foreign', 'empty', 'inherited', 'changed', 'busy', 'failed', 'stopped', 'stale', 'still-blank'] as const)(
+    'skips unsafe or unconfirmed updates (%s)',
+    async (reason) => {
+      const h = await history(reason === 'foreign' || reason === 'empty' ? reason : 'complete')
+      const abort = new AbortController()
+      const before = await readFile(h.file)
+      if (reason === 'inherited') {
+        const data = await h.ctx.sessionData.open(id, { mode: 'read' })
+        vi.spyOn(data, 'inheritedEventCount', 'get').mockReturnValue(SessionLogOffset(data.seq))
+        vi.spyOn(h.ctx.sessionData, 'open').mockResolvedValue(data)
+      }
+      if (reason === 'changed')
+        vi.spyOn(h.ctx.sessionPersistence, 'stat')
+          .mockResolvedValueOnce(h.record)
+          .mockResolvedValue({ ...h.record, revision: 'new' as never })
+      const lease = reason === 'busy' ? await h.ctx.sessionPersistence.open(id, 'write') : undefined
+      if (reason === 'failed') h.write.mockRejectedValueOnce(new Error('disk full'))
+      if (reason === 'stopped') abort.abort()
+      if (reason === 'stale' || reason === 'still-blank') {
+        const snapshot = h.ctx.sessionProjections.getProjections(h.session, ['sessionListMetadata'])
+        vi.spyOn(h.ctx.sessionProjections, 'getProjections').mockReturnValue({
+          ...snapshot,
+          ...(reason === 'stale'
+            ? { meta: { sessionListMetadata: { ...snapshot.meta.sessionListMetadata!, error: true } } }
+            : { values: { sessionListMetadata: { blank: true, lastPromptAt: null } } }),
+        })
+      }
+      try {
+        await h.run(abort.signal)
+      } finally {
+        await lease?.close()
+      }
+      expect(h.write).toHaveBeenCalledTimes(reason === 'failed' ? 1 : 0)
+      expect(h.added).not.toHaveBeenCalled()
+      expect(await readFile(h.file)).toEqual(before)
+      await (await h.ctx.sessionPersistence.open(id, 'write')).close()
+    },
+  )
+})

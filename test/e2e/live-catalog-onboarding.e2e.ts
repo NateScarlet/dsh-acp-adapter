@@ -1,3 +1,4 @@
+import { configuredDevinTestModel } from '../../scripts/devin-test-model.ts'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -5,24 +6,31 @@ import { expect, it, vi } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import type { AcpRemoteService } from '../../src/remote/service.ts'
 import { launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
-import { prepareLiveDevinEnvironment } from './live-devin-environment.ts'
+import { prepareLiveDevinEnvironment, verifyDesktopDevinTestModel } from './live-devin-environment.ts'
 import { openAcpPluginDetail } from './plugin-panel.helpers.ts'
 import { required } from './required.ts'
 import { launchAdapterWorld } from './scaffold.ts'
 
 const cases = [
-  { agent: 'antigravity', id: 'antigravity-acp', label: 'Google Antigravity', model: 'gemini-3.8-flash' },
+  {
+    agent: 'antigravity',
+    id: 'antigravity-acp',
+    label: 'Google Antigravity',
+    model: process.env.DSH_E2E_LIVE_ANTIGRAVITY_MODEL,
+  },
   { agent: 'codebuddy', id: 'codebuddy-code', label: 'Codebuddy Code', model: 'hy4flash-free' },
-  { agent: 'devin', id: 'devin', label: 'Devin', model: 'swe-2-high' },
+  { agent: 'devin', id: 'devin', label: 'Devin', model: undefined },
 ] as const
 const selected = process.env.DSH_E2E_LIVE_CATALOG
 if (selected !== undefined && !cases.some(({ agent }) => agent === selected))
   throw new Error('DSH_E2E_LIVE_CATALOG must select antigravity, codebuddy or devin')
 
-for (const { agent, id, label, model } of cases) {
+for (const { agent, id, label, model: presetModel } of cases) {
   it.skipIf(selected !== agent)(
     `adds ${label} from the catalog and completes a real first turn`,
     async () => {
+      const model = agent === 'devin' ? configuredDevinTestModel() : presetModel
+      if (!model) throw new Error('Select an authorized catalog model with DSH_E2E_LIVE_ANTIGRAVITY_MODEL')
       const host = await launchAdapterWorld()
       let browser: TestBrowser | undefined
       let environment: Awaited<ReturnType<typeof prepareLiveDevinEnvironment>> | undefined
@@ -50,11 +58,21 @@ for (const { agent, id, label, model } of cases) {
         await capture('add')
         await detail.getByRole('button', { name: 'Save', exact: true }).click()
         const row = detail.locator(`[data-dsh-acp-agent="${id}"]`)
-        await row.getByText('Check passed', { exact: true }).waitFor({ timeout: 90_000 })
+        await row.getByText('Connection check passed', { exact: true }).waitFor({ timeout: 90_000 })
         await capture('ready')
 
         const provider = `acp-${id}`
-        expect((await host.ctx.llm.listModels(provider)).some((entry) => entry.id === model)).toBe(true)
+        const models = await host.ctx.llm.listModels(provider)
+        if (agent === 'devin') {
+          const remote = host.ctx.get('dshAcp') as AcpRemoteService
+          const { command } = required(
+            (await remote.health({ agentId: id })).providers.find((entry) => entry.id === id),
+          )
+          await verifyDesktopDevinTestModel(host, models, model, {
+            command,
+            env: required(environment).env,
+          })
+        } else expect(models.some((entry) => entry.id === model)).toBe(true)
         await host.ctx.agentDefaultModel.saveSelection({
           provider,
           model,
@@ -71,13 +89,19 @@ for (const { agent, id, label, model } of cases) {
           }
           return next()
         })
+        const preselect = agent === 'codebuddy' && process.env.DSH_E2E_LIVE_CODEBUDDY_PRESELECT === '1'
+        if (preselect) {
+          await host.ctx.settings.update('dsh-acp-adapter', { legacyAcpPreset: true })
+          await expect
+            .poll(async () => (await host.ctx.agentPresets.list()).map(({ id }) => id))
+            .toContain('acp-adapter')
+        }
         await page.reload()
         await connectFreshWorkspace(page, host.workspaceCwd)
-        const preselect = agent === 'codebuddy' && process.env.DSH_E2E_LIVE_CODEBUDDY_PRESELECT === '1'
         if (preselect) {
           await page.getByRole('button', { name: 'Standard mode', exact: true }).click()
           await page.getByRole('menuitem', { name: /^ACP\b/ }).click()
-          const selector = page.locator('[data-acp-permission-replacement] button').first()
+          const selector = page.locator('[data-acp-agent-menu-trigger]').first()
           await selector.click()
           await page.getByRole('menuitem', { name: /^Accept Edits\b/ }).click()
           await expect.poll(() => selector.innerText()).toBe('Accept Edits')

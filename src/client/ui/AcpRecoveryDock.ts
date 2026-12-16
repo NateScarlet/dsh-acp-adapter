@@ -1,14 +1,16 @@
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store'
+import type { AuditTarget } from './audit-view-visibility.ts'
+import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
 import {
   Button,
   DisclosureRow,
   focusWithoutRing,
   IconWarningTriangleOutlineRegular,
-  Modal,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { ScopedModal } from './ScopedModal.ts'
 import type { AcpRecoveryView, AcpRemoteLike } from '../data/acp-remote.ts'
 import { recoveringRecoveryStream } from '../data/recovery-stream.ts'
 import { includesRoute, type UseRouteOwnership } from '../data/managed-routes.ts'
@@ -21,13 +23,17 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/clie
 import { resolveCrossBackendLocation } from '../data/cross-backend-controller.ts'
 import { acpModelSelection, isAcpAgentManagedModel } from '../../contract/model-selection.ts'
 import { ManagedModelRecovery } from './ManagedModelRecovery.ts'
+import { acpDirectoryForkMessage } from '../../contract/fork-messages.ts'
 
 type RecoveryDockProps = PropsRuntime<'conversation.input.dock'> &
   PropsLocale<'acpActivity'> & {
+    readonly publishDelivery?: (view: AcpRecoveryView) => () => void
     readonly remote: AcpRemoteLike
     readonly streamFactory: RemoteStreamFactory
     readonly createNewSession: ReturnType<typeof independentSessionNavigation>
     readonly useRouteOwnership: UseRouteOwnership
+    readonly useAuditTarget: SnapshotSelectorHook<AuditTarget | null>
+    readonly openAudit: (owner: AuditTarget) => void
     readonly sessionAccessSource: SessionAccessSource
   }
 
@@ -51,14 +57,29 @@ export function projectionIsAcp(value: unknown, ownsRoute: OwnsAcpRoute): boolea
   return ownsRoute(providerOf(record.lastUsed)) || ownsRoute(providerOf(record.next))
 }
 
-function reconnectsOnNextMessage(recovery: AcpRecoveryView): boolean {
-  return recovery.kind === 'outcome-unknown' && recovery.cause === 'transport-disconnected'
+function continuationNotice(recovery: AcpRecoveryView): AcpLocaleKey | undefined {
+  if (recovery.kind !== 'outcome-unknown') return
+  if (
+    recovery.lastUserAction === 'retry-original' &&
+    (recovery.cause === 'transport-disconnected' || recovery.cause === 'dispatch-unconfirmed')
+  )
+    return 'recoveryReconnected'
+  if (recovery.cause === 'transport-disconnected') return 'recoveryContinueOnSend'
 }
 
 export function recoveryText(t: Translate, recovery: AcpRecoveryView): string {
-  if (reconnectsOnNextMessage(recovery)) return t('recoveryContinueOnSend')
+  const notice = continuationNotice(recovery)
+  if (notice) return t(notice)
+  if (recovery.kind === 'reconciliation-required' && recovery.cause === 'profile-changed')
+    return t('recoveryLaunchChanged')
   if (recovery.kind === 'reconciliation-required' && recovery.cause === 'capability-missing')
     return t('recoveryUnsupported')
+  if (recovery.kind === 'reconciliation-required' && recovery.cause === 'cwd-changed' && recovery.acpSessionId) {
+    const unsupported = ['en', 'zh'].some(
+      (locale) => recovery.detail === acpDirectoryForkMessage(locale, 'restoreDirectory', true),
+    )
+    return t(unsupported ? 'recoveryDirectoryForkUnsupported' : 'recoveryDirectoryChanged')
+  }
   const key: Record<AcpRecoveryView['kind'], AcpLocaleKey> = {
     healthy: 'recoveryGeneric',
     'reconnect-required': 'recoveryReconnectRequired',
@@ -97,6 +118,52 @@ export function publishRecoveryActionResult(
   return true
 }
 
+function recoveryDiagnostics(t: Translate, detail: string): ReactNode {
+  return h('pre', { className: css.raw, tabIndex: 0, role: 'region', 'aria-label': t('recoveryDiagnostics') }, detail)
+}
+
+/** Read the dock's already authorized stream. Opening a message never submits or retries it. */
+export function DeliveryStatusAction({
+  sessionId,
+  messageId,
+  useDelivery,
+  useAccess,
+  t,
+}: PropsRuntime<'conversation.chat.user-actions'> &
+  PropsLocale<'acpActivity'> & {
+    messageId: string
+    useDelivery: <S>(select: (view: AcpRecoveryView | null) => S) => S
+  }): ReactNode {
+  const allowed = useAccess('dshAcp/recoveryFollow')
+  const view = useDelivery((value) =>
+    allowed && value?.dshSessionId === sessionId && value.interruptedMessageId === messageId ? value : null,
+  )
+  const [opened, setOpened] = useState<AcpRecoveryView | null>(null)
+  if (!view) return null
+  return h(
+    'span',
+    null,
+    h(Button, { variant: 'ghost', size: 'sm', onClick: () => setOpened(view) }, t('deliveryStatus')),
+    h(
+      ScopedModal,
+      {
+        open: opened === view,
+        onClose: () => setOpened(null),
+        title: t('deliveryStatus'),
+        closeLabel: t('recoveryClose'),
+        description: recoveryText(t, view),
+      },
+      view.detail &&
+        h(
+          'details',
+          { className: css.diagnostics },
+          h('summary', null, t('recoveryDiagnostics')),
+          recoveryDiagnostics(t, view.detail),
+        ),
+    ),
+  )
+}
+
 export function AcpRecoveryDock({
   sessionId,
   useSession,
@@ -111,13 +178,17 @@ export function AcpRecoveryDock({
   streamFactory,
   createNewSession,
   useRouteOwnership,
+  useAuditTarget,
+  openAudit,
   sessionAccessSource,
+  publishDelivery,
 }: RecoveryDockProps): ReactNode {
   const reconnectAllowed = useAccess('dshAcp/retryOriginal')
   const rebindAllowed = useAccess('dshAcp/rebindRecoveryBlank')
   const modelWritable = useAccess('dshAcp/setAgentSessionOption')
   const modelSelectable = useAccess('session/selectModel')
   const running = useSession((state) => state.running)
+  const auditTarget = useAuditTarget((owner) => (owner?.sessionId === sessionId ? owner : null))
   const workspaces = useWorkspaces((snapshot) => snapshot.items)
   const cwd = useSessions((snapshot) => snapshot.byId[sessionId]?.cwd)
   const destination = resolveCrossBackendLocation(sessionId, workspaces, cwd)
@@ -141,6 +212,10 @@ export function AcpRecoveryDock({
   // Model/reasoning updates within one provider do not discard the open recovery choice.
   const projectionProviderKey = `${providerOf(projectionRecord?.lastUsed) ?? ''}|${providerOf(projectionRecord?.next) ?? ''}`
   const [recovery, setRecovery] = useState<AcpRecoveryView | null>(null)
+  useEffect(() => {
+    if (ownership && recovery?.interruptedMessageId && recovery.dshSessionId === sessionId)
+      return publishDelivery?.(recovery)
+  }, [ownership, publishDelivery, recovery, sessionId])
   const [open, setOpen] = useState(false)
   const [busyAction, setBusyAction] = useState<RecoveryAction | null>(null)
   const [actionError, setActionError] = useState<{ action: RecoveryAction; detail: string } | null>(null)
@@ -221,6 +296,9 @@ export function AcpRecoveryDock({
     (ownership === 'historical' && (unavailable || reconnecting))
   )
     return null
+  const troubleshooting =
+    auditTarget &&
+    h(Button, { variant: 'ghost', size: 'sm', onClick: () => openAudit(auditTarget) }, t('auditShortcut'))
   if (unavailable)
     return h(
       'div',
@@ -239,6 +317,7 @@ export function AcpRecoveryDock({
           },
           t('activity.detailRetry'),
         ),
+        troubleshooting,
       ),
     )
   if (reconnecting)
@@ -250,6 +329,7 @@ export function AcpRecoveryDock({
         { className: css.surface },
         h('span', { className: css.summaryIcon, 'aria-hidden': true }, h(IconWarningTriangleOutlineRegular)),
         h('span', { className: css.summaryText }, t('recoveryReconnecting')),
+        troubleshooting,
       ),
     )
   if (recovery === null) {
@@ -277,12 +357,18 @@ export function AcpRecoveryDock({
       : null
   }
 
-  const notice = reconnectsOnNextMessage(recovery) ? t('recoveryContinueOnSend') : localSettlementText(t, recovery)
+  const nextMessage = continuationNotice(recovery)
+  const notice = nextMessage ? t(nextMessage) : localSettlementText(t, recovery)
   if (notice !== null) {
     return h(
       'div',
       { className: css.dock, role: 'status' },
-      h('div', { className: `${css.surface} ${css.localStatus}` }, notice),
+      h(
+        'div',
+        { className: `${css.surface} ${css.localStatus}` },
+        h('span', null, notice),
+        nextMessage === 'recoveryContinueOnSend' || recovery.localStatus === 'storage-error' ? troubleshooting : null,
+      ),
     )
   }
 
@@ -308,7 +394,7 @@ export function AcpRecoveryDock({
       publishRecoveryActionResult(result.value, isCurrent, (snapshot) => {
         setUnavailable(false)
         setRecovery(visibleRecovery(snapshot))
-        if (snapshot.kind === 'healthy') setOpen(false)
+        if (snapshot.kind === 'healthy' || continuationNotice(snapshot)) setOpen(false)
       })
     } catch (error) {
       if (isCurrent())
@@ -368,10 +454,11 @@ export function AcpRecoveryDock({
           },
           t('recoveryDetails'),
         ),
+        troubleshooting,
       ),
     ),
     confirmRebind
-      ? h(Modal, {
+      ? h(ScopedModal, {
           open,
           title: t('recoveryRebindConfirmTitle'),
           description: t('recoveryRebindConfirmDescription'),
@@ -413,7 +500,7 @@ export function AcpRecoveryDock({
           ),
         })
       : h(
-          Modal,
+          ScopedModal,
           {
             open,
             onClose: () => {
@@ -421,7 +508,7 @@ export function AcpRecoveryDock({
               setDiagnosticsOpen(false)
             },
             title: t('recoveryTitle'),
-            ...(actionFailure === null ? { description: reason } : {}),
+            description: reason,
             closeLabel: t('recoveryClose'),
             backdropBlur: false,
             ...(css.dialog === undefined ? {} : { className: css.dialog }),
@@ -458,7 +545,7 @@ export function AcpRecoveryDock({
                 expandable: detail !== '',
                 onToggle: () => setDiagnosticsOpen((value) => !value),
               },
-              detail === '' ? null : h('pre', { className: css.raw }, detail),
+              detail === '' ? null : recoveryDiagnostics(t, detail),
             ),
           ),
         ),

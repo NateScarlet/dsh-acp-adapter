@@ -1,3 +1,4 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { fileURLToPath } from 'node:url'
 import { AcpSessionRuntime } from '../../../src/runtime/session/session-runtime.ts'
 import { ApprovalReviewScope } from '../../../src/host/approval-review/scope.ts'
@@ -12,13 +13,14 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolsService, { defineTool, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { AgentToolRegistry, type ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest } from '@deepseek-ai/dsh-ptc-runtime'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -43,7 +45,7 @@ class BindingProbeRuntime extends PtcRuntime {
     const functions = request.bindings[0]!.functions
     this.visible.push(Object.keys(functions))
     const value = functions.conditional === undefined ? 'not admitted' : await functions.conditional({})
-    return { logs: [], value }
+    return { output: [], value }
   }
 }
 
@@ -72,20 +74,24 @@ async function fixture(mode: 'native' | 'ptc' = 'native') {
   cleanups.push(() => ctx.fiber.dispose())
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   const toolsFiber = await ctx.plugin(ToolsService)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop)
   ctx.provide('workingDirectory', { ensure: async () => process.cwd() } as never)
   if (mode === 'ptc') await ctx.plugin(BindingProbeRuntime)
-  ctx.tools.setExecutor(mode === 'native' ? new NativeToolExecutor(ctx) : new PtcExecutor(ctx))
+  const removeRoot =
+    mode === 'native'
+      ? ctx.tools.setRoot(new NativeToolRegistry())
+      : new PtcToolRegistry(ctx, { name: 'run_code' }).mountRoot()
   const readAdmission = installStepToolAdmissions(ctx)
   const key = createDshToolBridgeKey(readAdmission)
-  const predicate = vi.fn(() => enabled)
+  const registry = new AgentToolRegistry()
+  ctx.tools.include(registry)
   const execute = vi.fn(async () => 'ran')
-  let enabled = true
-  const unregister = ctx.tools.register(
+  registry.register(
     defineTool({
       name: 'conditional',
       description: 'Conditional fixture tool.',
@@ -93,10 +99,8 @@ async function fixture(mode: 'native' | 'ptc' = 'native') {
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       execute,
     }),
-    { when: predicate },
   )
-  const absent = vi.fn(() => false)
-  ctx.tools.register(
+  registry.register(
     defineTool({
       name: 'never',
       description: 'Never admitted.',
@@ -106,11 +110,11 @@ async function fixture(mode: 'native' | 'ptc' = 'native') {
         throw new Error('unadmitted tool executed')
       },
     }),
-    { when: absent },
   )
   const adapter = new BridgeAdapter()
   ctx.llm.registerAdapter(['bridge-step'], adapter)
   const agent = await ctx.agentLoop.create(SessionId(`step-${mode}`), { provider: 'bridge-step', model: 'fixture' })
+  registry.set(agent, ['conditional'])
   const connect = async (options: GenerateOptions, wireProfile?: string) => {
     const lease = await createDshToolBridge(
       ctx,
@@ -137,6 +141,7 @@ async function fixture(mode: 'native' | 'ptc' = 'native') {
   return {
     ctx,
     toolsFiber,
+    removeRoot,
     agent,
     adapter,
     connect,
@@ -144,11 +149,8 @@ async function fixture(mode: 'native' | 'ptc' = 'native') {
     readAdmission,
     key,
     execute,
-    predicate,
-    absent,
-    unregister,
     disable: () => {
-      enabled = false
+      registry.set(agent, [])
     },
   }
 }
@@ -174,7 +176,11 @@ describe('Host admission reaches the MCP executor', () => {
       const input = { task: () => task }
       const review = vi.fn(async (request: ApprovalReviewRequest) => {
         expect(reviewPrompt(request.task, request.toolCall, 'en')).toContain('DEMO-1')
-        return { risk: 'not_high' as const, reason: 'Read a single ticket title.' }
+        return {
+          risk: 'not_high' as const,
+          authorization: 'within_scope' as const,
+          reason: 'Read a single ticket title.',
+        }
       })
       const profile = { name: 'Devin', command: 'devin', args: ['acp'], env: {} }
       const scope = new ApprovalReviewScope('devin', () => ({ review, dispose: async () => {} }), vi.fn())
@@ -230,8 +236,8 @@ describe('Host admission reaches the MCP executor', () => {
       expect(inspect).toHaveBeenCalledWith(
         expect.objectContaining({
           reason: 'approval-required',
-          identitySource: 'devin-title',
-          toolName: 'ticket_title',
+          identitySource: 'devin-meta',
+          verifiedToolName: 'ticket_title',
         }),
         expect.anything(),
       )
@@ -266,14 +272,14 @@ describe('Host admission reaches the MCP executor', () => {
     'borrows the exact %s step admission without repeating conditions or restarting a stable directory',
     async (mode) => {
       const f = await fixture(mode)
-      const prepared: ResolvedToolSet[] = []
+      const prepared: ToolStep[] = []
       f.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-        if (context.toolSet !== undefined) prepared.push(context.toolSet)
+        if (context.toolStep !== undefined) prepared.push(context.toolStep)
         return next()
       })
-      const executedSets: Array<ResolvedToolSet | undefined> = []
+      const executedSets: Array<ToolStep | undefined> = []
       f.ctx.on('tools/pre-execute', async (exec, next) => {
-        executedSets.push(exec.toolSet)
+        executedSets.push(exec.toolStep)
         return next()
       })
       let connection: Awaited<ReturnType<typeof f.connect>> | undefined
@@ -283,7 +289,7 @@ describe('Host admission reaches the MCP executor', () => {
         calls++
         const admission = f.readAdmission(f.agent)!
         expect(admission.isActive()).toBe(true)
-        expect(admission.toolSet).toBe(prepared.at(-1))
+        expect(admission.toolStep).toBe(prepared.at(-1))
         if (connection === undefined) {
           connection = await f.connect(options)
           directoryKey = f.key(f.ctx, f.agent.id, options.tools)
@@ -323,13 +329,71 @@ describe('Host admission reaches the MCP executor', () => {
       f.disable()
       await f.send()
       expect(calls).toBe(2)
-      expect(f.predicate).toHaveBeenCalledTimes(2)
-      expect(f.absent).toHaveBeenCalledTimes(2)
       expect(f.execute).toHaveBeenCalledOnce()
       expect(executedSets.every((set) => prepared.includes(set!))).toBe(true)
       if (mode === 'ptc') expect((f.ctx.ptcRuntime as BindingProbeRuntime).visible).toEqual([['conditional'], []])
     },
   )
+
+  it('withdraws the old run_code entry and admits its replacement only in the next Host step', async () => {
+    const f = await fixture('ptc')
+    let oldKey: unknown
+    let calls = 0
+    f.adapter.run = async (options) => {
+      const key = f.key(f.ctx, f.agent.id, options.tools)
+      const { client, lease } = await f.connect(options)
+      lease.beginPrompt(options.signal!)
+      if (calls++ === 0) {
+        oldKey = key
+        f.removeRoot()
+        expect(f.key(f.ctx, f.agent.id, options.tools)).toBeUndefined()
+        new PtcToolRegistry(f.ctx, { name: 'run_code' }).mountRoot()
+        expect(f.key(f.ctx, f.agent.id, options.tools)).toBeUndefined()
+        expect((await client.listTools()).tools).toEqual([])
+        expect(
+          (await client.callTool({ name: 'run_code', arguments: { code: 'inspect(1)', description: 'Check' } }))
+            .isError,
+        ).toBe(true)
+      } else {
+        expect(key).toBeDefined()
+        expect(key).not.toBe(oldKey)
+        expect(
+          (await client.callTool({ name: 'run_code', arguments: { code: 'inspect(1)', description: 'Check' } }))
+            .isError,
+        ).not.toBe(true)
+      }
+      lease.endPrompt({ stopReason: 'end_turn' })
+      await lease.drainPrompt?.()
+    }
+    await f.send()
+    await f.send()
+    expect(f.execute).toHaveBeenCalledOnce()
+  })
+
+  it('lets an accepted program settle on its original root after unloading PTC', async () => {
+    const f = await fixture('ptc')
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    f.execute.mockImplementationOnce(async () => {
+      entered.resolve()
+      await release.promise
+      return 'settled'
+    })
+    f.adapter.run = async (options) => {
+      const { client, lease } = await f.connect(options)
+      lease.beginPrompt(options.signal!)
+      const accepted = client.callTool({ name: 'run_code', arguments: { code: 'inspect(1)', description: 'Check' } })
+      await entered.promise
+      f.removeRoot()
+      await Promise.resolve()
+      release.resolve()
+      expect((await accepted).isError).not.toBe(true)
+      expect((await client.listTools()).tools).toEqual([])
+      lease.endPrompt({ stopReason: 'end_turn' })
+      await lease.drainPrompt?.()
+    }
+    await f.send()
+  })
 
   it('drains accepted native work before closing its capability', async () => {
     const f = await fixture()
@@ -368,9 +432,9 @@ describe('Host admission reaches the MCP executor', () => {
     const remotePrompt = new AbortController()
     let connection: Awaited<ReturnType<typeof f.connect>> | undefined
     let priorPermission: Parameters<NonNullable<AcpMcpLease['inspectPermission']>>[0] | undefined
-    const sets: Array<ResolvedToolSet | undefined> = []
+    const sets: Array<ToolStep | undefined> = []
     f.ctx.on('tools/pre-execute', async (exec, next) => {
-      sets.push(exec.toolSet)
+      sets.push(exec.toolStep)
       return next()
     })
     let segments = 0

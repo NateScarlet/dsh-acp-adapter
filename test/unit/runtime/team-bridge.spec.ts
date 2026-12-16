@@ -1,3 +1,8 @@
+import { liveProjectionSnapshot } from '../../support/projections.ts'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { detachedSession, restoreDetachedSession } from '../../support/session.ts'
+import { devinPermissionIdentity, isDevinMcpRequest } from '../../../src/agents/devin.ts'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHmac } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -9,18 +14,25 @@ import ToolRuntime, {
   TOOL_ABORTED_BEFORE_DISPATCH,
   ToolBatchExecutionError,
 } from '@deepseek-ai/dsh-tools'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
-import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
+import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { fakeToolBatch } from '../../fixtures/tool-batch-testing.ts'
 import { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { PtcRunRequest, PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  buildSessionHeader,
+  checkSessionLog,
+  type SessionEvent,
+  type Session,
+  SessionId,
+  SessionLogOffset,
+} from '@deepseek-ai/dsh-session'
 import type { RequestPermissionRequest, CreateElicitationRequest } from '@agentclientprotocol/sdk'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { hostProgramCalls } from '../../../src/host/tools/program-call-receipts.ts'
 import { ToolExecutionScheduler } from '../../../src/host/tools/tool-execution-scheduler.ts'
 import { createDshToolBridge, createDshToolBridgeKey } from '../../../src/host/tools/bridge.ts'
 import { createAcpNativePermissionHandler } from '../../../src/domain/policy/permissions.ts'
@@ -39,8 +51,14 @@ class BridgeFakePtcRuntime extends PtcRuntime {
   resolve(request: PtcRunRequest) {
     return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 }
   }
-  run(_request: PtcRunRequest): Promise<PtcRunResult> {
-    return Promise.resolve({ logs: [] })
+  async run(request: PtcRunRequest): Promise<PtcRunResult> {
+    if (request.program === 'failed read') await request.bindings[0]!.functions.file_read!({ path: '/missing' })
+    if (request.program === 'two reads') {
+      const read = request.bindings[0]!.functions.file_read!
+      await read({ path: '/first' })
+      await read({ path: '/second' })
+    }
+    return { output: [] }
   }
 }
 
@@ -49,7 +67,7 @@ function withInitiator<T>(_agent: unknown, operation: () => T): T {
 }
 
 function createFeedbackSession(source: unknown = { kind: 'user' }): Session {
-  const session = Session.create(SessionId('lead'))
+  const session = detachedSession(SessionId('lead'))
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append(
@@ -66,13 +84,14 @@ function restoreFeedbackSession(
   header: Session['header'] = source.header,
   eventState: 'detached' | 'shared-frozen' = 'shared-frozen',
 ): Session {
-  return Session.fromRestore(
-    SessionId('lead'),
-    events as Parameters<typeof Session.fromRestore>[1],
+  const log = checkSessionLog(
+    header.id,
     header,
+    events as readonly SessionEvent[],
     source.inheritedEventCount,
     eventState,
   )
+  return restoreDetachedSession(log)
 }
 
 afterEach(async () => {
@@ -143,6 +162,16 @@ it('records actual MCP-to-Host execution correlation and isolates a throwing tra
   diagnosticRemovers.push(remove)
   const fixture = await setup(undefined, [], true, 'teammate', false, undefined, diagnosticTrace)
   fixture.lease.beginPrompt(new AbortController().signal)
+  const { tools } = fixture
+  expect(events.filter((event) => event.type === 'mcp/tools/list')).toEqual([
+    {
+      type: 'mcp/tools/list',
+      sessionId: expect.stringMatching(/^h:/),
+      leaseId: expect.stringMatching(/^h:/),
+      toolCount: tools.length,
+      catalogBytes: Buffer.byteLength(JSON.stringify(tools)),
+    },
+  ])
   const result = await fixture.client.callTool({
     name: 'send_message',
     arguments: { agent: 'lead', message: 'private test body' },
@@ -235,7 +264,7 @@ function createBridgeFixture(
       }
   if (withSession && role === 'teammate') {
     const original = session as Session
-    session = Session.create(original.id, original.snapshotEvents(), {
+    session = detachedSession(original.id, original.snapshotEvents(), {
       ...original.header,
       origin: 'subagent',
       parentSession: SessionId('team-root'),
@@ -293,9 +322,11 @@ function createBridgeFixture(
       namesOf: (value: unknown) => ({ self: value === rootAgent ? 'lead' : 'worker' }),
     },
     sessionProjections: {
-      snapshot: () => ({
-        values: { subagent: { seq: 0, mode: 'continuable' }, acpExecution: { externalSubagent: false } },
-      }),
+      getProjections: () =>
+        liveProjectionSnapshot({
+          subagent: { seq: 0, mode: 'continuable' },
+          acpExecution: { externalSubagent: false },
+        }),
     },
     agentTeams: { isEnabled: () => true },
     agents: {
@@ -303,11 +334,9 @@ function createBridgeFixture(
       withInitiator,
     },
     tools: {
-      schemas: (scope: unknown) =>
+      getAll: (scope: unknown) =>
         scope === agent ? [...definitions.values()].filter((definition) => !hidden.has(definition.name)) : [],
       get: (name: string, scope: unknown) => (scope === agent && !hidden.has(name) ? definitions.get(name) : undefined),
-      executable: (name: string, scope: unknown) =>
-        scope === agent && !hidden.has(name) ? definitions.get(name) : undefined,
       execute: fakeToolBatch(execute),
     },
   }
@@ -402,13 +431,17 @@ async function rawMcp(server: { url: string }, message: Record<string, unknown>,
   })
 }
 
+const livePermissionAgent = { id: 'live-agent' }
+
 describe('session-owned native Teams MCP bridge', () => {
   it.each(['subagent', 'send_message'] as const)(
     'keeps verified %s approval facts readable and its complete task in request details',
     async (tool) => {
       const seed = createFeedbackSession()
       const session = restoreFeedbackSession(seed, seed.snapshotEvents(), { ...seed.header, cwd: '/workspace/shared' })
-      const { lease, permission } = await setup('devin', [], true, 'lead', true, session)
+      const { lease, permission, services } = await setup('devin', [], true, 'lead', true, session)
+      const cwd = { current: '/worktrees/feature' }
+      services.workingDirectory = { get: () => cwd.current }
       lease.beginPrompt(new AbortController().signal)
       const task = 'Inspect the parser and report every edge case.\n'.repeat(80)
       const rawInput =
@@ -420,6 +453,7 @@ describe('session-owned native Teams MCP bridge', () => {
               context: 'fresh',
               model: 'explicit-model',
               unknown_scope: { write: ['/private/target'] },
+              cwd: '/unrecognized-argument',
             }
           : { agent: 'lead', message: task, unknown_scope: { write: ['/private/target'] } }
       const request = {
@@ -435,7 +469,7 @@ describe('session-owned native Teams MCP bridge', () => {
         const question = questions[0]!
         return { answers: [{ id: question.id, selected: [question.options![1]!.label] }] }
       })
-      const handler = createAcpNativePermissionHandler({ getAgent: () => ({}), userQuestions: { ask } })
+      const handler = createAcpNativePermissionHandler({ getAgent: () => livePermissionAgent, userQuestions: { ask } })
       expect(await handler({ ...request, toolCall: lease.presentTool!(request.toolCall) })).toEqual({
         outcome: { outcome: 'selected', optionId: 'session' },
       })
@@ -448,7 +482,20 @@ describe('session-owned native Teams MCP bridge', () => {
       if (tool === 'subagent') {
         expect(question.question).not.toContain('Context: fresh')
         expect(question.question).toContain('Model: explicit-model')
-        expect(question.question).toContain('Shared workspace: /workspace/shared')
+        expect(question.question).toContain('Shared workspace: /worktrees/feature')
+        expect(question.question).not.toContain('/workspace/shared')
+        expect(question.question).toContain('/unrecognized-argument')
+        expect(question.question).not.toContain('Directory: /unrecognized-argument')
+        cwd.current = '/workspace/shared'
+        const chinese = createAcpNativePermissionHandler({
+          getAgent: () => livePermissionAgent,
+          locale: 'zh',
+          userQuestions: { ask },
+        })
+        await chinese({ ...request, toolCall: lease.presentTool!(request.toolCall) })
+        const returned = ask.mock.calls.at(-1)![0].questions[0]!
+        expect(returned.question).toContain('共享工作目录: /workspace/shared')
+        expect(returned.question).not.toContain('/worktrees/feature')
       }
       expect(question.detail).toContain(JSON.stringify(task).slice(1, -1))
       expect(question.options!.map(({ label }) => label)).toEqual(request.options.map(({ name }) => name))
@@ -483,7 +530,7 @@ describe('session-owned native Teams MCP bridge', () => {
       const ask = vi.fn(async ({ questions }: Parameters<AcpNativeUserQuestionService['ask']>[0]) => ({
         answers: [{ id: questions[0]!.id, selected: [questions[0]!.options![0]!.label] }],
       }))
-      const handler = createAcpNativePermissionHandler({ getAgent: () => ({}), userQuestions: { ask } })
+      const handler = createAcpNativePermissionHandler({ getAgent: () => livePermissionAgent, userQuestions: { ask } })
       await handler({ ...f.permission(), toolCall: f.lease.presentTool!(call) })
       const question = ask.mock.calls[0]![0].questions[0]!
       expect(question.question).toContain(original.rawInput.prompt)
@@ -493,9 +540,11 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('keeps real ToolRuntime exclusive calls behind pending calls and ahead of later parallel calls', async () => {
     const dsh = new CordisContext()
+    await dsh.plugin(MemorySessionDataService)
+    await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
     const runtimeFiber = await dsh.plugin(ToolRuntime)
-    dsh.tools.setExecutor(new NativeToolExecutor(dsh))
+    dsh.tools.setRoot(new NativeToolRegistry())
     cleanup.push(async () => {
       await runtimeFiber.dispose()
       await systemPromptFiber.dispose()
@@ -641,7 +690,7 @@ describe('session-owned native Teams MCP bridge', () => {
     newPrompt.abort()
     lease.endPrompt()
     expect(
-      new ToolExecutionPipeline(dsh).executionMode({
+      new ToolExecutionPipeline(dsh, dsh.tools).executionMode({
         callId: 'mode-check' as never,
         name: 'work',
         arguments: { phase: 'exclusive' },
@@ -653,9 +702,11 @@ describe('session-owned native Teams MCP bridge', () => {
 
   it('reports terminal evidence only after real successful concludesTurn execution', async () => {
     const dsh = new CordisContext()
+    await dsh.plugin(MemorySessionDataService)
+    await dsh.plugin(SessionProjectionRegistry)
     const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
     const runtimeFiber = await dsh.plugin(ToolRuntime)
-    dsh.tools.setExecutor(new NativeToolExecutor(dsh))
+    dsh.tools.setRoot(new NativeToolRegistry())
     cleanup.push(async () => {
       await runtimeFiber.dispose()
       await systemPromptFiber.dispose()
@@ -1741,7 +1792,7 @@ describe('session-owned native Teams MCP bridge', () => {
     hidden.add('present')
     expect(await createDshToolBridge(ctx, 'lead', {})).toBeUndefined()
     expect(definitions.has('present')).toBe(true)
-    expect((services.tools as { schemas(scope?: unknown): unknown[] }).schemas()).toEqual([])
+    expect((services.tools as { getAll(scope?: unknown): unknown[] }).getAll()).toEqual([])
   })
   it('leaves a same-name custom spawn tool unchanged outside a native Team', async () => {
     const { client, lease, tools, execute } = await setup(undefined, ['subagent'], false)
@@ -1778,10 +1829,13 @@ describe('session-owned native Teams MCP bridge', () => {
     'uses official assembled %s schemas as the bridge directory and preserves ToolRuntime execution limits',
     async (mode) => {
       const dsh = new CordisContext()
+      await dsh.plugin(MemorySessionDataService)
+      await dsh.plugin(SessionProjectionRegistry)
       const systemPromptFiber = await dsh.plugin(SystemPrompt, {})
       const ptcFiber = mode === 'native' ? undefined : await dsh.plugin(BridgeFakePtcRuntime)
       const runtimeFiber = await dsh.plugin(ToolRuntime)
-      dsh.tools.setExecutor(mode === 'native' ? new NativeToolExecutor(dsh) : new PtcExecutor(dsh))
+      if (mode === 'native') dsh.tools.setRoot(new NativeToolRegistry())
+      else new PtcToolRegistry(dsh, { name: 'run_code' }).mountRoot()
       dsh.provide('workingDirectory', { ensure: async () => process.cwd() } as never)
       cleanup.push(async () => {
         await runtimeFiber.dispose()
@@ -1796,8 +1850,9 @@ describe('session-owned native Teams MCP bridge', () => {
           description: 'Read a file.',
           parameters: { path: { type: 'string', required: true } },
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-          execute: () => {
+          execute: ({ path }) => {
             executions += 1
+            if (path === '/missing') throw new Error('Missing test file')
             return Promise.resolve('read')
           },
         }),
@@ -1805,7 +1860,12 @@ describe('session-owned native Teams MCP bridge', () => {
       const agent = {
         id: 'assembled-agent',
         inbox: { nextStep: [] },
-        session: { header: { cwd: process.cwd() }, append: vi.fn() },
+        ctx: dsh,
+        session: detachedSession(
+          SessionId('assembled-agent'),
+          undefined,
+          buildSessionHeader(SessionId('assembled-agent'), { cwd: process.cwd() }),
+        ),
         steer: vi.fn(),
       }
       const assembly = await dsh.systemPrompt.assemble({ scope: agent as never })
@@ -1821,12 +1881,21 @@ describe('session-owned native Teams MCP bridge', () => {
           return dsh.get(name as never)
         },
       } as unknown as Context
+      const admission = {
+        agent: agent as never,
+        toolStep: ToolStep.capture(runtime, agent as never),
+        signal: new AbortController().signal,
+        turn: 1,
+        step: 1,
+        isActive: () => true,
+      }
       const lease = (await createDshToolBridge(
         bridgeCtx,
         agent.id,
         { mcpCapabilities: { http: true } },
         undefined,
         assembly.tools,
+        () => admission,
       ))!
       cleanup.push(() => lease.close())
       const server = lease.servers[0]!
@@ -1837,19 +1906,18 @@ describe('session-owned native Teams MCP bridge', () => {
       const listed = (await client.listTools()).tools.map((schema) => schema.name).sort()
       expect(listed).toEqual([...expected].sort())
       const instructions = client.getInstructions() ?? ''
-      expect(instructions).toContain('Tools and skills discovered in DSH context')
-      expect(instructions).toContain("do not route them through the Agent's native skill invocation")
-      expect(lease.instructions).toContain('Tools and skills discovered in DSH context')
-      expect(lease.instructions).toContain("do not route them through the Agent's native skill invocation")
+      expect(instructions).toContain('listed names and schemas for DSH tools and skills')
+      expect(instructions).toContain('Never invoke DSH skills through native skill tools')
+      expect(lease.instructions).toContain('listed names and schemas for DSH tools and skills')
+      expect(lease.instructions).toContain('Never invoke DSH skills through native skill tools')
       if (mode === 'native') {
-        expect(instructions).toContain('No DSH skill-loading entry point is listed')
-        expect(lease.instructions).toContain('No DSH skill-loading entry point is listed')
+        expect(instructions).toContain('this connection has no skill loader')
+        expect(lease.instructions).toContain('this connection has no skill loader')
       } else {
-        expect(instructions).toContain(`call it inside "${RUN_CODE_NAME}"`)
-        expect(instructions).toContain('host-provided SDK instructions')
-        expect(instructions).toContain('do not invent a direct skill tool')
-        expect(lease.instructions).toContain(`call it inside "${RUN_CODE_NAME}"`)
-        expect(lease.instructions).toContain('host-provided SDK instructions')
+        expect(instructions).toContain(`through "${RUN_CODE_NAME}"`)
+        expect(instructions).toContain('only if declared in the host SDK')
+        expect(lease.instructions).toContain(`through "${RUN_CODE_NAME}"`)
+        expect(lease.instructions).toContain('only if declared in the host SDK')
       }
       lease.beginPrompt(new AbortController().signal)
       const result = await runtime.execute({
@@ -1867,6 +1935,58 @@ describe('session-owned native Teams MCP bridge', () => {
       if (mode === 'ptc') {
         expect(result.results[0]?.result.isError).toBe(true)
         expect(executions).toBe(0)
+        const firstLog = Promise.withResolvers<void>()
+        let logCount = 0
+        dsh.on('tools/ptc-dispatch-log', async (_dispatch, next) => {
+          if (++logCount === 1) await firstLog.promise
+          return next()
+        })
+        const pending = client.callTool({
+          name: RUN_CODE_NAME,
+          arguments: { code: 'two reads', description: 'Read two test files' },
+        })
+        try {
+          await vi.waitFor(() =>
+            expect(agent.session.snapshotEvents().some((e) => e.type === 'tool/ptc-dispatch')).toBe(true),
+          )
+        } finally {
+          firstLog.resolve()
+        }
+        const reply = await pending
+        expect(reply, JSON.stringify(reply)).toMatchObject({ isError: false })
+        const events = await agent.session.readEvents()
+        const settled = events.filter((event) => event.type === 'tool/ptc-dispatch')
+        const started = events.filter((event) => event.type === 'tool/ptc-dispatch-start')
+        expect(started).toHaveLength(2)
+        expect(settled.map((e) => e.data.subCallId)).toEqual(started.map((e) => e.data.subCallId).reverse())
+        expect(executions).toBe(2)
+        const claim = (id: string, output: unknown) =>
+          Reflect.get(lease.presentTool!({ toolCallId: id, status: 'completed', rawOutput: output }), hostProgramCalls)
+        expect(claim('call-1', reply)).toEqual({
+          rootCallId: settled[0]!.data.rootCallId,
+          calls: settled.toReversed().map(({ data, seq, time }) => ({
+            parentCallId: data.parentCallId,
+            callId: data.subCallId,
+            name: 'file_read',
+            seq,
+            time,
+            isError: false,
+          })),
+        })
+        expect(claim('call-2', reply)).toBeUndefined()
+        expect(claim('call-2', { _meta: { 'zaimokuza.dsh/program-call': 'unissued' } })).toBeUndefined()
+        expect(events.filter((event) => event.type === 'tool/result')).toHaveLength(0)
+        const failed = await client.callTool({
+          name: RUN_CODE_NAME,
+          arguments: { code: 'failed read', description: 'Read missing test file' },
+        })
+        expect(failed.isError).toBe(true)
+        expect(claim('call-1', failed)).toBeUndefined()
+        expect(claim('call-error', failed)).toMatchObject({ calls: [{ name: 'file_read', isError: true }] })
+        expect(executions).toBe(3)
+        lease.endPrompt({ stopReason: 'end_turn' })
+        lease.beginPrompt(new AbortController().signal)
+        expect(claim('call-error', failed)).toBeUndefined()
       } else {
         expect(result.results[0]?.result.isError).toBe(false)
         expect(executions).toBe(1)
@@ -1880,16 +2000,15 @@ describe('session-owned native Teams MCP bridge', () => {
   it('routes DSH skill-catalog entries through the listed skill tool and reports a missing entry point', async () => {
     const withSkill = await setup(undefined, ['skill'], false)
     const skillInstructions = withSkill.client.getInstructions() ?? ''
-    expect(skillInstructions).toContain('The DSH MCP tool "skill" is listed')
-    expect(skillInstructions).toContain('through that tool using its exact tools/list schema and names')
-    expect(skillInstructions).toContain("do not route them through the Agent's native skill invocation")
-    expect(withSkill.lease.instructions).toContain('The DSH MCP tool "skill" is listed')
+    expect(skillInstructions).toContain('Load DSH catalog skills with the listed "skill" tool')
+    expect(skillInstructions).toContain('listed names and schemas')
+    expect(skillInstructions).toContain('Never invoke DSH skills through native skill tools')
+    expect(withSkill.lease.instructions).toContain('Load DSH catalog skills with the listed "skill" tool')
 
     const withoutSkill = await setup(undefined, ['file_read'], false)
     const missingInstructions = withoutSkill.client.getInstructions() ?? ''
-    expect(missingInstructions).toContain('No DSH skill-loading entry point is listed')
-    expect(missingInstructions).toContain('explain that this DSH connection has no listed skill entry point')
-    expect(withoutSkill.lease.instructions).toContain('No DSH skill-loading entry point is listed')
+    expect(missingInstructions).toContain('this connection has no skill loader')
+    expect(withoutSkill.lease.instructions).toContain('this connection has no skill loader')
   })
 
   it('stays absent without a tool runtime or a live session', async () => {
@@ -2022,6 +2141,78 @@ describe('session-owned native Teams MCP bridge', () => {
     expect((await other.lease.inspectPermission!(permission(name))).response).toBeUndefined()
     lease.endPrompt()
     expect((await lease.inspectPermission!(permission(name))).response).toBeUndefined()
+  })
+  it('correlates Devin’s permission rule with its active MCP event and rechecks it on delivery', async () => {
+    const { lease, permission } = await setup('devin', ['read'], false)
+    lease.beginPrompt(new AbortController().signal)
+    const peer = { name: 'affogato', title: 'Devin Agent', version: '3000.16.16' }
+    const rule = 'mcp__dsh__read'
+    const previous = {
+      toolCallId: 'call1',
+      title: 'Calling read from dsh',
+      _meta: {
+        'cognition.ai/toolName': rule,
+        'cognition.ai/eventType': 'mcp_tool_call',
+        'cognition.ai/inferenceToolName': rule,
+      },
+    }
+    const wire = { toolCallId: 'call1', _meta: { 'cognition.ai/permissionRule': rule } }
+    expect(isDevinMcpRequest(peer, wire)).toBe(true)
+    expect(
+      isDevinMcpRequest(peer, {
+        toolCallId: 'native-write',
+        name: 'Write',
+        _meta: { 'cognition.ai/permissionRule': 'Write(README.md)' },
+      }),
+    ).toBe(false)
+    const request = { ...permission(), toolCall: { ...wire, title: previous.title } }
+    const identity = devinPermissionIdentity(peer, previous, wire)
+    expect(await lease.inspectPermission!(request, identity)).toMatchObject({
+      verifiedToolName: 'read',
+      identitySource: 'devin-meta',
+    })
+    expect(lease.validatePermissionDecision!(request, identity)).toBe(true)
+    for (const invalid of [
+      devinPermissionIdentity(peer, { ...previous, status: 'completed' }, wire),
+      devinPermissionIdentity(peer, undefined, wire),
+      devinPermissionIdentity(peer, { ...previous, toolCallId: 'other' }, wire),
+      devinPermissionIdentity(peer, previous, {
+        ...wire,
+        _meta: { 'cognition.ai/permissionRule': 'mcp__foreign__read' },
+      }),
+      devinPermissionIdentity(peer, previous, {
+        ...wire,
+        _meta: { ...wire._meta, 'cognition.ai/inferenceToolName': 'mcp__other__read' },
+      }),
+    ]) {
+      expect(lease.validatePermissionDecision!(request, invalid)).toBe(false)
+      expect((await lease.inspectPermission!({ ...request }, invalid)).verifiedToolName).toBeUndefined()
+    }
+    expect(devinPermissionIdentity({ ...peer, name: 'other' }, previous, wire)).toBeUndefined()
+    expect(devinPermissionIdentity({ ...peer, title: 'Other Agent' }, previous, wire)).toBeUndefined()
+    expect((await lease.inspectPermission!(request)).verifiedToolName).toBeUndefined()
+  })
+
+  it('requires a qualified ACP name for a generic peer and revokes it with the advertised tool', async () => {
+    const { lease, server, permission, definitions, listeners } = await setup(undefined, ['project_build_receipt'])
+    const name = 'project_build_receipt'
+    const qualified = `mcp__${server.name}__${name}`
+    lease.beginPrompt(new AbortController().signal)
+    const call = { toolCallId: 'generic-call', _meta: { toolName: qualified } }
+    const request = { ...permission(), toolCall: { ...call, name: qualified } }
+    for (const unverified of [call, { ...call, title: qualified }, { ...call, name }])
+      expect((await lease.inspectPermission!({ ...request, toolCall: unverified })).verifiedToolName).toBeUndefined()
+    expect(await lease.inspectPermission!(request)).toMatchObject({
+      reason: 'approval-required',
+      verifiedToolName: name,
+      identitySource: 'name',
+    })
+    expect(lease.permissionSignal!(request)?.aborted).toBe(false)
+    expect(lease.validatePermissionDecision!(request)).toBe(true)
+    definitions.delete(name)
+    listeners.get('tools/change')!()
+    expect(lease.permissionSignal!(request)?.aborted).toBe(true)
+    expect(lease.validatePermissionDecision!(request)).toBe(false)
   })
   it('recognizes only CodeBuddy deferred inputs bound to this live bridge and presents their native tool', async () => {
     const { lease, server, tools, permission } = await setup('codebuddy', ['project_lookup'])
@@ -2235,12 +2426,14 @@ describe('session-owned native Teams MCP bridge', () => {
       ],
     }
     const original = structuredClone(request)
-    expect(await lease.inspectPermission!(request)).toMatchObject({
+    const inspected = await lease.inspectPermission!(request)
+    expect(inspected).toMatchObject({
       reason: 'approval-required',
       toolName: 'file_write',
       identitySource: identity === 'name' ? 'name' : identity === 'meta' ? 'devin-meta' : 'devin-title',
     })
-    expect((await lease.inspectPermission!(request)).response).toBeUndefined()
+    expect(inspected.verifiedToolName).toBe(identity === 'title' ? undefined : 'file_write')
+    expect(inspected.response).toBeUndefined()
     expect(lease.validatePermissionDecision!(request)).toBe(true)
     expect(lease.permissionSignal!(request)?.aborted).toBe(false)
     expect(request).toEqual(original)
@@ -2323,6 +2516,44 @@ describe('session-owned native Teams MCP bridge', () => {
     lease.beginPrompt(prompt.signal, nextReport)
     expect(oldPromptReport).not.toHaveBeenCalled()
     expect(nextReport).not.toHaveBeenCalled()
+  })
+  it('withholds policy provenance when a qualified Codex name conflicts with its MCP envelope', async () => {
+    const { lease, permission, server } = await setup('codex', ['present'])
+    lease.beginPrompt(new AbortController().signal)
+    const request = permission('present')
+    const name = `mcp__${server.name}__present`
+    const inspect = (serverName: string, mcp: boolean) =>
+      lease.inspectPermission!({
+        ...request,
+        toolCall: {
+          toolCallId: 'codex-mcp',
+          name,
+          rawInput: { server: serverName, tool: 'present' },
+          _meta: { is_mcp_tool_call: mcp },
+        },
+      })
+    expect((await inspect(server.name, true)).verifiedToolName).toBe('present')
+    expect((await inspect('another-server', true)).verifiedToolName).toBeUndefined()
+    expect((await inspect(server.name, false)).verifiedToolName).toBeUndefined()
+  })
+  it('requires the CodeBuddy native identity to agree with a deferred or qualified DSH call', async () => {
+    const { lease, permission, server } = await setup('codebuddy', ['present'])
+    lease.beginPrompt(new AbortController().signal)
+    const qualified = `mcp__${server.name}__present`
+    const direct = { toolCallId: 'direct', name: qualified }
+    const deferred = { toolCallId: 'deferred', rawInput: { toolName: qualified, params: {} } }
+    const check = async (toolCall: RequestPermissionRequest['toolCall'], native: string) => {
+      const result = await lease.inspectPermission!({
+        ...permission(),
+        toolCall: { ...toolCall, _meta: { 'codebuddy.ai/toolName': native } },
+      })
+      return result.verifiedToolName
+    }
+    expect(await check(direct, qualified)).toBe('present')
+    expect(await check(deferred, 'DeferExecuteTool')).toBe('present')
+    expect(await check(direct, 'DeferExecuteTool')).toBeUndefined()
+    expect(await check(direct, 'mcp__another_server__present')).toBeUndefined()
+    expect(await check(deferred, 'Write')).toBeUndefined()
   })
   it('recognizes exact Devin MCP labels but never repairs malformed tool names into approval authority', async () => {
     const { lease, tools, permission, client, execute } = await setup('devin', ['bash', 'jira_get_issue'])
@@ -2716,6 +2947,10 @@ describe('session-owned native Teams MCP bridge', () => {
     expect(lease.elicitationToolName!(request, { ...call, toolCallId: 'other' })).toBeUndefined()
     expect(lease.elicitationToolName!(request, { ...call, rawInput: { server: 'other', tool: name } })).toBeUndefined()
     expect(lease.elicitationToolName!({ ...request, _meta: {} }, call)).toBeUndefined()
+    expect(lease.elicitationToolName!(request, { ...call, name: 'mcp__another__glob' })).toBeUndefined()
+    expect(
+      lease.elicitationToolName!(request, { ...call, _meta: { ...call._meta, mcp: { server: 'other', tool: name } } }),
+    ).toBeUndefined()
     definitions.delete('glob')
     expect(lease.elicitationToolName!(request, call)).toBeUndefined()
   })

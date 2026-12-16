@@ -164,7 +164,7 @@ const advertisesDelete = () => fullCaps() && state.scenario !== 'no-delete'
 const advertisesClose = () => state.scenario === 'cleanup-close-delete'
 
 // ---------- 固定脚本数据（对齐 reference/agent-client-protocol/schema/v1/schema.json） ----------
-// mode 集合固定自 Devin 3000.4.25 的历史实测：id accept-edits（显示名 "Code"）等 5 项，
+// mode 集合固定自 Devin 3000.4.25 的 ACP 模式（3000.14.30821 和 3000.16.16 复核）：id accept-edits（显示名 "Code"）等 5 项，
 // modes 与 configOptions.mode 一一对应双发。
 const MODE_ENTRIES = [
   { id: 'accept-edits', name: 'Code', description: 'Write and edit code' },
@@ -180,6 +180,26 @@ function freshModes() {
     currentModeId: 'accept-edits',
     availableModes: MODE_ENTRIES.map(({ id, name }) => ({ id, name })),
   }
+}
+
+/** Controlled composer test. The initial catalog, selected model and no-speed model differ. */
+function updateSpeed(options: MockConfigOption[], model: string) {
+  if (!process.env.MOCK_SPEED_RESPONSE) return
+  const old = options.findIndex((entry) => entry.id === 'speed')
+  if (old >= 0) options.splice(old, 1)
+  const index = MODEL_OPTIONS.findIndex((entry) => entry.value === model)
+  if (index < 0 || index > 1) return
+  options.push({
+    type: 'select',
+    category: 'model_config',
+    id: 'speed',
+    name: 'Speed',
+    currentValue: 'standard',
+    options: [
+      { value: 'standard', name: 'Standard' },
+      index === 0 ? { value: 'ultrafast', name: 'Ultrafast' } : { value: 'fast', name: 'Fast' },
+    ],
+  })
 }
 
 function freshConfigOptions() {
@@ -205,6 +225,17 @@ function freshConfigOptions() {
       options: MODEL_OPTIONS,
     },
   ]
+  if (process.env.MOCK_EXTRA_SETTING === '1')
+    options.push({
+      id: 'verbosity',
+      name: 'Verbosity',
+      type: 'select',
+      currentValue: 'brief',
+      options: [
+        { value: 'brief', name: 'Brief' },
+        { value: 'detailed', name: 'Detailed' },
+      ],
+    })
   const initialThoughtLevels = thoughtLevelsForModel(MODEL_OPTIONS[0].value)
   if (initialThoughtLevels !== undefined) {
     const levels = initialThoughtLevels
@@ -217,6 +248,7 @@ function freshConfigOptions() {
       options: levels.map((value) => ({ value, name: value[0].toUpperCase() + value.slice(1) })),
     })
   }
+  updateSpeed(options, MODEL_OPTIONS[0].value)
   return options
 }
 
@@ -391,6 +423,7 @@ async function handleInitialize(msg: MockRequest) {
     log(`initialize delayed ${SLOW_INIT_MS}ms (slow-response)`)
     await sleep(SLOW_INIT_MS)
   }
+  log(`initialize identifiedPlans=${String(msg.params?.clientCapabilities?.plan != null)}`)
   const nativeSubagentCapabilities = msg.params?.clientCapabilities?._meta?.jetbrains?.air?.capabilities
   log(
     `initialize nativeSubagentSessions=${String(Array.isArray(nativeSubagentCapabilities) && nativeSubagentCapabilities.includes('nativeSubagentSessions'))}`,
@@ -424,7 +457,7 @@ async function handleInitialize(msg: MockRequest) {
         auth: {},
       }
   respond(msg.id, {
-    protocolVersion: 1,
+    protocolVersion: Number(process.env.MOCK_PROTOCOL_VERSION ?? 1),
     ...(process.env.MOCK_STEERING === 'atomic'
       ? { _meta: { steering: { supported: true, idleBehavior: 'promptRequired' } } }
       : {}),
@@ -433,13 +466,25 @@ async function handleInitialize(msg: MockRequest) {
     agentInfo: {
       name: process.env.MOCK_AGENT_NAME ?? 'dsh-mock-acp-agent',
       title: 'DSH Mock ACP Agent',
-      version: '1.0.0',
+      version: process.env.MOCK_AGENT_VERSION ?? '1.0.0',
     },
   })
 }
 
 function sessionMcpServers(msg: MockRequest): NonNullable<MockSession['mcpServers']> {
   return msg.params?.mcpServers ?? []
+}
+
+function announceNativeCommands(sessionId: string): void {
+  if (process.env.MOCK_NATIVE_COMMANDS === '1') {
+    sendUpdate(sessionId, {
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [
+        { name: 'plan', description: 'Make a native plan', input: { hint: 'topic' } },
+        { name: 'status', description: 'Show native status' },
+      ],
+    })
+  }
 }
 
 async function handleSessionNew(msg: MockRequest) {
@@ -467,6 +512,7 @@ async function handleSessionNew(msg: MockRequest) {
     }
   }
   const result: Record<string, unknown> = { sessionId: session.id }
+  announceNativeCommands(session.id)
   if (process.env.MOCK_CONTROLS_DELIVERY === 'deferred') {
     result.configOptions = session.configOptions?.filter((option) => option.category === 'model')
   } else {
@@ -502,6 +548,7 @@ function handleSessionLoad(msg: MockRequest) {
   const replay = (session.recordedHistory?.length ?? 0) > 0 ? session.recordedHistory! : LOAD_REPLAY
   log(`session/load ${session.id}: replaying ${replay.length} updates`)
   for (const update of replay) sendUpdate(session.id, update)
+  announceNativeCommands(session.id)
   const result: Record<string, unknown> = {}
   if (session.modes) result.modes = session.modes
   if (session.configOptions) result.configOptions = session.configOptions
@@ -517,6 +564,7 @@ function handleSessionResume(msg: MockRequest) {
   session.closed = false
   session.mcpServers = sessionMcpServers(msg)
   log(`session/resume ${session.id}: no replay`)
+  announceNativeCommands(session.id)
   const result: Record<string, unknown> = {}
   if (session.modes) result.modes = session.modes
   if (session.configOptions) result.configOptions = session.configOptions
@@ -531,6 +579,7 @@ function handleSessionFork(msg: MockRequest) {
   child.configOptions = parent.configOptions ? JSON.parse(JSON.stringify(parent.configOptions)) : null
   child.modes = parent.modes ? JSON.parse(JSON.stringify(parent.modes)) : null
   log(`session/fork parent=${parent.id} child=${child.id}`)
+  announceNativeCommands(child.id)
   const result: Record<string, unknown> = { sessionId: child.id }
   if (child.modes) result.modes = child.modes
   if (child.configOptions) result.configOptions = child.configOptions
@@ -881,8 +930,15 @@ function handleSetConfigOption(msg: MockRequest) {
     log(`set_config_option configId=${configId} value=${JSON.stringify(value)} (refused by scenario)`)
     return respondError(msg.id, -32603, 'config write refused by scenario (config-write-fail)')
   }
+  if (configId === 'speed' && process.env.MOCK_SPEED_RESPONSE) {
+    if (!option.options.some((item) => item.value === value)) return respondError(msg.id, -32602, 'Unsupported speed')
+    const reply = fs.readFileSync(process.env.MOCK_SPEED_RESPONSE, 'utf8')
+    if (reply === 'reject') return respondError(msg.id, -32603, 'Speed refused')
+    if (reply === 'unconfirmed') return respond(msg.id, { configOptions: session.configOptions })
+  }
   option.currentValue = value
   if ((option.category === 'model' || configId === 'model') && typeof value === 'string') {
+    if (session.configOptions) updateSpeed(session.configOptions, value)
     const levels = thoughtLevelsForModel(value)
     const thought = session.configOptions?.find((candidate) => candidate.id === 'thought_level')
     if (levels !== undefined && thought?.type === 'select') {

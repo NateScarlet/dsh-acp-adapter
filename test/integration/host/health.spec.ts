@@ -3,8 +3,10 @@ import { supportsLocalApprovalReview } from '../../../src/contract/approval-revi
 // Legacy options, permission/elicitation brokers, and model-switch endpoints
 // are intentionally not part of the public Remote contract anymore.
 
+import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { PassThrough } from 'node:stream'
 import {
   AcpRemoteService,
   type AcpHealthRegistryLike,
@@ -109,8 +111,6 @@ describe('AcpRemoteService current public surface', () => {
       { ...snap, key: 'another-profile' },
       { ...snap, result: { kind: 'error', failureKind: 'auth-required', error: { message: 'Check login' } } },
       { ...snap, result: { kind: 'ok', models: snap.result.models } },
-      { ...snap, result: { ...snap.result, agentInfo: { ...handshake, version: '' } } },
-      { ...snap, result: { ...snap.result, agentInfo: { ...handshake, version: 'unknown' } } },
       { ...snap, result: { ...snap.result, agentInfo: { ...handshake, title: 'Other', version: '1.0.0' } } },
       { ...snap, result: { ...snap.result, agentInfo: { ...handshake, name: 'unrecognized' } } },
     ]
@@ -119,13 +119,14 @@ describe('AcpRemoteService current public surface', () => {
       expect(row?.devinReviewModels).toBeUndefined()
       expect(row?.reviewVersionUnsupported).toBeUndefined()
     }
-    for (const version of ['3000.14.30820', '3000.14.30822']) {
-      const mismatch = { ...snap, result: { ...snap.result, agentInfo: { ...handshake, version } } }
-      const row = (await check(mismatch, true).health()).providers[0]
+    for (const version of ['3000.14.30820', '3000.16.16', 'unknown', '']) {
+      const samePeer = { ...snap, result: { ...snap.result, agentInfo: { ...handshake, version } } }
+      const row = (await check(samePeer, true).health()).providers[0]
       expect(row?.probe.status).toBe('ok')
-      expect(row?.devinReviewModels).toBeUndefined()
-      expect(row?.reviewVersionUnsupported).toBe(supportsLocalApprovalReview(process.platform) ? true : undefined)
-      expect((await check(mismatch, false).health()).providers[0]?.reviewVersionUnsupported).toBeUndefined()
+      expect(row?.devinReviewModels).toEqual(local.devinReviewModels)
+      expect(row?.reviewIdentity).toEqual(local.reviewIdentity)
+      expect(row?.reviewVersionUnsupported).toBeUndefined()
+      expect((await check(samePeer, false).health()).providers[0]?.devinReviewModels).toBeUndefined()
     }
     const empty = { ...snap, result: { ...snap.result, models: [{ id: ACP_CURRENT_CONFIG_MODEL_ID }] } }
     expect((await check(empty, true).health()).providers[0]?.devinReviewModels).toEqual(
@@ -136,8 +137,19 @@ describe('AcpRemoteService current public surface', () => {
     expect(remoteHost.providers[0]?.devinReviewModels).toBeUndefined()
   })
   it('discovers the verified local OpenCode profile without rebinding generic profiles or exposing credentials', async () => {
-    const config = { name: 'Work', command: 'opencode', args: ['acp'], env: { TOKEN: 'test-secret' } }
-    const seam = { localExecution: true as const, resolveExecutable: vi.fn(), spawn: vi.fn() }
+    const searchEnv = { PATH: '/tools/work', PATHEXT: '.EXE' }
+    const config = { name: 'Work', command: 'opencode', args: ['acp'], env: { ...searchEnv, TOKEN: 'test-secret' } }
+    const missing = { ...config, env: { PATH: '/tools/removed' } }
+    const seam = {
+      localExecution: true as const,
+      resolveExecutable: vi.fn(async (command: string, env?: Readonly<Record<string, string>>) => {
+        if (env?.PATH !== searchEnv.PATH) throw new Error('CLI missing from this path')
+        return `${env.PATH}/${command}`
+      }),
+      spawn: vi.fn(() => {
+        throw new Error('No version available')
+      }),
+    }
     const snap = {
       at: Date.now(),
       key: acpProbeConfigKey(config),
@@ -147,27 +159,153 @@ describe('AcpRemoteService current public surface', () => {
         models: [{ id: 'work/fast' }, { id: 'implicit' }, { id: ACP_CURRENT_CONFIG_MODEL_ID }],
       },
     }
-    const { instance } = service({
+    const instance = new AcpRemoteService(new Context(), {
       subprocess: { ok: true, seam },
       registry: registry(
-        { one: config, two: config },
+        { one: config, two: config, unavailable: missing, wrapper: config },
         {
           'acp-one': snap,
           'acp-two': { ...snap, result: { ...snap.result, agentInfo: { name: 'OpenCode', version: '1.2.3' } } },
+          'acp-unavailable': { ...snap, key: acpProbeConfigKey(missing) },
         },
       ),
     })
-    const [one, two] = (await instance.health()).providers
+    const [one, two, unavailable] = (await instance.health()).providers
+    expect(one?.executable).toBe(true)
+    expect(unavailable).toMatchObject({ executable: false, probe: { status: 'ok' } })
+    expect(unavailable?.openCodeReviewModels).toBeUndefined()
     expect(one?.openCodeReviewModels).toEqual(
       supportsLocalApprovalReview(process.platform) ? [{ id: 'work/fast', name: 'work/fast' }] : undefined,
     )
     expect(one?.reviewVersionUnsupported).toBeUndefined()
-    expect(two?.reviewVersionUnsupported).toBe(supportsLocalApprovalReview(process.platform) ? true : undefined)
-    expect(two?.openCodeReviewModels).toBeUndefined()
+    expect(two?.reviewVersionUnsupported).toBeUndefined()
+    expect(two?.openCodeReviewModels).toEqual(one?.openCodeReviewModels)
     expect(one?.devinReviewModels).toBeUndefined()
     expect(JSON.stringify([one, two])).not.toContain('test-secret')
+    expect(seam.resolveExecutable).toHaveBeenCalledWith('opencode', searchEnv, expect.any(AbortSignal))
+    expect((await instance.health({ agentId: 'one', recheck: true })).providers[0]?.version).toBe('2.3.2')
     expect(seam.spawn).not.toHaveBeenCalled()
+    await instance.health({ agentId: 'wrapper', recheck: true })
+    expect(seam.spawn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ argv: ['opencode', '--version'], env: searchEnv }),
+    )
   })
+  it.each([
+    { code: 64, output: 'unrecognized flag --version', version: null },
+    { code: 0, output: '\n  2.3.2\nextra output', version: '2.3.2' },
+  ])(
+    'only displays version output from a successful fallback process (exit $code)',
+    async ({ code, output, version }) => {
+      const { seam } = await sharedTestSubprocess()
+      const ctx = new Context()
+      try {
+        const instance = new AcpRemoteService(ctx, {
+          registry: registry(
+            { devin: DEVIN },
+            {
+              'acp-devin': {
+                key: acpProbeConfigKey(DEVIN),
+                at: Date.now(),
+                result: { kind: 'ok', models: [], agentInfo: { name: 'fixture', version: '  ' } },
+              },
+            },
+          ),
+          checkExecutable: async () => true,
+          subprocess: {
+            ok: true,
+            seam: {
+              resolveExecutable: seam.resolveExecutable,
+              spawn: (spec) =>
+                seam.spawn({
+                  ...spec,
+                  argv: [
+                    process.execPath,
+                    '-e',
+                    'process.stderr.write(process.argv[1]); process.exitCode=Number(process.argv[2])',
+                    output,
+                    String(code),
+                  ],
+                }),
+            },
+          },
+        })
+        const row = (await instance.health({ agentId: 'devin', recheck: true })).providers[0]
+        expect(row?.version).toBe(version)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    },
+  )
+
+  it('never starts a version fallback after disable during executable lookup', async () => {
+    const lookup = Promise.withResolvers<boolean>()
+    const started = Promise.withResolvers<void>()
+    const queryVersion = vi.fn(async () => '1.2.3')
+    const modelsChanged = vi.fn()
+    const { ctx, instance } = service({
+      registry: { ...registry({ devin: DEVIN }, {}), modelsChanged },
+      checkExecutable: () => {
+        started.resolve()
+        return lookup.promise
+      },
+      queryVersion,
+    })
+    const health = instance.health({ agentId: 'devin', recheck: true }).catch((error: unknown) => error)
+    await started.promise
+    await ctx.fiber.dispose()
+    lookup.resolve(true)
+    expect(await health).toMatchObject({ name: 'AbortError' })
+    expect(queryVersion).not.toHaveBeenCalled()
+    expect(modelsChanged).not.toHaveBeenCalled()
+  })
+
+  it('waits for the managed version process to exit before finishing disable', async () => {
+    const started = Promise.withResolvers<void>()
+    const stopping = Promise.withResolvers<void>()
+    const exited = Promise.withResolvers<boolean>()
+    const modelsChanged = vi.fn()
+    const ctx = new Context()
+    const instance = new AcpRemoteService(ctx, {
+      registry: { ...registry({ devin: DEVIN }, {}), modelsChanged },
+      subprocess: {
+        ok: true,
+        seam: {
+          resolveExecutable: async () => DEVIN.command,
+          spawn() {
+            started.resolve()
+            return {
+              stdin: new PassThrough(),
+              stdout: new PassThrough(),
+              stderr: new PassThrough(),
+              done: exited.promise.then(() => ({ exitCode: null, signal: 'SIGTERM' })),
+              terminate: () => {
+                stopping.resolve()
+              },
+              waitForExit: () => exited.promise,
+            }
+          },
+        },
+      },
+    })
+    const health = instance.health({ agentId: 'devin', recheck: true }).catch((error: unknown) => error)
+    await started.promise
+    let disposed = false
+    const disposal = ctx.fiber.dispose().then(() => {
+      disposed = true
+    })
+    try {
+      await expect(
+        Promise.race([stopping.promise.then(() => 'stopping'), disposal.then(() => 'disposed')]),
+      ).resolves.toBe('stopping')
+      expect(disposed).toBe(false)
+    } finally {
+      exited.resolve(true)
+      await disposal
+    }
+    expect(await health).toMatchObject({ name: 'AbortError' })
+    expect(modelsChanged).not.toHaveBeenCalled()
+  })
+
   it('registers in Cordis and returns bounded health facts', async () => {
     const { ctx, instance } = service()
     expect(ctx.get('dshAcp' as never)).toBeDefined()
@@ -243,6 +381,31 @@ describe('AcpRemoteService current public surface', () => {
     })
     expect((instance as unknown as Record<string, unknown>).authenticate).toBeUndefined()
     expect((instance as unknown as Record<string, unknown>).options).toBeUndefined()
+  })
+
+  it('reports matching discovery separately from the last result, without launching or exposing a key', async () => {
+    const launch = vi.fn()
+    let current = DEVIN
+    const { instance } = service({
+      registry: {
+        agents: () => new Map([['devin', current]]),
+        probeCacheFor: () => ({
+          probeInFlight: (route, key) => route === 'acp-devin' && key === PROBE.key,
+          probeSnapshot: () => PROBE,
+          invalidateProbe: launch,
+          listModels: launch,
+        }),
+      },
+      queryVersion: launch,
+    })
+    const first = await instance.health()
+    expect(first.providers[0]).toMatchObject({ checking: true, state: 'ready', probe: { status: 'ok' } })
+    expect(JSON.stringify(first)).not.toContain(PROBE.key)
+    current = { ...DEVIN, args: ['changed'] }
+    const next = (await instance.health()).providers[0]
+    expect(next?.checking).toBeUndefined()
+    expect(next?.state).toBe('saved-unverified')
+    expect(launch).not.toHaveBeenCalled()
   })
 
   it('publishes rechecked models only after the probe settles, including failures; read-only health does not refresh', async () => {
@@ -500,6 +663,8 @@ describe('AcpRemoteService current public surface', () => {
     const ids = (TYPERT as { invocations: Array<{ id: string }> }).invocations.map(({ id }) => id.split('/').at(-1))
     expect(ids).toEqual([
       'accountUsage',
+      'activityCurrentPage',
+      'activityCurrentWindows',
       'activityDetail',
       'activityFollow',
       'activityPage',
@@ -515,19 +680,25 @@ describe('AcpRemoteService current public surface', () => {
       'handoff',
       'health',
       'nativeForkScope',
+      'nativeForkUnsupported',
       'ownedProviderRoutes',
       'projectedSubagentIds',
       'rebindRecoveryBlank',
+      'recentApprovalReviews',
       'recoveryFollow',
       'recoverySnapshot',
       'registerNativeFork',
       'restoreHandoffSource',
       'retryModelSwitchInput',
       'retryOriginal',
+      'scheduleStorageCompaction',
       'selectBlankSessionModel',
       'setAgentSessionOption',
+      'setTeamInteraction',
       'setTeamMemberMode',
       'setTeamMemberModel',
+      'storageUsage',
+      'teamInteraction',
       'teamMemberModels',
       'teamMembers',
     ])

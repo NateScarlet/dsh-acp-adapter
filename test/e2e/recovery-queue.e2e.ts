@@ -5,7 +5,7 @@ import {
   loadFailureMarker,
 } from './recovery-ui.helpers.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import type { Page } from 'playwright'
@@ -13,6 +13,11 @@ import type { TestBrowser } from './browser.ts'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchAdapterWorld, root } from './scaffold.ts'
+import { handoffWorkspaces } from '../../src/host/handoff/destination.ts'
+import { required } from './required.ts'
+import { openAudit, closeAudit } from './audit-entry.ts'
+import { en } from '../../src/client/ui/locales.ts'
+import { createAcpSidecar } from '../../src/persistence/sidecar.ts'
 import type { AcpRemoteService } from '../../src/remote/service.js'
 
 it('keeps native queued input operable across ACP crash recovery and closes pending approval on teardown', async () => {
@@ -46,10 +51,7 @@ it('keeps native queued input operable across ACP crash recovery and closes pend
     ;(factSnapshot.events as unknown[]).push({
       name,
       visibleText: await page.locator('body').innerText(),
-      queueText: await page
-        .locator('[data-queue-dock]')
-        .innerText()
-        .catch(() => ''),
+      queueText: (await page.locator('[data-queue-dock]').allTextContents()).join(' '),
       sessionEvents: events,
       agentLog: existsSync(agentLog) ? readFileSync(agentLog, 'utf8') : '',
     })
@@ -113,6 +115,9 @@ it('keeps native queued input operable across ACP crash recovery and closes pend
 
     const firstSettled = send('E2E_RECOVERY_QUEUE_CRASH')
     await waitForReady('queue-started.ready')
+    const remote = host.ctx.get('dshAcp') as AcpRemoteService
+    const runningId = required(events.findLast((row) => row.type === 'turn/start')).sessionId
+    expect((await remote.recoverySnapshot(runningId, true)).waitStage).toBe('agent')
     const queued = await queue('E2E_RECOVERY_QUEUED_INPUT')
     expect(await queued.getByRole('button', { name: 'Remove queued message', exact: true }).isEnabled()).toBe(true)
     await capture('queue-running')
@@ -121,6 +126,15 @@ it('keeps native queued input operable across ACP crash recovery and closes pend
     await waitForEndCount(sessionId, 1)
     await expectAutomaticRecovery(page)
     await capture('queue-recovery')
+    const shortcut = page.getByRole('status').getByRole('button', { name: en.auditShortcut, exact: true })
+    await shortcut.click()
+    const support = page.getByRole('dialog', { name: en.auditTitle, exact: true })
+    await support.getByText(en.recoveryContinueOnSend, { exact: true }).waitFor()
+    await capture('queue-recovery-troubleshooting')
+    await closeAudit(page)
+    await expect.poll(() => shortcut.evaluate((node) => node === document.activeElement)).toBe(true)
+    expect((await remote.recoverySnapshot(sessionId)).kind).toBe('outcome-unknown')
+    expect(promptCount()).toBe(1)
     await expect.poll(() => queued.count()).toBe(1)
     await expect
       .poll(() => queued.getByRole('button', { name: 'Remove queued message', exact: true }).isEnabled())
@@ -151,7 +165,46 @@ it('keeps native queued input operable across ACP crash recovery and closes pend
     })
     await page.getByText('The Agent disconnected.', { exact: true }).waitFor()
 
-    const remote = host.ctx.get('dshAcp') as AcpRemoteService
+    expect((await remote.recoverySnapshot(sessionId, true)).waitStage).toBeUndefined()
+    const project = required(
+      handoffWorkspaces(host.ctx)
+        ?.list()
+        .find((row) => row.sessionIds.includes(sessionId)),
+    )
+    const { workspace } = await host.ctx.workspaceController.rename({
+      workspaceId: project.id,
+      title: 'Renamed during restart',
+    })
+    expect(workspace).toMatchObject({ workspaceId: project.id, path: project.path, title: 'Renamed during restart' })
+    expect(workspace.sessionIds).toContain(sessionId)
+    factSnapshot.workspaceRename = {
+      sameId: workspace.workspaceId === project.id,
+      samePath: workspace.path === project.path,
+      keepsSession: workspace.sessionIds.includes(sessionId),
+    }
+    const draft = 'Keep this unsent draft while the original folder is unavailable.'
+    const input = page.locator('[data-composer-input]').first()
+    await writeComposerDraft(page, input, draft)
+    const store = createAcpSidecar({ root: required(host.ctx.dshHomePath)('dsh-acp') })
+    try {
+      const original = await store.readLatestBinding(sessionId)
+      expect(original?.status).toBe('ok')
+      const relocated = join(host.workspaceCwd, 'physically-relocated-workspace')
+      const wireBefore = readFileSync(agentLog, 'utf8')
+      renameSync(project.path, relocated)
+      try {
+        await expect(remote.retryOriginal(sessionId)).rejects.toMatchObject({ code: 'dsh-acp/resume-conflict' })
+        expect(await store.readLatestBinding(sessionId)).toEqual(original)
+        expect(await input.innerText()).toBe(draft)
+        expect((await remote.recoverySnapshot(sessionId)).kind).toBe('outcome-unknown')
+        expect(readFileSync(agentLog, 'utf8')).toBe(wireBefore)
+        factSnapshot.directoryMove = { bindingRetained: true, draftRetained: true, wireUnchanged: true }
+      } finally {
+        renameSync(relocated, project.path)
+      }
+    } finally {
+      await store.dispose()
+    }
     const recoveryFollow = remote.recoveryFollow.bind(remote)
     let recoveryFollowReads = 0
     vi.spyOn(remote, 'recoveryFollow').mockImplementation(async function* (id, signal) {
@@ -204,6 +257,11 @@ it('keeps native queued input operable across ACP crash recovery and closes pend
     release('release-permission-request')
     await waitForReady('permission-permission-requested.ready')
     const approval = page.locator('[data-question-key], [data-approval-key]')
+    await approval.waitFor({ state: 'visible' })
+    expect((await remote.recoverySnapshot(sessionId, true)).waitStage).toBe('permission')
+    const audit = await openAudit(page)
+    await audit.getByText(en['auditWait.human'], { exact: true }).waitFor()
+    await closeAudit(page)
     await approval.waitFor({ state: 'visible' })
     await capture('permission-pending')
     release('release-permission-crash')

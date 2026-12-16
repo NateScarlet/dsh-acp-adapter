@@ -116,7 +116,7 @@ it('translates a retained diagnostic read failure without rereading or clearing 
   const copy = locale()
   const remote = {
     auditTimeline: vi.fn(async () => ({ ok: false, error: { message: 'PRIVATE_HOST_FAILURE' } })),
-    recoverySnapshot: vi.fn(async () => ({ ok: true, value: { kind: 'healthy' } })),
+    recoverySnapshot: vi.fn(async () => ({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } })),
   }
   const view = createAcpAuditView(remote as never)
   const current = () => render(() => unwrap(() => view({ sessionId: 'session', t: copy.t } as never)))
@@ -131,6 +131,93 @@ it('translates a retained diagnostic read failure without rereading or clearing 
   expect(remote.recoverySnapshot).toHaveBeenCalledOnce()
 })
 
+it('keeps refresh failures outside the hidden list while a narrow view displays a selected record', async () => {
+  const t = locale().t
+  const result = {
+    ok: true,
+    value: {
+      sessionId: 'session',
+      entries: [
+        {
+          seq: 1,
+          time: 1,
+          kind: 'filesystem',
+          category: 'files',
+          severity: 'error',
+          summaryCode: 'filesystem.read',
+          subject: 'DISPLAYED_RECORD',
+          status: 'error',
+          detail: null,
+        },
+      ],
+      nextCursor: null,
+      hasMore: false,
+    },
+  }
+  const failure = { ok: false, error: { message: 'PRIVATE_HOST_FAILURE' } }
+  const remote = {
+    auditTimeline: vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce(failure).mockResolvedValue(result),
+    recoverySnapshot: vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } })
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValue({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } }),
+  }
+  const view = createAcpAuditView(remote as never)
+  const current = () => elements(render(() => unwrap(() => view({ sessionId: 'session', t } as never))))
+  current()
+  await vi.waitFor(() => expect(current().some((node) => node.type === 'tr')).toBe(true))
+  const row = current().find((node) => node.type === 'tr')!
+  ;(row.props.onClick as (e: { currentTarget: unknown }) => void)({ currentTarget: { focus: vi.fn() } })
+  const refresh = () => {
+    const button = current().find((node) => typeof node.props.onClick === 'function' && text(node) === en.auditRefresh)!
+    ;(button.props.onClick as () => void)()
+  }
+  refresh()
+  await vi.waitFor(() => {
+    const nodes = current()
+    const alert = nodes.find((node) => node.props.role === 'alert')
+    expect(text(alert)).toContain(en.auditUnavailable)
+    expect(text(alert)).toContain(en.auditRecoveryUnavailable)
+    expect(text(alert)).not.toContain('PRIVATE_HOST_FAILURE')
+    expect(text(nodes.find((node) => node.type === 'aside'))).toContain('DISPLAYED_RECORD')
+    expect(elements(nodes.find((node) => node.props['data-audit-scroll']))).not.toContain(alert)
+  })
+  refresh()
+  await vi.waitFor(() => expect(current().some((node) => node.props.role === 'alert')).toBe(false))
+  expect(current().some((node) => node.type === 'aside')).toBe(true)
+})
+
+it('shows unavailable diagnostics when the timeline and recovery replies belong to another session', async () => {
+  const remote = {
+    auditTimeline: vi.fn(async () => ({
+      ok: true,
+      value: {
+        sessionId: 'other',
+        entries: [{ seq: 1, severity: 'error', subject: 'OTHER_SESSION_ACTION' }],
+        nextCursor: null,
+        hasMore: false,
+      },
+    })),
+    recoverySnapshot: vi.fn(async () => ({
+      ok: true,
+      value: { dshSessionId: 'other', kind: 'session-lost', detail: 'OTHER_SESSION_DETAIL', waitStage: 'permission' },
+    })),
+  }
+  const view = createAcpAuditView(remote as never)
+  const t = locale().t
+  const seat = {}
+  const current = () =>
+    text(render(() => unwrap(() => view({ sessionId: 'session', t, pendingHuman: () => seat } as never))))
+  current()
+  await vi.waitFor(() => {
+    expect(current()).toContain(en.auditUnavailable)
+    expect(current()).toContain(en.auditRecoveryUnavailable)
+  })
+  expect(current()).not.toContain('OTHER_SESSION_')
+  expect(current()).not.toContain(en['auditWait.human'])
+})
+
 it('keeps the export result localized without collecting or downloading it again', async () => {
   const copy = locale()
   const remote = {
@@ -140,6 +227,7 @@ it('keeps the export result localized without collecting or downloading it again
         sessionId: 'session',
         entries: [],
         snapshotHead: 0,
+        omittedEarlier: false,
         scannedThrough: 0,
         scannedRecords: 0,
         unreadableRecords: 0,
@@ -149,9 +237,12 @@ it('keeps the export result localized without collecting or downloading it again
     })),
     activityPage: vi.fn(async () => ({
       ok: true,
-      value: { sessionId: 'session', activities: [], head: 0, nextCursor: null, hasMore: false },
+      value: { sessionId: 'session', activities: [], head: 0, omittedEarlier: false, nextCursor: null, hasMore: false },
     })),
-    recoverySnapshot: vi.fn(async () => ({ ok: true, value: { kind: 'healthy', updatedAt: 1 } })),
+    recoverySnapshot: vi.fn(async () => ({
+      ok: true,
+      value: { dshSessionId: 'session', kind: 'healthy', updatedAt: 1 },
+    })),
   }
   const anchor = { href: '', download: '', click: vi.fn() }
   const blobUrl = vi.spyOn(URL, 'createObjectURL')
@@ -159,13 +250,23 @@ it('keeps the export result localized without collecting or downloading it again
   try {
     const view = createAcpAuditView(remote as never)
     const current = () => render(() => unwrap(() => view({ sessionId: 'session', t: copy.t } as never)))
-    const button = elements(current()).find((node) => node.type === 'button' && text(node) === en.auditExport)!
-    ;(button.props.onClick as () => void)()
+    const activate = (label: string) => {
+      const button = elements(current()).find(
+        (node) => typeof node.props.onClick === 'function' && text(node) === label,
+      )!
+      ;(button.props.onClick as () => void)()
+    }
+    activate(en.auditExport)
+    expect(text(current())).toContain(en.auditExportPrivacy)
+    expect(remote.activityPage).not.toHaveBeenCalled()
+    expect(anchor.click).not.toHaveBeenCalled()
+    activate(en.auditExportDownload)
     await vi.waitFor(() => expect(text(current())).toContain(en.auditExportComplete))
     expect(text(current())).toContain(en.auditExportPrivacy)
     const payload = JSON.parse(await (blobUrl.mock.calls[0]![0] as Blob).text())
     expect(payload).toMatchObject({
       schema: 'dsh-acp-support',
+      range: 'recent',
       sessionAlias: 'session-1',
       audit: { rows: [], snapshotHead: 0 },
       activity: { rows: [], snapshotHead: 0 },
@@ -185,6 +286,138 @@ it('keeps the export result localized without collecting or downloading it again
   }
 })
 
+it.each(['paging', 'export', 'activity', 'recovery'] as const)(
+  'retires displayed audit records on a denied %s read',
+  async (operation) => {
+    const t = locale().t
+    const onClose = vi.fn()
+    const report = vi.fn()
+    const denied = { ok: false, error: { code: 'remote-access/denied', message: 'PRIVATE_DENIAL' } }
+    const remote = {
+      recoverySnapshot: vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } })
+        .mockResolvedValue(denied),
+      activityPage: vi.fn().mockResolvedValue(
+        operation === 'activity'
+          ? denied
+          : {
+              ok: true,
+              value: {
+                sessionId: 'session',
+                activities: [],
+                head: 0,
+                omittedEarlier: false,
+                nextCursor: null,
+                hasMore: false,
+              },
+            },
+      ),
+      auditTimeline: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          value: {
+            sessionId: 'session',
+            entries: [
+              {
+                seq: 2,
+                time: 1,
+                kind: 'filesystem',
+                severity: 'error',
+                category: 'files',
+                summaryCode: 'filesystem.read',
+                subject: 'DISPLAYED_RECORD',
+                status: 'error',
+                detail: null,
+              },
+            ],
+            nextCursor: 2,
+            snapshotHead: 2,
+            hasMore: true,
+          },
+        })
+        .mockResolvedValue(
+          operation === 'activity' || operation === 'recovery'
+            ? {
+                ok: true,
+                value: {
+                  sessionId: 'session',
+                  entries: [],
+                  nextCursor: null,
+                  snapshotHead: 0,
+                  omittedEarlier: false,
+                  hasMore: false,
+                  scannedRecords: 0,
+                  scannedThrough: 0,
+                  unreadableRecords: 0,
+                },
+              }
+            : denied,
+        ),
+    }
+    const view = createAcpAuditView(remote as never)
+    const current = () =>
+      render(() => unwrap(() => view({ sessionId: 'session', t, feedback: { report }, onClose } as never)))
+    const click = (label: string) => {
+      const button = elements(current()).find(
+        (node) => typeof node.props.onClick === 'function' && text(node) === label,
+      )!
+      ;(button.props.onClick as () => void)()
+    }
+    current()
+    await vi.waitFor(() => expect(text(current())).toContain('DISPLAYED_RECORD'))
+    if (operation === 'paging') click(en.auditEarlier)
+    else {
+      click(en.auditExport)
+      click(en.auditExportDownload)
+    }
+    await vi.waitFor(() => expect(text(current())).toContain(en.auditAccessDenied))
+    expect(text(current())).not.toMatch(/DISPLAYED_RECORD|PRIVATE_DENIAL/)
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(report).toHaveBeenCalledWith('audit-access-denied')
+    expect(remote.auditTimeline).toHaveBeenCalledTimes(2)
+    expect(remote.activityPage).toHaveBeenCalledTimes(operation === 'activity' || operation === 'recovery' ? 1 : 0)
+    expect(remote.recoverySnapshot).toHaveBeenCalledTimes(operation === 'recovery' ? 2 : 1)
+  },
+)
+
+it('cancels an in-flight export and preserves the ledger when an ordinary retry fails', async () => {
+  const t = locale().t
+  const report = vi.fn()
+  const remote = {
+    recoverySnapshot: vi.fn(),
+    activityPage: vi.fn(),
+    auditTimeline: vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        value: { sessionId: 'session', entries: [], nextCursor: null, hasMore: false },
+      })
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValue({ ok: false, error: { code: 'gateway/bad-request', message: 'PRIVATE_FAILURE' } }),
+  }
+  const view = createAcpAuditView(remote as never)
+  const current = () =>
+    render(() => unwrap(() => view({ sessionId: 'session', t, feedback: { report }, canReadRecovery: false } as never)))
+  const click = (label: string) => {
+    const button = elements(current()).find((node) => typeof node.props.onClick === 'function' && text(node) === label)!
+    ;(button.props.onClick as () => void)()
+  }
+  click(en.auditExport)
+  click(en.auditExportDownload)
+  click(en.auditExportCancel)
+  expect(text(current())).toContain(en.auditExportCancelled)
+  click(en.auditExportDownload)
+  await vi.waitFor(() => expect(text(current())).toContain(en.auditExportFailed))
+  expect(report).toHaveBeenCalledExactlyOnceWith('support-failed')
+  expect(remote.recoverySnapshot).not.toHaveBeenCalled()
+  expect(remote.activityPage).not.toHaveBeenCalled()
+  expect(text(current())).not.toContain('PRIVATE_FAILURE')
+  click(en.auditSummaryBack)
+  expect(text(current())).toContain(en.auditNoIssues)
+})
+
 it('translates an existing team approval error without restarting the member read', async () => {
   const copy = locale()
   const pending = { key: 'request', kind: 'approval', sessionId: 'child', toolName: 'bash', answer: vi.fn() }
@@ -200,6 +433,7 @@ it('translates an existing team approval error without restarting the member rea
         byId: { lead: {}, child: { parentId: 'lead', origin: 'subagent' } },
         projectionsBySession: {},
       }),
+    requests: { subscribe: () => () => {}, getSnapshot: () => [{ sessionId: 'child', parentId: 'lead', pending }] },
     status: { subscribe: () => () => {}, getSnapshot: () => statuses },
     loadChildren,
     isCurrent: () => true,
@@ -232,16 +466,29 @@ it.each(['save', 'delete'] as const)(
     }
     const panel: AcpSectionWire = {
       accountUsage: vi.fn(),
+      storageUsage: vi.fn(),
+      scheduleStorageCompaction: vi.fn(),
       refreshHealth: vi.fn(),
       refreshAgentHealth: vi.fn(),
       saveAgent: vi.fn(async () => 'PRIVATE_HOST_FAILURE ACP_SAVE_FAILED'),
       deleteAgent: vi.fn(async () => 'PRIVATE_HOST_FAILURE ACP_DELETE_FAILED'),
       countBoundSessions: vi.fn(async () => 0),
       setAiApproval: vi.fn(),
-      setOpenCodeReviewModel: vi.fn(),
-      setDevinReviewModel: vi.fn(),
+      legacyPresetStatus: vi.fn(),
+      setLegacyAcpPreset: vi.fn(),
+      setDelegationInteraction: vi.fn(),
+      setFollowParentMode: vi.fn(),
+      setExpandAgentSettings: vi.fn(),
+      setSessionTool: vi.fn(),
+      setHighRiskAction: vi.fn(),
+      selectReviewModel: vi.fn(),
     }
-    const section = AcpSection({ t: copy.t, useStore: (select) => select(snapshot), panel }) as Element
+    const section = AcpSection({
+      t: copy.t,
+      useRemoteAccess: () => true,
+      useStore: (select) => select(snapshot),
+      panel,
+    }) as Element
     const loaded = () => (section.type as (props: unknown) => unknown)(section.props)
     const agent = elements(render(loaded)).find(
       (node) => typeof node.type === 'function' && node.props.id === 'custom',
@@ -250,13 +497,22 @@ it.each(['save', 'delete'] as const)(
     const card = () => (agent.type as (props: unknown) => unknown)(agent.props)
     let current = () => render(card)
     if (operation === 'delete') {
-      const remove = elements(current()).find(
-        (node) => text(node) === en.remove && typeof node.props.onClick === 'function',
+      const menu = elements(current()).find((node) => typeof node.props.onSelect === 'function')!
+      ;(menu.props.onSelect as (id: string) => void)('delete')
+      const prompt = elements(current()).find((node) => typeof node.props.onCancel === 'function')!
+      reset()
+      current = () => render(() => (prompt.type as (props: unknown) => unknown)(prompt.props))
+      const pending = elements(current()).find(
+        (node) => text(node) === en.confirmRemoveAgent && typeof node.props.onClick === 'function',
       )!
-      ;(remove.props.onClick as () => void)()
-      const confirm = elements(current())
-        .filter((node) => text(node) === en.remove && typeof node.props.onClick === 'function')
-        .at(-1)!
+      expect(pending.props.disabled).toBe(true)
+      ;(pending.props.onClick as () => void)()
+      expect(panel.deleteAgent).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(text(current())).toContain(en.removeNone))
+      const confirmation = elements(current())
+      const confirm = confirmation.find(
+        (node) => text(node) === en.confirmRemoveAgent && typeof node.props.onClick === 'function',
+      )!
       ;(confirm.props.onClick as () => void)()
     } else {
       const edited = { ...agent.props, editing: true }
@@ -287,6 +543,7 @@ it('recomputes diagnostic search against the current language with a stable tran
     auditTimeline: vi.fn(async () => ({
       ok: true,
       value: {
+        sessionId: 'session',
         entries: [
           {
             seq: 1,
@@ -304,7 +561,7 @@ it('recomputes diagnostic search against the current language with a stable tran
         hasMore: false,
       },
     })),
-    recoverySnapshot: vi.fn(async () => ({ ok: true, value: { kind: 'healthy' } })),
+    recoverySnapshot: vi.fn(async () => ({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } })),
   }
   const view = createAcpAuditView(remote as never)
   const current = () => render(() => unwrap(() => view({ sessionId: 'session', t: copy.t } as never)))

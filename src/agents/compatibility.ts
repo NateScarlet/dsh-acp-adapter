@@ -7,8 +7,9 @@ import { isCodeBuddyPeer, codebuddySessionOptions } from './codebuddy.ts'
 import { isAnonymousCodeBuddyLaunch } from '../contract/codebuddy-profile.ts'
 import { codexModelProbeOptions } from './codex.ts'
 import { devinModelProbeOptions, devinToolDiscoveryInstructions } from './devin.ts'
-import { qwenHasModelSpecificConfiguration } from './qwen.ts'
+import { isOpenCodePeer } from './opencode.ts'
 
+export { isClaudeQuestion } from './claude.ts'
 export { isOpenCodeQuestion } from './opencode.ts'
 
 export function executableOverrideEnvFor(runtime: AcpAgentId | undefined): string | undefined {
@@ -20,7 +21,7 @@ export function executableOverrideEnvFor(runtime: AcpAgentId | undefined): strin
 export function toolDiscoveryInstructions(runtime: string | undefined): string {
   return runtime === 'devin'
     ? devinToolDiscoveryInstructions
-    : 'Use your MCP client’s supported discovery operations for this server to obtain the tool definitions you need. A truncated or partial catalog is not evidence that a tool is unavailable; retrieve the missing definitions before calling it.'
+    : 'Use supported discovery operations to fetch the needed definitions, including entries missing from a truncated catalog.'
 }
 
 export function modelProbeOptions(
@@ -42,17 +43,24 @@ export function modelProbeOptions(
 
 /** These are observed protocol identities, not catalog names or profile ids. */
 export function hasModelSpecificConfiguration(agentName: string | undefined): boolean {
-  return isCodeBuddyPeer(agentName) || qwenHasModelSpecificConfiguration(agentName)
+  return isCodeBuddyPeer(agentName)
 }
 
-/** Peers verified to report their selected model on both session creation and restoration. */
+/** Named peers report their model on creation and restoration. Only verified launches qualify anonymously. */
+function switchablePeer(
+  agentName: string | undefined,
+  profile?: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
+): 'opencode' | 'codebuddy' | undefined {
+  if (isOpenCodePeer(agentName)) return 'opencode'
+  if (agentName === undefined ? isAnonymousCodeBuddyLaunch(profile) : isCodeBuddyPeer(agentName)) return 'codebuddy'
+  return undefined
+}
+
 export function supportsAgentManagedModels(
   agentName: string | undefined,
   profile?: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
 ): boolean {
-  return agentName === undefined
-    ? isAnonymousCodeBuddyLaunch(profile)
-    : isCodeBuddyPeer(agentName) || agentName === 'OpenCode'
+  return switchablePeer(agentName, profile) !== undefined
 }
 
 /** An anonymous CodeBuddy handshake can become named across versions; it cannot become OpenCode. */
@@ -61,11 +69,8 @@ export function sameSwitchableAgent(
   live: string | undefined,
   profile: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
 ): boolean {
-  return (
-    supportsAgentManagedModels(saved, profile) &&
-    supportsAgentManagedModels(live, profile) &&
-    (saved === 'OpenCode') === (live === 'OpenCode')
-  )
+  const previous = switchablePeer(saved, profile)
+  return previous !== undefined && previous === switchablePeer(live, profile)
 }
 
 export function sessionCompatibilityOptions(

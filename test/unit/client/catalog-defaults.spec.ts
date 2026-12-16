@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { buildCatalogEntries, catalogInstallUrl } from '../../../src/client/data/catalog.ts'
 
 describe('snapshot-owned launch defaults', () => {
-  it('marks Qwen adapter coverage independently of registry version and generic runtime identity', () => {
+  it('keeps Qwen Code discoverable in the unverified catalog with its upstream launch defaults', () => {
     const entries = buildCatalogEntries(
       [
         { id: 'future-agent', name: 'Future Agent', version: '99' },
@@ -13,15 +13,15 @@ describe('snapshot-owned launch defaults', () => {
       },
     )
     expect(entries.map((entry) => [entry.id, entry.verification])).toEqual([
-      ['qwen-code', 'adapter-tested'],
       ['future-agent', 'unverified'],
+      ['qwen-code', 'unverified'],
     ])
-    expect(entries[0]).toMatchObject({ version: '100', command: 'qwen', args: ['--acp'] })
+    expect(entries[1]).toMatchObject({ version: '100', command: 'qwen', args: ['--acp'] })
     expect(entries[0]?.runtime).toBeUndefined()
     expect(entries[1]?.runtime).toBeUndefined()
   })
 
-  it.each(['codex-acp', 'claude-acp', 'devin', 'future-agent'])(
+  it.each(['codex-acp', 'claude-acp', 'devin', 'opencode', 'future-agent'])(
     'uses new snapshot args/env and package command for %s',
     (id) => {
       const agent = { id, name: id, version: '2', distribution: { npx: { package: `${id}@2` } } }
@@ -43,6 +43,8 @@ describe('snapshot-owned launch defaults', () => {
   it.each([
     ['devin', 'devin'],
     ['claude-acp', 'claude-agent-acp'],
+    ['opencode', 'opencode'],
+    ['opencode-v2', ''],
     ['poolside', ''],
   ])('supplements only known installed binary commands for %s', (id, command) => {
     const agent = {

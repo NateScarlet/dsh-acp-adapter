@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
+import { composeEntries, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
+import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import {
+  authenticatedBootstrap,
   assertComposedDump,
   assertAcpConfigSentinel,
   assertOnlyBundleCompositionChanged,
@@ -58,6 +61,17 @@ describe('DSH clean-install gate contracts', () => {
     expect(() => assertOnlyBundleCompositionChanged(after, stockPreset)).not.toThrow()
   })
 
+  it('applies an existing name-qualified profile override to the original native row inside its compatibility group', () => {
+    const legacy = loadOverlayPatches(
+      'dsh',
+      fileURLToPath(new URL('../../legacy-acp-preset.patch.yml', import.meta.url)),
+    )
+    const previousOverride = { id: 'preset-acp-adapter', name: '@deepseek-ai/dsh-agent-preset', disabled: true }
+    const [group] = composeEntries([[...legacy, previousOverride]])
+    expect(group?.group).toBe(true)
+    expect(group?.config).toEqual([expect.objectContaining(previousOverride)])
+  })
+
   it('still rejects changes to the user default or a same-id tool in a native preset', () => {
     const before = stockPreset + adapterRow
     const changedTool = stockPreset.replace("process.platform === 'win32'", 'true') + adapterRow + acpPreset
@@ -72,6 +86,7 @@ describe('DSH clean-install gate contracts', () => {
     expect(() => assertBundleRemoved(stockPreset)).not.toThrow()
     expect(() => assertBundleRemoved(stockPreset + adapterRow)).toThrow(/dsh-acp-adapter remains/)
     expect(() => assertBundleRemoved(stockPreset + acpPreset)).toThrow(/preset-acp-adapter remains/)
+    expect(() => assertBundleRemoved(stockPreset + '- id: acp-legacy-presets\n')).toThrow(/acp-legacy-presets remains/)
   })
 
   it('parses an isolated host and tarball without touching user profile state', () => {
@@ -133,8 +148,19 @@ describe('DSH clean-install gate contracts', () => {
   })
 
   it('rejects legacy and development files from a published tarball', () => {
-    const valid = ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/client.js', 'README.md', 'LICENSE']
+    const valid = [
+      'package.json',
+      'cordis.patch.yml',
+      'legacy-acp-preset.patch.yml',
+      'lib/index.js',
+      'lib/client.js',
+      'README.md',
+      'LICENSE',
+    ]
     expect(() => assertTarballEntries(valid)).not.toThrow()
+    expect(() => assertTarballEntries(valid.filter((file) => file !== 'legacy-acp-preset.patch.yml'))).toThrow(
+      /legacy-acp-preset/,
+    )
     expect(() => assertTarballEntries([...valid, 'experiments/old/RESULTS.md'])).toThrow(/forbidden development/)
     expect(() => assertTarballEntries([...valid, 'lib/host-compat/agent-loop.js'])).toThrow(/forbidden development/)
   })
@@ -180,6 +206,25 @@ describe('DSH clean-install gate contracts', () => {
     expect(safe).toContain('token=<redacted>')
   })
 
+  it.each(['missing', 'rejected', 'unrelated', 'wrong-shape'])(
+    'rejects a healthy Web page with a %s plugin RPC',
+    async (failure) => {
+      const result = await authenticatedBootstrap('http://localhost/launch', async (input, init) => {
+        if (String(input).endsWith('/launch'))
+          return new Response(null, { status: 303, headers: { 'set-cookie': 'session=fixture' } })
+        if (String(input).endsWith('/')) return new Response('<html>DeepSeek Harness</html>')
+        if (failure === 'missing') return new Response(null, { status: 404 })
+        const { rpcId } = JSON.parse(String(init?.body))
+        return Response.json({
+          type: 'server-response',
+          rpcId: failure === 'unrelated' ? 'other' : rpcId,
+          result: { ok: failure !== 'rejected', value: failure === 'wrong-shape' ? {} : { providers: [] } },
+        })
+      })
+      expect(result.status).toBe(failure === 'missing' ? 404 : 502)
+    },
+  )
+
   it('waits for the startup URL and retries a transient authenticated 401', async () => {
     const outputs = ['starting', 'dsh web: http://127.0.0.1:3199/?token=launch-secret']
     let outputIndex = 0
@@ -193,6 +238,10 @@ describe('DSH clean-install gate contracts', () => {
         fetchedBeforeUrl = true
       if (url.includes('?token=')) {
         return new Response(null, { status: 303, headers: { 'set-cookie': 'dsh-session=cookie-secret; Path=/' } })
+      }
+      if (url.endsWith('/api/dshAcp/ownedProviderRoutes')) {
+        const { rpcId } = JSON.parse(String(_init?.body))
+        return Response.json({ type: 'server-response', rpcId, result: { ok: true, value: { providers: [] } } })
       }
       rootAttempts += 1
       return rootAttempts === 1 ? new Response(null, { status: 401 }) : new Response('<__DSH_BOOT__>', { status: 200 })
@@ -211,7 +260,7 @@ describe('DSH clean-install gate contracts', () => {
       await vi.runAllTimersAsync()
       const result = await pending
       expect(result.status).toBe(200)
-      expect(requests).toHaveLength(4)
+      expect(requests).toHaveLength(5)
       expect(fetchedBeforeUrl).toBe(false)
     } finally {
       vi.useRealTimers()
@@ -233,6 +282,10 @@ if (process.argv[process.argv.indexOf('--port') + 1] !== '0') process.exit(2)
 const server = createServer((req, res) => {
   if (req.url.startsWith('/?token=')) {
     res.writeHead(303, { 'set-cookie': 'fixture=session; Path=/', location: '/' }).end()
+  } else if (req.url === '/api/dshAcp/ownedProviderRoutes' && req.headers.cookie === 'fixture=session') {
+    let data = ''
+    req.on('data', (chunk) => {data += chunk})
+    req.on('end', () => res.end(JSON.stringify({type:'server-response',rpcId:JSON.parse(data).rpcId,result:{ok:true,value:{providers:[]}}})))
   } else if (req.headers.cookie === 'fixture=session') {
     res.end('<__DSH_BOOT__>')
   } else res.writeHead(401).end()

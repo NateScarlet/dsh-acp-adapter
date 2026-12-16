@@ -1,9 +1,11 @@
+import { liveProjectionSnapshot } from '../../support/projections.ts'
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createApprovalChildrenReader } from '../../../src/host/subagent/approval-children.ts'
+import { createApprovalChildrenReader, PendingChildApprovals } from '../../../src/host/subagent/approval-children.ts'
 
 function harness() {
+  const pending = new PendingChildApprovals()
   const live = new Map<string, Agent>()
   const roots = new Map<Agent, Agent>()
   const rows: any[] = []
@@ -72,7 +74,7 @@ function harness() {
       return rows
     },
   }
-  const projections = { snapshot: (session: Agent['session']) => ({ values: facts.get(session.id) }) }
+  const projections = { getProjections: (session: Agent['session']) => liveProjectionSnapshot(facts.get(session.id)) }
   const services: Record<string, unknown> = {
     agents,
     subagents,
@@ -90,11 +92,57 @@ function harness() {
     setListing: (value: typeof listing) => {
       listing = value
     },
-    read: createApprovalChildrenReader(ctx, (provider) => provider === 'acp-test'),
+    projections,
+    pending,
+    read: createApprovalChildrenReader(ctx, (provider) => provider === 'acp-test', pending),
   }
 }
 
 describe('managed ACP approval descendants', () => {
+  it.each([{ registered: false }, { error: true }, { seq: -1 }])(
+    'does not forward a pending approval with incomplete ownership %o',
+    async (fault) => {
+      const h = harness()
+      h.add('root')
+      const worker = h.add('worker', 'root')
+      const receipt = { requestId: 'ask', toolCallId: 'write' }
+      const finish = h.pending.open(worker, receipt)
+      const read = h.projections.getProjections
+      h.projections.getProjections = (session) => {
+        const view = read(session)
+        view.meta.acpExecution = { registered: true, error: false, seq: 0, ...fault }
+        return view
+      }
+      expect(h.pending.current(worker)).toEqual(receipt)
+      const rows = await h.read('root')
+      expect(rows).toEqual([])
+      expect(h.pending.current(worker)).toEqual(receipt)
+      finish()
+    },
+  )
+
+  it('only publishes the unique active receipt belonging to the currently owned child instance', async () => {
+    const h = harness()
+    h.add('root')
+    const child = h.add('worker', 'root')
+    const first = { requestId: 'ask-one', toolCallId: 'write' }
+    const later = { requestId: 'ask-two', toolCallId: 'write' }
+    const abort = new AbortController()
+    const finishFirst = h.pending.open(child, first, abort.signal)
+    const receipt = async () => (await h.read('root'))[0]?.pendingApproval
+    expect(await receipt()).toEqual(first)
+    const finishLater = h.pending.open(child, later)
+    expect(await receipt()).toBeUndefined()
+    abort.abort()
+    expect(await receipt()).toEqual(later)
+    finishFirst()
+    expect(await receipt()).toEqual(later)
+    h.add('worker', 'root')
+    expect(await receipt()).toBeUndefined()
+    finishLater()
+    expect(h.pending.current(child)).toBeUndefined()
+  })
+
   it.each(['native', 'acp-test'])('reads named descendants under a %s root while Team is off', async (provider) => {
     const h = harness()
     h.add('root', undefined, { provider })
@@ -125,6 +173,17 @@ describe('managed ACP approval descendants', () => {
     h.add('observed', 'root', { observed: true })
     h.add('inherited', 'root', { inherited: true })
     h.add('detached', 'root', { detached: true })
+    expect(await h.read('root')).toEqual([])
+  })
+
+  it('finds restored members by their durable model choice before their first request', async () => {
+    const h = harness()
+    h.add('root')
+    const child = h.add('reviewer', 'root')
+    Object.assign(child, { options: {}, model: { current: () => ({ provider: 'acp-test', model: 'review' }) } })
+    Object.assign(child.session, { requestHeader: () => undefined })
+    expect(await h.read('root')).toMatchObject([{ sessionId: 'reviewer' }])
+    Object.assign(child.session, { requestHeader: () => ({ config: { provider: 'native' } }) })
     expect(await h.read('root')).toEqual([])
   })
 

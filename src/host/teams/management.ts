@@ -20,6 +20,21 @@ export function createTeamManagement(
   modelDependencies?: MemberModelDependencies,
 ): NonNullable<AcpRemoteServiceDeps['teamManagement']> {
   const models = modelDependencies === undefined ? undefined : createMemberModels(ctx, modelDependencies)
+  function readInteraction(id: string) {
+    const root = ctx.get('agents', false)?.get(id as SessionId)
+    const policy = ctx.get('acpDelegationPolicy', false)
+    if (!root || !policy || captureSubagentTree(ctx, root)?.root !== root) return null
+    const settings = policy.read(id)
+    const provider =
+      root.model.current()?.provider ?? root.session.requestHeader()?.config.provider ?? root.options.provider
+    return {
+      ...settings,
+      availableBeforeMembers:
+        settings.interaction !== null ||
+        (provider !== undefined && owns(provider)) ||
+        ctx.get('agentTeams', false)?.isEnabled(root) === true,
+    }
+  }
   const resolveLead = async (id: string) => {
     const agent = ctx.get('agents', false)?.get(id as SessionId)
     if (agent === undefined) return observeDormantSubagentRoot(ctx, id as SessionId)
@@ -75,6 +90,15 @@ export function createTeamManagement(
     return { ...facts, models: choices, writable: facts.writable && owner.member.child?.status !== 'running' }
   }
   return {
+    readInteraction,
+    async setInteraction(id, interaction) {
+      const policy = ctx.get('acpDelegationPolicy', false)
+      if (!policy) throw new Error('ACP_TEAM_LEAD_UNAVAILABLE')
+      await policy.write(id, interaction)
+      const saved = readInteraction(id)
+      if (!saved) throw new Error('ACP_TEAM_LEAD_UNAVAILABLE')
+      return saved
+    },
     async members(id, canRead) {
       const tree = await resolveLead(id)
       if (tree === undefined) return []
@@ -116,7 +140,7 @@ export function createTeamManagement(
       return result
     },
     models: memberModels,
-    async selectModel(lead, id, model) {
+    async selectModel(lead, id, model, authorize) {
       const view = await memberModels(lead, id)
       if (!view.writable || !view.models.some((item) => item.id === model))
         throw new Error('ACP_TEAM_MODEL_READ_ONLY_OR_UNAVAILABLE')
@@ -129,6 +153,7 @@ export function createTeamManagement(
           code: 'ACP_MODEL_SWITCH_UNAVAILABLE',
         })
       await models!.save(id, owner.provider, model, () => {
+        authorize?.()
         if (!owner.current() || owner.member.child?.status === 'running') throw new Error('ACP_TEAM_MEMBER_BUSY')
       })
       return await memberModels(lead, id)

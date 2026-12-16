@@ -1,5 +1,8 @@
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { boundSession } from '../../support/session.ts'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
@@ -11,7 +14,7 @@ import {
 } from '@deepseek-ai/dsh-attachment'
 import LlmRuntime, { createUserMessage, markAgentLoopRequest, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -56,10 +59,12 @@ async function harness(settings: { routeModel?: string; exposeModelConfig?: bool
     await ctx.plugin(LlmRuntime),
     await ctx.plugin(SystemPrompt, {}),
     await ctx.plugin(ToolRuntime),
+    await ctx.plugin(MemorySessionDataService),
+    await ctx.plugin(SessionStore),
     await ctx.plugin(SessionProjectionRegistry),
     await ctx.plugin(AgentRegistry),
   ]
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   cleanup.push(async () => {
     for (const fiber of fibers.reverse()) await fiber.dispose()
   })
@@ -169,7 +174,7 @@ async function harness(settings: { routeModel?: string; exposeModelConfig?: bool
     imageSupported: boolean | undefined,
     content: ContentBlock[] = [{ type: 'text', text: 'Begin' }],
   ) => {
-    const session = Session.create(SessionId(id))
+    const session = boundSession(ctx, SessionId(id))
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 0 })
     const message = createUserMessage({ source: { kind: 'user' }, content })

@@ -10,6 +10,7 @@ export const CREATOR_BUNDLE = '@local/acp-creator-fixture'
 export interface CreatorPlan {
   label: string
   fixtureAvailable: boolean
+  requiredTools?: string[]
   calls: { name: string; arguments?: Record<string, unknown> }[]
 }
 export interface CreatorRecord {
@@ -62,8 +63,8 @@ export async function creatorTurn(session: MockSession, msg: PromptMessage, peer
       names,
       model: session.configOptions?.find((option) => option.id === 'model')?.currentValue ?? null,
     })
-    for (const name of ['skill', 'cordis_inspect_list', 'cordis_inspect_query', 'plugin_manager']) {
-      if (!names.includes(name)) throw new Error(`Creator capability missing: ${name}`)
+    for (const name of plan.requiredTools ?? ['skill', 'cordis_inspect', 'plugin_manager']) {
+      if (!names.includes(name)) throw new Error(`Required capability missing: ${name}`)
     }
     if (names.includes(CREATOR_TOOL) !== plan.fixtureAvailable)
       throw new Error(`Fixture catalog did not match enabled state: ${plan.fixtureAvailable}`)
@@ -86,17 +87,6 @@ export async function creatorTurn(session: MockSession, msg: PromptMessage, peer
       if (result.isError) throw new Error(`${call.name}: ${text}`)
       if (call.name === 'plugin_manager' && JSON.parse(text).application !== 'applied')
         throw new Error(`Plugin change did not apply live: ${text}`)
-      if (
-        call.name === 'skill' &&
-        (!text.includes('<skill_content name="dsh-doc">') || !text.includes('references/plugin-development.md'))
-      )
-        throw new Error('Official creator skill did not load through DSH')
-      if (
-        call.name === 'read' &&
-        call.arguments?.file_path?.toString().endsWith('/references/plugin-development.md') &&
-        !text.includes('Persistent Harness plugins')
-      )
-        throw new Error('Official plugin development reference did not load through DSH read')
       if (call.name === CREATOR_TOOL && !text.includes('E2E_CREATOR_CAPABILITY_OK'))
         throw new Error('Installed fixture did not execute')
       peer.sendUpdate(session.id, {

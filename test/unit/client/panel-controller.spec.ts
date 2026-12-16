@@ -9,30 +9,65 @@ import {
 } from '../../../src/client/data/logic.ts'
 import type { AcpHealthRequest, AcpHealthView } from '../../../src/contract/remote.ts'
 
-it('changes the shared approval switch without writing any model preference or rechecking an Agent', async () => {
-  const health = vi.fn()
+it('pins the verified reviewer and opts in atomically, refusing stale catalogs and identities', async () => {
+  const selection = { profileId: 'generic', model: 'work/fast', identity: '0123456789abcdef' }
+  const health = vi.fn().mockResolvedValue({
+    ok: true,
+    value: view([
+      {
+        ...row('generic', '2.3.2'),
+        reviewIdentity: selection.identity,
+        openCodeReviewModels: [{ id: selection.model, name: 'Fast' }],
+      },
+    ]),
+  })
   const { controller, mutate } = panel(health)
-  await controller.setAiApproval(true)
-  await controller.setDevinReviewModel('model-2')
+  expect(await controller.selectReviewModel(selection, true)).toBe('refused')
+  await controller.refreshHealth()
+  expect(await controller.selectReviewModel({ ...selection, model: 'work/missing' }, true)).toBe('refused')
+  expect(await controller.selectReviewModel({ ...selection, identity: '1111111111111111' }, true)).toBe('refused')
+  await controller.selectReviewModel(selection, true)
   await controller.setAiApproval(false)
   expect(mutate.mock.calls).toEqual([
-    [[{ op: 'set', path: ['aiApproval'], value: true }], 1],
-    [[{ op: 'set', path: ['devinReviewModel'], value: 'model-2' }], 1],
+    [
+      [
+        { op: 'set', path: ['reviewSelection'], value: selection },
+        { op: 'set', path: ['aiApproval'], value: true },
+        { op: 'set', path: ['highRiskAction'], value: 'deny' },
+      ],
+      1,
+    ],
     [[{ op: 'set', path: ['aiApproval'], value: false }], 1],
   ])
-  expect(health).not.toHaveBeenCalled()
+  expect(health).toHaveBeenCalledTimes(1)
   controller.dispose()
 })
 
-it('sets one OpenCode profile’s model and restores its session default independently of approval', async () => {
+it('stores legacy preset overrides without changing the default mode or other settings', async () => {
   const { controller, mutate } = panel(vi.fn())
-  await controller.setOpenCodeReviewModel('generic', 'work/fast')
-  await controller.setOpenCodeReviewModel('generic', '')
-  await expect(controller.setOpenCodeReviewModel('removed', 'work/fast')).rejects.toThrow()
+  await controller.setLegacyAcpPreset(false)
+  await controller.setLegacyAcpPreset(true)
+  await controller.setLegacyAcpPreset(undefined)
   expect(mutate.mock.calls).toEqual([
-    [[{ op: 'set', path: ['agents', 'generic', 'openCodeReviewModel'], value: 'work/fast' }], 1],
-    [[{ op: 'unset', path: ['agents', 'generic', 'openCodeReviewModel'] }], 1],
+    [[{ op: 'set', path: ['legacyAcpPreset'], value: false }], 1],
+    [[{ op: 'set', path: ['legacyAcpPreset'], value: true }], 1],
+    [[{ op: 'unset', path: ['legacyAcpPreset'] }], 1],
   ])
+  controller.dispose()
+})
+
+it('retains manual high-risk decisions when upgrading a previously enabled account', async () => {
+  const { controller, mutate } = panel(vi.fn(), { aiApproval: true })
+  await controller.setAiApproval(false)
+  expect(mutate).toHaveBeenCalledWith(
+    [
+      { op: 'set', path: ['aiApproval'], value: false },
+      { op: 'set', path: ['highRiskAction'], value: 'ask' },
+    ],
+    1,
+  )
+  await controller.setHighRiskAction('deny')
+  expect(mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['highRiskAction'], value: 'deny' }], 1)
   controller.dispose()
 })
 
@@ -56,12 +91,13 @@ it.each([
     args: ['acp'],
     env: { LANG: 'en_US.UTF-8', API_KEY: 'previous' },
     openCodeReviewModel: 'local/private-review',
+    openCodeProjectTools: [{ directory: '/projects/demo', tool: 'todo_write' }],
   }
   publishAgent('work', profile)
   const edited = { ...profile, env: { ...profile.env, [key]: value } }
   expect(await controller.saveAgent('work', draftFromAgent('work', edited))).toBeUndefined()
   expect(mutate).toHaveBeenCalledWith([{ op: 'set', path: ['agents', 'work'], value: edited }], 1)
-  expect(health.mock.calls).toEqual([[{ recheck: true, agentId: 'work' }]])
+  expect(health.mock.calls).toEqual([[{ recheck: true, agentId: 'work', afterSave: true }]])
   controller.dispose()
 })
 
@@ -83,14 +119,14 @@ function view(rows: readonly AcpProviderHealth[]): AcpHealthView {
   return { providers: rows, liveSessions: null }
 }
 
-function panel(health: (request?: AcpHealthRequest) => Promise<unknown>) {
+function panel(health: (request?: AcpHealthRequest) => Promise<unknown>, preferences: { aiApproval?: boolean } = {}) {
   const existing = { name: 'Existing', command: 'existing-acp', args: [], env: {} }
   let agents: Record<string, AcpAgentConfig> = { devin: existing, generic: existing }
   const mutate = vi.fn<AcpPanelControllerDeps['mutate']>().mockResolvedValue(true)
   let changed: (() => void) | undefined
   const controller = new AcpPanelController({
     scope: {
-      getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: { agents } }),
+      getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: { agents, ...preferences } }),
       subscribe(listener) {
         changed = listener
         return () => {
@@ -118,6 +154,46 @@ function panel(health: (request?: AcpHealthRequest) => Promise<unknown>) {
 }
 
 describe('AcpPanelController targeted health checks', () => {
+  it('keeps passive progress separate from explicit checks and drops late reads after an edit', async () => {
+    const pending = deferred<{ ok: true; value: AcpHealthView }>()
+    const health = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        value: view([{ ...row('devin', 'old'), checking: true }, row('generic', '1')]),
+      })
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ ok: true, value: view([row('generic', '2')]) })
+    const { controller, store, publishAgent } = panel(health)
+    await controller.refreshHealth()
+    const follow = controller.refreshHealth()
+    expect(store.getSnapshot().health).toMatchObject({
+      status: 'ready',
+      checkingAgentIds: [],
+      rows: [{ checking: true }, { id: 'generic' }],
+    })
+    await controller.refreshAgentHealth('generic')
+    publishAgent('devin', { name: 'Edited', command: 'new-command', args: [], env: {} })
+    pending.resolve({ ok: true, value: view([row('devin', 'old'), row('generic', '1')]) })
+    await follow
+    expect(store.getSnapshot().health.rows).toEqual([row('generic', '2')])
+    expect(health.mock.calls).toEqual([[undefined], [undefined], [{ recheck: true, agentId: 'generic' }]])
+    controller.dispose()
+  })
+
+  it('marks all configured cards only for an explicit full check and clears progress on error', async () => {
+    const health = vi.fn().mockResolvedValue({ ok: false, error: { message: 'unreachable' } })
+    const { controller, store } = panel(health)
+    const read = controller.refreshHealth()
+    expect(store.getSnapshot().health.checkingAgentIds).toEqual([])
+    await read
+    const all = controller.refreshHealth(true)
+    expect(store.getSnapshot().health.checkingAgentIds).toEqual(['devin', 'generic'])
+    await all
+    expect(store.getSnapshot().health).toMatchObject({ status: 'unreachable', checkingAgentIds: [] })
+    controller.dispose()
+  })
+
   it('allows different agents concurrently, deduplicates the same agent, and merges only its row', async () => {
     const devin = deferred<{ ok: true; value: AcpHealthView }>()
     const generic = deferred<{ ok: true; value: AcpHealthView }>()
@@ -186,7 +262,7 @@ describe('AcpPanelController targeted health checks', () => {
     publishAgent('new-agent', config)
     write.resolve(true)
     expect(await saving).toBeUndefined()
-    const target = { recheck: true, agentId: 'new-agent' }
+    const target = { recheck: true, agentId: 'new-agent', afterSave: true }
     expect(health.mock.calls).toEqual([[undefined], [target]])
     expect(store.getSnapshot().health.checkingAgentIds).toEqual(['new-agent'])
 
@@ -200,7 +276,7 @@ describe('AcpPanelController targeted health checks', () => {
       ['generic', '1'],
       ['new-agent', '2'],
     ])
-    expect(health.mock.calls).toEqual([[undefined], [target], [target]])
+    expect(health.mock.calls).toEqual([[undefined], [target], [{ agentId: 'new-agent', recheck: true }]])
     expect(mutate).toHaveBeenCalledOnce()
     controller.dispose()
   })
@@ -224,7 +300,7 @@ describe('AcpPanelController targeted health checks', () => {
     await vi.waitFor(() =>
       expect(store.getSnapshot().health.rows.map(({ id }) => id)).toEqual(['generic', 'new-agent']),
     )
-    expect(health.mock.calls).toEqual([[{ recheck: true }], [{ recheck: true, agentId: 'new-agent' }]])
+    expect(health.mock.calls).toEqual([[{ recheck: true }], [{ recheck: true, agentId: 'new-agent', afterSave: true }]])
     controller.dispose()
   })
 
@@ -246,7 +322,7 @@ describe('AcpPanelController targeted health checks', () => {
     expect(await controller.deleteAgent(id)).toBeUndefined()
     publishAgent(id)
     await add(updated)
-    const target = { recheck: true, agentId: id }
+    const target = { recheck: true, agentId: id, afterSave: true }
     expect(health.mock.calls).toEqual([[target], [target]])
 
     replacement.resolve({ ok: true, value: view([row(id, 'replacement')]) })
@@ -272,7 +348,7 @@ describe('AcpPanelController targeted health checks', () => {
     pending.resolve({ ok: true, value: view([]) })
     await initial
     expect(health.mock.calls).toEqual(
-      action === 'rename' ? [[undefined], [{ recheck: true, agentId: 'renamed' }]] : [[undefined]],
+      action === 'rename' ? [[undefined], [{ recheck: true, agentId: 'renamed', afterSave: true }]] : [[undefined]],
     )
     if (action !== 'dispose') controller.dispose()
   })
@@ -290,7 +366,10 @@ describe('AcpPanelController targeted health checks', () => {
     ).toBeUndefined()
     old.resolve({ ok: true, value: view([row('generic', 'stale')]) })
     await obsolete
-    expect(health.mock.calls).toEqual([[{ recheck: true, agentId: 'generic' }], [{ recheck: true, agentId: 'new-id' }]])
+    expect(health.mock.calls).toEqual([
+      [{ recheck: true, agentId: 'generic' }],
+      [{ recheck: true, agentId: 'new-id', afterSave: true }],
+    ])
     expect(store.getSnapshot().health.rows.map(({ id }) => id)).toEqual(['new-id'])
     controller.dispose()
   })
@@ -357,7 +436,7 @@ describe('AcpPanelController targeted health checks', () => {
     await new Promise<void>((done) => setImmediate(done))
     expect(store.getSnapshot().health.rows).toEqual([])
     expect(store.getSnapshot().health.checkingAgentIds).toEqual([])
-    expect(health.mock.calls).toEqual([[undefined], [{ recheck: true, agentId: 'generic' }]])
+    expect(health.mock.calls).toEqual([[undefined], [{ recheck: true, agentId: 'generic', afterSave: true }]])
     controller.dispose()
   })
 

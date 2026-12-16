@@ -1,12 +1,20 @@
+import { user } from '../../support/profile-adapter.ts'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { withSessionFacts } from '../../support/session-facts.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import * as projectProbe from '../../../src/host/composition/opencode-project-probe.ts'
+import { tmpdir } from 'node:os'
+import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { BlockAssembler, createUserMessage, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
 import { ACP_AGENT_MANAGED_MODEL_ID } from '../../../src/contract/model-selection.ts'
 import { acpProbeConfigKey } from '../../../src/domain/session/agent-config.ts'
@@ -23,7 +31,6 @@ const profile = (command = 'agent', env: Record<string, string> = {}): AcpAgentC
   args: ['acp'],
   env,
 })
-const user = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 const request = (sessionId: string, messages: GenerateOptions['messages']) =>
   markAgentLoopRequest({ provider: 'acp-test', model: 'model-a', sessionId: sessionId as never, messages })
 const session = (message: UserMessage, seq = 2) =>
@@ -142,7 +149,7 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     expect(spawned).toBe(false)
   })
   it.each(['delivery', 'task'] as const)('checks the %s workspace before acquiring an ACP transport', async (part) => {
-    const identity = profileLaunchIdentityHash('test', profile())
+    const identity = profileLaunchIdentityHash('test', profile(), process.env, false)
     const launchScope = { workspaceId: 'original', cwd: '/workspace' }
     const source =
       part === 'delivery'
@@ -181,14 +188,21 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     expect(spawned).toBe(false)
     expect(ledger.records).toHaveLength(0)
   })
-  it('clears the exact dispatch guard when the working directory changes immediately before transmission', async () => {
+  it.each(['cwd', 'host'])('clears the dispatch guard when %s changes at the wire', async (change) => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    let remote = false
+    ctx.provide('sessions', { get: () => ({ id: 'transfer' }) } as never)
+    ctx.provide('workingDirectory', {
+      host: () => (remote ? { id: 'ssh-dev', cwd: '/workspace' } : undefined),
+    } as never)
     const launchScope = { workspaceId: null, cwd: '/workspace' }
     const message = createUserMessage({
       source: {
         kind: 'acp-handoff',
         operationId: 'transfer',
         part: 'delivery',
-        launchIdentity: profileLaunchIdentityHash('test', profile()),
+        launchIdentity: profileLaunchIdentityHash('test', profile(), process.env, false),
         launchScope,
       },
       content: [{ type: 'text', text: 'reviewed draft' }],
@@ -209,7 +223,8 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
         start: async () => undefined,
         prompt: async (...args) => {
           sawGuard = ledger.records.length === 1
-          live.transferLocation = { ...launchScope, cwd: '/different' }
+          if (change === 'cwd') live.transferLocation = { ...launchScope, cwd: '/different' }
+          else remote = true
           args[6]?.beforeDispatch?.()
           wireAttempts++
           return { stopReason: 'end_turn' } as never
@@ -222,6 +237,15 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
           ledger.records = ledger.records.filter((r) => r.key !== key)
         },
       },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ctx,
     )
     await expect(
       (async () => {
@@ -275,11 +299,164 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     await expect(adapter.listModels('acp-shared')).resolves.toEqual(models)
     await expect(service.health()).resolves.toMatchObject({ providers: [{ id: 'shared', probe: { status: 'ok' } }] })
     expect(spawns).toBe(1)
+    await expect(service.health({ recheck: true, afterSave: true, agentId: 'shared' })).resolves.toMatchObject({
+      providers: [{ id: 'shared', probe: { status: 'ok' } }],
+    })
+    expect(spawns).toBe(1)
     await expect(service.health({ recheck: true, agentId: 'shared' })).resolves.toMatchObject({
       providers: [{ id: 'shared', probe: { status: 'ok' } }],
     })
     await expect(adapter.listModels('acp-shared')).resolves.toEqual(models)
     expect(spawns).toBe(2)
+  })
+
+  it.each([
+    'projected',
+    'other runtime',
+    'unknown peer',
+    'edited launch',
+    'no discovery',
+    'no writer',
+    'no projection',
+    'other route',
+  ])('negotiates standard plans on the identified Codex conversation runtime: %s', async (scenario) => {
+    const peer = '@agentclientprotocol/codex-acp'
+    const config = { ...profile(), runtime: scenario === 'other runtime' ? ('claude' as const) : ('codex' as const) }
+    const message = user('Plan this change.')
+    const current = Object.assign(session(message), {
+      firstTurnAcpRoute: (provider: string) => provider === 'acp-test' && scenario !== 'other route',
+      ...(scenario !== 'no projection' && { publishPlan: () => {} }),
+    })
+    const probe = {
+      key: acpProbeConfigKey(scenario === 'edited launch' ? { ...config, command: 'previous' } : config),
+      at: Date.now(),
+      result: { kind: 'ok', models: [], agentInfo: { name: scenario === 'unknown peer' ? 'fixture' : peer } },
+    }
+    let enabled: boolean | undefined
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => config,
+      seam(),
+      () => current,
+      new Ledger(),
+      () => ({
+        listModels: async () => [],
+        probeSnapshot: () => (scenario === 'no discovery' ? undefined : (probe as never)),
+      }),
+      (opts) => {
+        enabled = opts.enablePlanUpdates === true
+        throw Error('captured runtime options')
+      },
+      { ...durableSidecar, ...(scenario !== 'no writer' && { applyPlanActivity: async () => undefined }) },
+    )
+    try {
+      await expect(
+        adapter
+          .stream(request('test', [message]))
+          [Symbol.asyncIterator]()
+          .next(),
+      ).rejects.toThrow('captured runtime options')
+      expect(enabled).toBe(scenario === 'projected')
+    } finally {
+      await adapter.close()
+    }
+  })
+
+  it.each([
+    { cached: 'absent', measured: true, selected: true, module: true, remote: false },
+    { cached: 'absent', measured: true, selected: true, module: false, remote: true },
+    { cached: 'expired', measured: true, selected: true, module: true, remote: false },
+    { cached: 'verified', measured: false, selected: true, module: false, remote: false },
+    { cached: 'absent', measured: false, selected: true, module: false, remote: false },
+    { cached: 'absent', measured: true, selected: false, module: false, remote: false },
+  ])('project launch $cached, measured=$measured, selected=$selected, remote=$remote', async (test) => {
+    using probe = vi
+      .spyOn(projectProbe, 'probeOpenCodeProjectPermissions')
+      .mockResolvedValue(test.measured ? { binary: process.execPath, identity: 'a'.repeat(64) } : undefined)
+    const directory = tmpdir()
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    ctx.provide('sessions', { get: () => ({ id: 'project-launch' }) } as never)
+    ctx.provide('workingDirectory', {
+      get: () => directory,
+      host: () => (test.remote ? { id: 'ssh-build', cwd: '/build' } : undefined),
+    } as never)
+    const originalConfig = '{"permission":{"bash":"ask"}}'
+    const config = {
+      ...profile('opencode', { OPENCODE_CONFIG_CONTENT: originalConfig }),
+      openCodeProjectTools: test.selected ? [{ directory, tool: 'todo_write' }] : [],
+    }
+    const { seam: local } = await sharedTestSubprocess()
+    const message = user('normal request')
+    const input = session(message)
+    input.header.cwd = directory
+    let prompts = 0
+    let injected: boolean | undefined
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => config,
+      {
+        ok: true,
+        seam: {
+          ...local,
+          localExecution: true,
+          resolveExecutable: async () => process.execPath,
+        },
+      },
+      () => input,
+      new Ledger(),
+      () => ({
+        listModels: async () => [],
+        probeSnapshot: () =>
+          test.cached === 'absent'
+            ? undefined
+            : ({
+                key: acpProbeConfigKey(config),
+                at: test.cached === 'expired' ? 0 : Date.now(),
+                result: { kind: 'ok', models: [], agentInfo: { name: 'OpenCode', version: 'nightly' } },
+              } as never),
+      }),
+      (options) => ({
+        acpSessionId: 'project-launch',
+        start: async () => {
+          const launch = await options.prepareLaunch(options.config, options.cwd)
+          try {
+            injected = !!launch.openCodeProjectPermissions
+            expect(launch.env.OPENCODE_CONFIG_CONTENT).toBe(originalConfig)
+            if (injected) {
+              expect(launch.spawnPlan?.argv[0]).toBe(process.execPath)
+              expect(JSON.parse(launch.spawnPlan!.env.OPENCODE_CONFIG_CONTENT!).plugins).toHaveLength(1)
+            } else {
+              expect(launch.spawnPlan?.argv).toEqual(['opencode', 'acp'])
+              expect(launch.spawnPlan?.env.OPENCODE_CONFIG_CONTENT).toBe(originalConfig)
+            }
+          } finally {
+            await launch.close?.()
+          }
+        },
+        prompt: async () => {
+          prompts++
+          return { stopReason: 'end_turn' }
+        },
+        close: async () => {},
+      }),
+      durableSidecar,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ctx,
+    )
+    for await (const _chunk of adapter.stream(request('project-launch', [message]))) {
+      /* drain */
+    }
+    expect(injected).toBe(test.module)
+    expect(probe).toHaveBeenCalledTimes(test.selected && !test.remote ? 1 : 0)
+    expect(prompts).toBe(1)
   })
 
   it('forwards the V3 host system message while admitting only the current input', async () => {
@@ -337,21 +514,65 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
       }),
       durableSidecar,
     )
-    const systemA = { ...user('HOST_SYSTEM_A'), role: 'system' as const, source: { kind: 'system-prompt' as const } }
-    const turn1 = request('strip-redundant-request', [systemA, currentMessage])
+    const systemA = {
+      ...user('HOST_SYSTEM_A'),
+      role: 'system' as const,
+      source: {
+        kind: 'system-prompt' as const,
+        reset: true as const,
+        sections: [{ name: 'policy', state: 'active' as const, order: 1, contentIndex: 0 }],
+      },
+    }
+    const identity = {
+      ...user('You are an AI agent powered by DeepSeek Harness.'),
+      role: 'system' as const,
+      source: {
+        kind: 'system-prompt' as const,
+        sections: [{ name: 'harness:identity', state: 'active' as const, order: -1000, contentIndex: 0 }],
+      },
+    }
+    const turn1 = request('strip-redundant-request', [systemA, identity, currentMessage])
     for await (const chunk of adapter.stream(turn1)) void chunk
     expect(JSON.stringify(sent[0])).toContain('HOST_SYSTEM_A')
+    expect(JSON.stringify(sent[0])).toContain('The client for this conversation is DeepSeek Harness.')
 
     currentMessage = user('turn 2')
-    const turn2 = request('strip-redundant-request', [systemA, currentMessage])
-    for await (const chunk of adapter.stream(turn2)) void chunk
-    expect(JSON.stringify(sent[1])).not.toContain('HOST_SYSTEM_A')
+    const systemB = {
+      ...systemA,
+      content: [
+        { type: 'text' as const, text: 'REPLACEMENT_NOTICE' },
+        { type: 'text' as const, text: 'HOST_SYSTEM_B' },
+      ],
+      source: {
+        kind: 'system-prompt' as const,
+        sections: [{ name: 'policy', state: 'active' as const, order: 1, contentIndex: 1, noticeIndex: [0] }],
+      },
+    }
+    for await (const chunk of adapter.stream(
+      request('strip-redundant-request', [systemA, identity, user('earlier'), systemB, currentMessage]),
+    ))
+      void chunk
+    expect(JSON.stringify(sent[1])).toContain('HOST_SYSTEM_B')
+    expect(JSON.stringify(sent[1])).not.toMatch(/HOST_SYSTEM_A|REPLACEMENT_NOTICE/)
 
-    currentMessage = user('turn 3')
-    const systemB = { ...user('HOST_SYSTEM_B'), role: 'system' as const, source: { kind: 'system-prompt' as const } }
-    const turn3 = request('strip-redundant-request', [systemB, currentMessage])
-    for await (const chunk of adapter.stream(turn3)) void chunk
-    expect(JSON.stringify(sent[2])).toContain('HOST_SYSTEM_B')
+    currentMessage = user('after compaction')
+    const rebuilt = { ...systemA, content: [{ type: 'text' as const, text: 'HOST_SYSTEM_B' }] }
+    for await (const chunk of adapter.stream(request('strip-redundant-request', [rebuilt, identity, currentMessage])))
+      void chunk
+    expect(JSON.stringify(sent[2])).not.toContain('Current host instructions')
+
+    const retired = {
+      ...systemB,
+      source: {
+        kind: 'system-prompt' as const,
+        sections: [{ name: 'policy', state: 'retired' as const, noticeIndex: [0] }],
+      },
+    }
+    currentMessage = user('after withdrawal')
+    for await (const chunk of adapter.stream(request('strip-redundant-request', [rebuilt, retired, currentMessage])))
+      void chunk
+    expect(JSON.stringify(sent[3])).toContain('No additional host instructions')
+    expect(JSON.stringify(sent[3])).not.toMatch(/HOST_SYSTEM_B|REPLACEMENT_NOTICE/)
   })
 
   it.each(['native', 'ptc'] as const)(
@@ -359,12 +580,17 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     async (mode) => {
       const ctx = new Context()
       await ctx.plugin(SessionStore)
+      await ctx.plugin(MemorySessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
+      if (mode === 'ptc') {
+        ctx.provide('ptcRuntime', { language: 'typescript', programFormat: 'function-body' } as never)
+        new PtcToolRegistry(ctx, { name: 'run_code' }).mountRoot()
+      } else ctx.tools.setRoot(new NativeToolRegistry())
       await ctx.plugin(AcpSessionFacts)
       try {
-        const native = ctx.sessions.create(SessionId('native-before-acp'), { meta: { cwd: '/workspace' } })
+        const native = await createLiveSession(ctx, { id: SessionId('native-before-acp'), meta: { cwd: '/workspace' } })
         ctx.provide('workingDirectory', { get: () => '/workspace' } as never)
         const appendContext = (kind: string, text: string) => {
           const message = createUserMessage({
@@ -396,6 +622,10 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
         )
         native.append('turn/start', { turn: 1 })
         native.append('step/start', { turn: 1, step: 0 })
+        const toolStep = ToolStep.capture(ctx.tools, agent)
+        const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent, session: native, toolStep })
+        for (const { message, intent } of assembly.systemUpdates(false))
+          native.append('system/message', { turn: 1, step: 0, message }, intent)
         const current = user('Current question')
         native.append('user/message', current, { surfaceOp: 'append' })
         const nativeView = acpSessionView(ctx, native)!
@@ -421,13 +651,9 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
           }),
           durableSidecar,
         )
-        const currentRouteTools =
-          mode === 'native'
-            ? [{ name: 'skill', description: 'Load DSH skill.', parameters: { type: 'object', properties: {} } }]
-            : [{ name: 'run_code', description: 'Run DSH code.', parameters: { type: 'object', properties: {} } }]
         for await (const _chunk of adapter.stream({
           ...request('native-before-acp', [user('older native question'), current]),
-          tools: currentRouteTools as never,
+          tools: assembly.tools,
         })) {
           /* drain */
         }
@@ -805,7 +1031,11 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
           close: async () => undefined,
         }
       },
-      durableSidecar,
+      {
+        ...durableSidecar,
+        hasUncertainDispatch: async (sessionId) =>
+          ledger.records.some((record) => record.dshSessionId === sessionId && record.state === 'dispatch-uncertain'),
+      },
     )
     for await (const _chunk of adapter.stream(request('old-session', [first]))) {
       /* drain */

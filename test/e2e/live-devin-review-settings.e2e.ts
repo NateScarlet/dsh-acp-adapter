@@ -17,6 +17,7 @@ import { launchAdapterWorld, root } from './scaffold.ts'
 async function controls(page: Page, language: 'en' | 'zh') {
   const copy = language === 'en' ? en : zh
   const detail = await openAcpPluginDetail(page, language)
+  await detail.getByText(copy.approvalSettings, { exact: true }).click()
   const section = detail.getByRole('region', { name: copy.aiApproval, exact: true })
   const toggle = section.getByRole('switch', { name: copy.aiApproval, exact: true })
   await toggle.waitFor()
@@ -24,7 +25,7 @@ async function controls(page: Page, language: 'en' | 'zh') {
   return {
     section,
     toggle,
-    model: section.getByRole('button', { name: copy.reviewModelFor.replace('{name}', 'Devin'), exact: true }),
+    model: section.getByRole('button', { name: copy.reviewModel, exact: true }),
   }
 }
 
@@ -71,18 +72,16 @@ it.skipIf(process.env.DSH_E2E_LIVE_DEVIN_REVIEW_SETTINGS !== '1')(
       await connectFreshWorkspace(page, host.workspaceCwd)
       const english = await controls(page, 'en')
       expect(await english.toggle.getAttribute('aria-checked')).toBe('false')
-      expect(await english.model.count()).toBe(0)
+      await english.model.waitFor()
       await english.toggle.click()
-      await expect.poll(() => english.model.innerText()).toContain(savedDefault?.name ?? DEFAULT_DEVIN_REVIEW_MODEL)
-      if (!savedDefault) await english.section.getByText(en.reviewModelMissing, { exact: true }).waitFor()
-      await english.model.scrollIntoViewIfNeeded()
-      await page.screenshot({ path: join(output, 'en-settings.png'), animations: 'disabled' })
-      await english.model.click()
       const menu = page.getByRole('menu')
-      await menu.getByRole('menuitem', { name: alternative.name, exact: true }).waitFor()
+      await menu.getByRole('menuitem', { name: `Devin · ${alternative.name}`, exact: true }).waitFor()
       await page.screenshot({ path: join(output, 'en-models.png'), animations: 'disabled' })
-      await menu.getByRole('menuitem', { name: alternative.name, exact: true }).click()
-      await expect.poll(saved).toMatchObject({ aiApproval: true, devinReviewModel: alternative.id })
+      await menu.getByRole('menuitem', { name: `Devin · ${alternative.name}`, exact: true }).click()
+      await expect.poll(saved).toMatchObject({
+        aiApproval: true,
+        reviewSelection: { profileId: 'devin', model: alternative.id, identity: facts?.reviewIdentity },
+      })
       await expect.poll(() => english.model.innerText()).toContain(alternative.name)
 
       await host.ctx.settings.replace('locale', { preference: 'zh' })
@@ -94,13 +93,19 @@ it.skipIf(process.env.DSH_E2E_LIVE_DEVIN_REVIEW_SETTINGS !== '1')(
       await chinese.model.scrollIntoViewIfNeeded()
       expect(await chinese.section.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
       await chinese.model.click()
-      await page.getByRole('menuitem', { name: initial.name, exact: true }).click()
-      await expect.poll(saved).toMatchObject({ aiApproval: true, devinReviewModel: initial.id })
+      await page.getByRole('menuitem', { name: `Devin · ${initial.name}`, exact: true }).click()
+      await expect.poll(saved).toMatchObject({
+        aiApproval: true,
+        reviewSelection: { profileId: 'devin', model: initial.id, identity: facts?.reviewIdentity },
+      })
       await expect.poll(() => chinese.model.innerText()).toContain(initial.name)
       await page.screenshot({ path: join(output, 'zh-settings-390.png'), animations: 'disabled' })
       await chinese.toggle.click()
-      await expect.poll(saved).toMatchObject({ aiApproval: false, devinReviewModel: initial.id })
-      await expect.poll(() => chinese.model.count()).toBe(0)
+      await expect.poll(saved).toMatchObject({
+        aiApproval: false,
+        reviewSelection: { profileId: 'devin', model: initial.id, identity: facts?.reviewIdentity },
+      })
+      await expect.poll(() => chinese.model.innerText()).toContain(initial.name)
     } finally {
       await browser?.close()
       try {

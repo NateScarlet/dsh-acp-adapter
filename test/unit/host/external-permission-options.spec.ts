@@ -1,8 +1,10 @@
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { detachedSession } from '../../support/session.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import ApprovalService, { type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type * as acp from '@agentclientprotocol/sdk'
@@ -59,10 +61,11 @@ function decided(records: readonly AcpPermissionAuditRecord[]) {
 async function fixture({ service = true, profile = 'antigravity', policy = 'ask', locale = 'en' } = {}) {
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   const fiber = service ? await ctx.plugin(AcpPermissionPolicy) : undefined
-  const session = Session.create(SessionId(`external-policy-${contexts.length}`))
+  const session = detachedSession(SessionId(`external-policy-${contexts.length}`))
   session.append('turn/start', { turn: 1 })
   session.append('approval/policy', { policy: policy === 'never' ? 'never' : 'ask' })
   // Same minimal Agent seam as the owning approval tests; Cordis dispatch and
@@ -112,6 +115,52 @@ async function fixture({ service = true, profile = 'antigravity', policy = 'ask'
 }
 
 describe('complete ACP options with an explicitly installed machine policy', () => {
+  it.each([false, true])('offers only Host-verified bridge identity to the policy (binary %s)', async (binary) => {
+    const f = await fixture()
+    const seen: AcpExternalPolicyRequest[] = []
+    const rule = async (input: AcpExternalPolicyRequest) => {
+      seen.push(input)
+      return input.dshTool?.name === 'present' ? ('allow-once' as const) : ('deny-once' as const)
+    }
+    f.ctx.on('dsh-acp/permission-policy', rule)
+    f.ctx.on('dsh-acp/binary-permission-policy', rule)
+    const params = request()
+    if (binary) params.options = params.options.filter((option) => option.kind !== 'allow_always')
+    params.toolCall.name = 'present'
+    params.toolCall._meta = { dshTool: { name: 'present' } }
+    expect(await f.handle(params)).toEqual(selected('deny'))
+    expect(await createAcpNativePermissionHandler({ ...f.deps, verifiedToolName: 'present' })(params)).toEqual(
+      selected('once'),
+    )
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).not.toHaveProperty('dshTool')
+    expect(seen[1]?.dshTool).toEqual({ name: 'present' })
+    expect(Object.isFrozen(seen[1]?.dshTool)).toBe(true)
+    expect(f.ask).not.toHaveBeenCalled()
+  })
+  it('scopes verified board reads to the live DSH root and withdraws the answer if Teams is disabled', async () => {
+    const f = await fixture()
+    let enabled = true
+    f.ctx.provide('agents', {
+      get: (id: string) => (id === f.agent.id ? f.agent : undefined),
+    } as unknown as Context['agents'])
+    f.ctx.provide('subagents', { rootOf: () => f.agent } as unknown as Context['subagents'])
+    f.ctx.provide('agentTeams', { isEnabled: () => enabled } as unknown as Context['agentTeams'])
+    const seen: AcpExternalPolicyRequest[] = []
+    f.ctx.on('dsh-acp/permission-policy', async (input) => {
+      seen.push(input)
+      enabled = false
+      return 'allow-once'
+    })
+    const params = request()
+    params.toolCall._meta = { team: { rootSessionId: 'foreign', role: 'teammate' } }
+    const handle = createAcpNativePermissionHandler({ ...f.deps, verifiedToolName: 'team_task_list' })
+    expect(await handle(params)).toEqual(cancelled)
+    expect(seen[0]?.dshTool).toEqual({ name: 'team_task_list', team: { rootSessionId: f.agent.id, role: 'lead' } })
+    expect(Object.isFrozen(seen[0]?.dshTool?.team)).toBe(true)
+    expect(f.ask).not.toHaveBeenCalled()
+  })
+
   it.each(['empty', 'next', 'human', 'malformed'] as const)(
     'preserves OpenCode review and explicit human decisions when a mounted policy chain is %s',
     async (step) => {
@@ -130,7 +179,11 @@ describe('complete ACP options with an explicitly installed machine policy', () 
         f.ctx.on('dsh-acp/permission-policy', rule)
         f.ctx.on('dsh-acp/binary-permission-policy', rule)
       }
-      const review = vi.fn(async () => ({ risk: 'not_high' as const, reason: 'Routine read' }))
+      const review = vi.fn(async () => ({
+        risk: 'not_high' as const,
+        authorization: 'within_scope' as const,
+        reason: 'Routine read',
+      }))
       const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async ({ questions }) => ({
         answers: [{ id: questions[0]!.id, selected: ['Deny'] }],
       }))
@@ -138,7 +191,15 @@ describe('complete ACP options with an explicitly installed machine policy', () 
         getAgent: f.deps.getAgent,
         approval: f.deps.approval,
         audit: f.deps.audit,
-        riskReviewer: { agent: 'opencode', model: 'provider/model', policyVersion: '1', review },
+        riskReviewer: {
+          actor: 'opencode' as const,
+          actorProfileId: 'opencode',
+          reviewProfileId: 'opencode',
+          agent: 'opencode',
+          model: 'provider/model',
+          policyVersion: '1',
+          review,
+        },
         permissionQuestions: { ask },
       })
       for (const binary of [false, true]) {
@@ -275,6 +336,26 @@ describe('complete ACP options with an explicitly installed machine policy', () 
     expect(f.ask).toHaveBeenCalledOnce()
   })
 
+  it.each(['binary', 'rich'] as const)(
+    'offers only bridge-verified Devin tools to the opt-in %s policy',
+    async (surface) => {
+      const f = await fixture({ profile: 'devin' })
+      const input = request()
+      if (surface === 'binary') input.options = [input.options[0]!, input.options[2]!]
+      const event = surface === 'rich' ? 'dsh-acp/permission-policy' : 'dsh-acp/binary-permission-policy'
+      const provider = vi.fn(async () => 'allow-once' as const)
+      f.ctx.on(event, provider)
+      const handler = createAcpNativePermissionHandler({ ...f.deps, verifiedToolName: 'read' })
+      expect(await handler(input)).toEqual(selected('once'))
+      expect(provider).toHaveBeenCalledWith(
+        expect.objectContaining({ dshTool: { name: 'read' } }),
+        expect.any(Function),
+      )
+      expect(f.ask).not.toHaveBeenCalled()
+      expect(decided(f.records).decisionVia).toBe('external-policy')
+    },
+  )
+
   it('keeps ordinary binary approval on its native chain', async () => {
     const f = await fixture()
     const provider = vi.fn(async () => 'deny-once' as const)
@@ -318,7 +399,7 @@ describe('complete ACP options with an explicitly installed machine policy', () 
       expect(surface?.split('\n')[0]).toBe(locale === 'zh' ? '审批规则：' + scope : 'Approval rule: ' + scope)
       expect(surface).toContain('printf fixture-only')
     }
-    expect(binary).toContain('Deny')
+    expect(binary).not.toMatch(/Allow once|Deny/)
     expect(rich.options?.map((option) => option.label)).toEqual(['Allow once', 'Always allow', 'Deny'])
     expect(f.feedback).not.toHaveBeenCalled()
   })
@@ -548,7 +629,7 @@ describe('complete ACP options with an explicitly installed machine policy', () 
 
   it('isolates two live Agent scopes sharing the same external call ID', async () => {
     const f = await fixture()
-    const secondSession = Session.create(SessionId('second-policy-agent'))
+    const secondSession = detachedSession(SessionId('second-policy-agent'))
     secondSession.append('turn/start', { turn: 1 })
     const second = { ctx: f.ctx, session: secondSession, id: secondSession.id, status: 'running' } as Agent
     const firstScope = createScope(f.ctx, f.agent)

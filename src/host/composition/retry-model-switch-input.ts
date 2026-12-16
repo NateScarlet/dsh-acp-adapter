@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import { RemoteError, type Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { unsentModelSwitchRecord, unsentModelSwitchSchema } from '../../domain/session/unsent-model-switch.ts'
 import { acpCanonicalHash16, modeIntentBindingKey, type AcpSidecar } from '../../persistence/sidecar.ts'
@@ -76,11 +77,17 @@ export async function retryModelSwitchInput(
   if (resolved === undefined || 'error' in resolved) throw unavailable()
   const { agent } = resolved
   await agent.runMaintenance(async (maintenanceSignal) => {
-    const currentRoute = () =>
-      agent.model.current() ??
-      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter'
-        ? ctx.get('agentDefaultModel', false)?.currentSelection()
-        : undefined)
+    const legacyPreset = () => ctx.get('agentPresets', false)?.composedPreset(agent.ctx) === 'acp-adapter'
+    const firstTurnDraft = () =>
+      ticket.committed && !agent.session.header.isSeeded && permitsOrdinaryModelScope(ctx, agent)
+        ? readSessionFacts(ctx, agent.session).firstTurnOptions
+        : undefined
+    const currentRoute = () => {
+      const selected = agent.model.current()
+      if (selected) return selected
+      const fallback = ctx.get('agentDefaultModel', false)?.currentSelection()
+      return legacyPreset() || firstTurnDraft()?.provider === fallback?.provider ? fallback : undefined
+    }
     const current = currentRoute()
     if (current === undefined) throw unavailable()
     if (message.content.some((block) => block.type === 'image')) {
@@ -99,7 +106,12 @@ export async function retryModelSwitchInput(
       !authorized() ||
       ctx.get('agents', false)?.get(id) !== agent ||
       ctx.get('sessions', false)?.get(id) !== agent.session ||
-      (ctx.get('agentPresets', false)?.composedPreset(agent.ctx) !== 'acp-adapter' &&
+      (!legacyPreset() &&
+        !(
+          firstTurnDraft()?.provider === current.provider &&
+          binding?.status === 'ok' &&
+          binding.binding.committedPromptOrdinal === 0
+        ) &&
         !permitsManagedModelScope(ctx, agent, current.model) &&
         !(
           canSwitchNamed?.(current.provider) &&

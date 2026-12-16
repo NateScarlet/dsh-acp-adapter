@@ -23,7 +23,6 @@ it('revokes a title-only manual target without granting identity or cancelling i
   )
   const tools = {
     get: (name: string) => definitions.get(name),
-    executable: (name: string) => definitions.get(name),
   }
   owner.provide('tools', tools as never)
   const listeners = new Map<string, () => void>()
@@ -83,7 +82,7 @@ it('revokes a title-only manual target without granting identity or cancelling i
   expect(lease.permissionSignal!(native)).toBeUndefined()
 })
 
-it.each(['unchanged', 'ended', 'replaced'] as const)(
+it.each(['unchanged', 'ended', 'replaced', 'unattended'] as const)(
   'rechecks the captured Codex manual elicitation admission at reply time without a tools/change event (%s)',
   async (change) => {
     const target = new AbortController()
@@ -141,6 +140,7 @@ it.each(['unchanged', 'ended', 'replaced'] as const)(
       cwd: process.cwd(),
       prepareLaunch: async () => ({ argv, env: {}, spawnPlan: { argv, env: {} } }),
       createMcpLease: async () => lease,
+      unattendedQuestionReason: () => (change === 'unattended' ? 'Human approval required' : undefined),
       onPermissionRequest: async () => ({ outcome: { outcome: 'cancelled' } }),
       onElicitationRequest: async (_params, signal) => {
         shown.resolve(signal)
@@ -149,10 +149,25 @@ it.each(['unchanged', 'ended', 'replaced'] as const)(
     })
     cleanups.push(() => runtime.close())
     const received: string[] = []
-    const prompt = runtime.prompt([{ type: 'text', text: 'Ask the Host tool permission' }], ({ update }) => {
-      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
-        received.push(update.content.text)
-    })
+    const onDelegationBlocked = vi.fn()
+    const prompt = runtime.prompt(
+      [{ type: 'text', text: 'Ask the Host tool permission' }],
+      ({ update }) => {
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
+          received.push(update.content.text)
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { onDelegationBlocked },
+    )
+    if (change === 'unattended') {
+      expect((await prompt).stopReason).toBe('end_turn')
+      expect(JSON.parse(received.join(''))).toEqual({ action: 'cancel' })
+      expect(onDelegationBlocked).toHaveBeenCalledWith('Human approval required')
+      return
+    }
     const signal = await shown.promise
     expect(signal?.aborted).toBe(false)
     if (change === 'ended') currentAdmission.active = false

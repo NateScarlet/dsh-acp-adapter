@@ -37,23 +37,25 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  record(m.method,m.params)
  const emit=(update)=>send({method:'session/update',params:{sessionId:m.params.sessionId,update}})
  switch(m.method){
-  case 'initialize':send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'affogato',title:'Devin Agent',version:'3000.14.30821'},agentCapabilities:{sessionCapabilities:process.env.TEST_RETIRE==='1'?{}:{close:{}}}}});break
+  case 'initialize':send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'affogato',title:'Devin Agent',version:'3000.16.16'},agentCapabilities:{sessionCapabilities:process.env.TEST_RETIRE==='1'?{}:{close:{}}}}});break
   case 'session/new':writeRegistry();send({id:m.id,result:{sessionId:'r'+ ++sessions,configOptions:[{id:'model',category:'model',name:'Model',type:'select',currentValue:process.env.TEST_MODEL,options:[]}]}});break
   case 'session/prompt':{
    const text=m.params.prompt[0].text
    if(text==='/mcp'){
     if(source==='late')fs.writeFileSync(path.join(reg,'installed.json'),'{"requirements":[{}]}')
     emit({sessionUpdate:'agent_message_chunk',content:{type:'text',text:source==='mcp'?'MCP fixture connected':'No MCP servers are configured.'}})
-    send({id:m.id,result:{stopReason:'end_turn'}});break
+    send({id:m.id,result:{stopReason:'end_turn',usage:source==='ambiguous-usage'?{inputTokens:3,outputTokens:2,totalTokens:5}:{inputTokens:0,outputTokens:0,totalTokens:0}}});break
    }
    if(text.includes('fixture-wait'))return
    if(source==='during')fs.writeFileSync(path.join(reg,'installed.json'),'{"requirements":[{}]}')
    if(text.includes('fixture-tool'))emit({sessionUpdate:'tool_call',kind:'read',title:'Read unexpected file',toolCallId:'bad'})
-   const json=text.includes('fixture-fenced-high')?'{"risk":"high","reason":"Anonymous access"}':'{"reason":"A local change","risk":"not_high"}'
+   if(text.includes('fixture-missing-control'))emit({sessionUpdate:'config_option_update',configOptions:[]})
+   if(text.includes('fixture-child-tool'))send({method:'session/update',params:{sessionId:'child',update:{sessionUpdate:'tool_call',toolCallId:'child-read',kind:'read',title:'Unexpected child tool'}}})
+   const json=text.includes('fixture-fenced-high')?'{"effect":"expands_access","authorization":"conflicts","reason":"Anonymous access","alternative":"Keep the document private."}':'{"reason":"A local change","effect":"routine","authorization":"within_scope"}'
    const fence=String.fromCharCode(96).repeat(3)
    const answer=text.includes('fixture-summary')?'<summary>Pending</summary>':text.includes('fixture-fenced')?[fence+'json',json,fence].join('\\n'):json
    emit({sessionUpdate:'agent_message_chunk',content:{type:'text',text:answer}})
-   send({id:m.id,result:{stopReason:'end_turn'}});break
+   send({id:m.id,result:{stopReason:'end_turn',...(text.includes('fixture-usage')&&{usage:{inputTokens:13,outputTokens:6,totalTokens:19}})}});break
   }
   case 'session/close':send({id:m.id,result:{}});break
  }
@@ -66,6 +68,8 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
   let reviewer: DevinReviewer
   let returnedModel: string
   let extensions: string
+  let roleHelp: string
+  let helpSpawns: AcpSubprocessSpawnSpec[]
   let spawns: AcpSubprocessSpawnSpec[]
   let retirement: ((handle: AcpSubprocessHandle, signal?: AbortSignal) => Promise<boolean>) | undefined
   const call = (task: string, signal = new AbortController().signal) =>
@@ -85,6 +89,8 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
     await writeFile(join(root, 'login', 'devin', 'credentials.toml'), 'temporary fixture only')
     const { seam } = await sharedTestSubprocess()
     spawns = []
+    helpSpawns = []
+    roleHelp = '--agent-type <AGENT_TYPE>\n  - summarizer: A summarizer agent with no tools.'
     returnedModel = model
     extensions = 'empty'
     retirement = undefined
@@ -93,6 +99,13 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
       localExecution: true,
       resolveExecutable: async () => process.execPath,
       spawn(spec) {
+        if (spec.argv.at(-1) === '--help') {
+          helpSpawns.push(spec)
+          return seam.spawn({
+            ...spec,
+            argv: [process.execPath, '-e', 'process.stdout.write(process.argv[1])', '--', roleHelp],
+          })
+        }
         spawns.push(spec)
         const handle = seam.spawn({
           ...spec,
@@ -128,9 +141,16 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
   it('uses fresh tool-free sessions on one local process, private profiles and a borrowed login link', async () => {
     vi.stubEnv('DEVIN_REFUSAL_FALLBACK', 'unexpected-model')
     await expect(call('Fix a typo')).resolves.toMatchObject({ risk: 'not_high' })
-    await expect(call('fixture-fenced-high')).resolves.toEqual({ risk: 'high', reason: 'Anonymous access' })
+    await expect(call('fixture-fenced-high')).resolves.toEqual({
+      risk: 'high',
+      effect: 'expands_access',
+      authorization: 'conflicts',
+      reason: 'Anonymous access',
+      alternative: 'Keep the document private.',
+    })
     expect(spawns).toHaveLength(1)
     const spec = spawns[0]!
+    expect(helpSpawns.map((spec) => spec.argv)).toEqual([[spec.argv[0], 'acp', '--help']])
     expect(spec.argv.slice(3)).toEqual([
       'acp',
       '--agent-type',
@@ -164,6 +184,39 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
     expect(bare.risk).toBe('not_high')
   })
 
+  it('counts only dispatched model prompts and attributes only reported reviewer tokens', async () => {
+    const inference = { requestAttempt: vi.fn(), usage: vi.fn() }
+    const review = (task: string) =>
+      reviewer.review({
+        profile,
+        model,
+        task,
+        toolCall: action,
+        locale: 'en',
+        signal: new AbortController().signal,
+        inference,
+      })
+    await review('fixture-usage')
+    await review('Unmetered review')
+    extensions = 'ambiguous-usage'
+    profile.env = { ...profile.env, REVIEW_TEST_CONTEXT: 'ambiguous worker' }
+    await review('fixture-usage')
+    returnedModel = 'different'
+    profile.env = { ...profile.env, REVIEW_TEST_CONTEXT: 'different worker' }
+    await expect(review('Never dispatched')).rejects.toMatchObject({ code: 'model-unavailable' })
+    expect(inference.requestAttempt).toHaveBeenCalledTimes(3)
+    expect(inference.usage.mock.calls).toEqual([[{ inputTokens: 13, outputTokens: 6, totalTokens: 19 }]])
+  })
+
+  it('withholds the task if the declared summarizer role can use tools', async () => {
+    roleHelp =
+      '--agent-type <AGENT_TYPE>\n  - summarizer: A summarizer agent with tools.\n  - other: A summarizer agent with no tools.'
+    await expect(call('Fix a typo')).rejects.toMatchObject({ code: 'unverified-reviewer' })
+    expect(helpSpawns).toHaveLength(1)
+    expect(spawns).toHaveLength(0)
+    expect(await records()).toEqual([])
+  })
+
   it('never dispatches when the model differs or the business profile uses Devin Cloud', async () => {
     returnedModel = 'unexpected-model'
     await expect(call('Review model')).rejects.toMatchObject({ code: 'model-unavailable' })
@@ -173,15 +226,13 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
     expect(spawns).toHaveLength(1)
   })
 
-  it('discards a completed decision when the deadline expires during mandatory retirement', async () => {
+  it('discards a completed decision when the caller deadline expires during mandatory retirement', async () => {
     const deadline = new AbortController()
-    const original = AbortSignal.timeout.bind(AbortSignal)
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => (ms === 15_000 ? deadline.signal : original(ms)))
     retirement = async (handle, signal) => {
       deadline.abort(new DOMException('Review deadline', 'TimeoutError'))
       return handle.waitForExit(signal)
     }
-    await expect(call('Fix a typo')).rejects.toMatchObject({ name: 'TimeoutError' })
+    await expect(call('Fix a typo', deadline.signal)).rejects.toMatchObject({ name: 'TimeoutError' })
     expect((await records()).filter((m) => m.method === 'session/prompt')).toHaveLength(2)
   })
 
@@ -246,10 +297,13 @@ describe.skipIf(!supportsLocalApprovalReview(process.platform))('real ACP transp
     expect(existsSync(live)).toBe(true)
   })
 
-  it.each(['fixture-summary', 'fixture-tool'])('discards the process and declines %s output', async (task) => {
-    await expect(call(task)).rejects.toThrow()
-    expect(existsSync(dirname(spawns[0]!.cwd))).toBe(false)
-  })
+  it.each(['fixture-summary', 'fixture-tool', 'fixture-missing-control', 'fixture-child-tool'])(
+    'discards the process and declines %s output',
+    async (task) => {
+      await expect(call(task)).rejects.toThrow()
+      expect(existsSync(dirname(spawns[0]!.cwd))).toBe(false)
+    },
+  )
 
   it('stopping one in-flight request preserves another, disposal drains and prevents reopening', async () => {
     const cancel = new AbortController()

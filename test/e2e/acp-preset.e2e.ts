@@ -1,27 +1,39 @@
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-compaction'
+import { NativePermissionFixture } from './fixtures/native-permission.ts'
+import { expectAnchoredMenu } from './composer-dropdown.ts'
 import type { TestBrowser } from './browser.ts'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchAdapterWorld, root } from './scaffold.ts'
-import type { ComposerProbe } from './fixtures/render-probe/client.ts'
+import { openCompanion } from './companion.ts'
 import type { AcpRemoteService } from '../../src/remote/service.ts'
 import { firstTurnOptionsRecord } from '../../src/domain/session/first-turn-options.ts'
 
-it('adds an optional ACP preset without replacing defaults or native compositions', async () => {
-  const host = await launchAdapterWorld({ renderProbe: true })
+const isolationModes = ['default', 'scriptandstyle'] as const
+it.each(isolationModes)('keeps ACP preset controls scoped with %s isolation', async (isolation) => {
+  const isolated = isolation === 'scriptandstyle'
+  const host = await launchAdapterWorld({
+    renderProbe: true,
+    extraPatches: isolated ? ['- id: dsh-acp-adapter\n  __unstable_enable_client_isolation: scriptandstyle\n'] : [],
+  })
   let browser: TestBrowser | undefined
   let restoreWrite: (() => void) | undefined
   const delayedWrite = Promise.withResolvers<void>()
   const durable = Promise.withResolvers<void>()
-  const evidence = join(root, '.local/e2e-acp-preset')
+  const evidence = join(root, isolated ? '.local/e2e-acp-preset-isolated' : '.local/e2e-acp-preset')
   mkdirSync(evidence, { recursive: true })
   try {
+    await host.ctx.settings.replace('dsh-acp-adapter', { legacyAcpPreset: true, agents: {} })
+    await vi.waitFor(async () =>
+      expect((await host.ctx.agentPresets.list()).map(({ id }) => id)).toContain('acp-adapter'),
+    )
     const roster = await host.ctx.agentPresets.remoteExportList()
     for (const id of ['standard', 'ptc', 'minimal', 'cordis', 'acp-adapter']) {
       expect(roster.presets.find((row) => row.id === id)).toEqual(expect.objectContaining({ id }))
@@ -44,6 +56,7 @@ it('adds an optional ACP preset without replacing defaults or native composition
       '---\nname: acp-preset-fixture\ndescription: Verify the optional ACP preset.\n---\nACP_PRESET_SKILL_CONTENT\n',
     )
     await host.ctx.settings.replace('dsh-acp-adapter', {
+      legacyAcpPreset: true,
       agents: {
         codex: {
           name: 'Preset fixture',
@@ -54,12 +67,14 @@ it('adds an optional ACP preset without replacing defaults or native composition
             HOME: host.workspaceCwd,
             MOCK_SCENARIO: 'regression',
             MOCK_PROFILE: 'codex',
+            MOCK_EXTRA_SETTING: '1',
             MOCK_LOG: join(host.workspaceCwd, 'agent.log'),
           },
         },
       },
     })
     await vi.waitFor(() => expect(host.ctx.llm.listProviders().some((p) => p.id === 'acp-codex')).toBe(true))
+    host.ctx.effect(() => host.ctx.llm.registerAdapter(['native-permission'], new NativePermissionFixture()))
     await host.ctx.agentDefaultModel.saveSelection({ provider: 'acp-codex', model: 'mock-model-a' })
     const service = host.ctx.get('dshAcp') as AcpRemoteService
     await service.health({ agentId: 'codex', recheck: true })
@@ -97,37 +112,104 @@ it('adds an optional ACP preset without replacing defaults or native composition
       await menu.waitFor({ state: 'hidden' })
     }
     await page.setViewportSize({ width: 1440, height: 1000 })
-    const card = page.locator('[data-conversation-session]').first()
+    const mainComposer = page
+      .locator('[data-conversation-session]')
+      .filter({ has: page.getByRole('button', { name: 'ACP', exact: true }) })
+    const mainId = SessionId((await mainComposer.getAttribute('data-conversation-session'))!)
+    const card = page.locator(`[data-conversation-session="${mainId}"]`)
     const nativePermission = card.locator('[data-slot="conversation.input.permission"] button').first()
-    const agentMode = card.locator('[data-acp-permission-replacement] button').first()
-    await expect.poll(() => agentMode.innerText()).toBe('Code')
+    const agentMode = card.locator('[data-acp-agent-menu-trigger]')
+    if (isolated) {
+      await expect.poll(() => page.locator('iframe[data-realm="@zaimokuza/dsh-acp-adapter"]').count()).toBe(1)
+      expect(
+        await page
+          .locator('style[data-plugin="@zaimokuza/dsh-acp-adapter"]')
+          .evaluateAll((styles) => styles.some((style) => style.textContent?.startsWith('@scope'))),
+      ).toBe(true)
+    }
+    await expect.poll(() => agentMode.textContent()).toBe('Code · Brief')
     expect(await nativePermission.isVisible()).toBe(false)
+    const extra = card.locator('[data-acp-expanded-setting]')
+    expect(await extra.count()).toBe(0)
+    await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: true })
+    await extra.waitFor()
+    await extra.click()
+    await page.getByRole('menuitem', { name: 'Detailed', exact: true }).waitFor()
+    await page.screenshot({ path: join(evidence, 'expanded-agent-settings.png') })
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await extra.waitFor({ state: 'hidden' })
+    await agentMode.click()
+    await page.getByRole('menuitem', { name: /^Verbosity/ }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: false })
+    await extra.waitFor({ state: 'hidden' })
     // Mount a second real, independently bound composer in this document. A global
     // CSS rule or a global priority override would remove its DSH permission entry.
     for (const preset of ['ptc', 'minimal', 'cordis', 'standard']) {
-      await page.evaluate(
-        ({ cwd, preset }) => (globalThis.__DSH_ACP_COMPOSER_PROBE__ as ComposerProbe).showCompanion(cwd, preset),
-        { cwd: host.workspaceCwd, preset },
-      )
-      const other = page.locator(`[data-test-companion="${preset}"]`)
-      await other.locator('[data-slot="conversation.input.permission"] button').first().waitFor()
-      expect(await other.locator('[data-acp-permission-replacement]').count()).toBe(0)
+      const other = await openCompanion(page, host.workspaceCwd, preset)
+      await other.locator('[data-acp-agent-menu-trigger]').waitFor()
+      expect(await other.locator('[data-slot="conversation.input.permission"] button').count()).toBe(0)
       expect(await agentMode.isVisible()).toBe(true)
     }
     const companion = page.locator('[data-test-companion="standard"]')
     await page.screenshot({ path: join(evidence, 'dedicated-and-standard-composers.png') })
     await page.evaluate(() => globalThis.__DSH_ACP_COMPOSER_PROBE__!.shadowPermission(true))
     await expect.poll(() => page.getByRole('button', { name: 'External permission control' }).count()).toBe(2)
-    expect(await card.locator('[data-acp-permission-replacement]').count()).toBe(0)
     await page.evaluate(() => globalThis.__DSH_ACP_COMPOSER_PROBE__!.shadowPermission(false))
+    // Wait for the external permission control to disappear in both composers.
+    await expect.poll(() => page.getByRole('button', { name: 'External permission control' }).count()).toBe(0)
+    await expect.poll(() => agentMode.textContent()).toBe('Code · Brief')
     await agentMode.click()
+    await expect.poll(() => agentMode.getAttribute('aria-expanded')).toBe('true')
     await page.getByRole('menuitem', { name: /^Plan\b/ }).waitFor()
+    const description = page.getByRole('menuitem', { name: /^Plan\b/ }).locator('small')
+    expect(await description.evaluate((el) => getComputedStyle(el).display)).toBe('block')
+    await expectAnchoredMenu(page.getByRole('menu'), agentMode, card.locator('[data-composer-card]'))
     await page.screenshot({ path: join(evidence, 'agent-options-before-first-message.png') })
-    await page.getByRole('menuitem', { name: 'DSH tool permissions', exact: true }).click()
-    const accessPicker = page.getByRole('option', { name: /Full access/i })
-    await accessPicker.waitFor()
+    expect(await page.getByRole('menuitem', { name: 'DSH tool permissions', exact: true }).count()).toBe(0)
     await page.keyboard.press('Escape')
-    await accessPicker.waitFor({ state: 'hidden' })
+    const mainDraft = card.locator('[data-composer-input]')
+    await writeComposerDraft(page, mainDraft, '/permission')
+    await mainDraft.press('Enter')
+    await page.getByText(/Agent menu\..*DSH tool permissions.*\/permission <preset>/).waitFor()
+    expect(await card.getByRole('option', { name: /Full access/i }).count()).toBe(0)
+    await writeComposerDraft(page, mainDraft, '')
+    const companionId = SessionId(
+      (await companion.locator('[data-conversation-session]').getAttribute('data-conversation-session'))!,
+    )
+    expect(companionId).not.toBe(mainId)
+    // Selecting a model also changes DSH's default for blank conversations.
+    // Pin this conversation before selecting a different model in its neighbor.
+    await host.ctx.sessionController.selectModel({ sessionId: mainId, provider: 'acp-codex', model: 'mock-model-a' })
+    await host.ctx.sessionController.selectModel({ sessionId: companionId, provider: 'native-permission', model: 'a' })
+    await vi.waitFor(() =>
+      expect(host.ctx.agentDefaultModel.currentSelection()).toMatchObject({
+        provider: 'native-permission',
+        model: 'a',
+      }),
+    )
+    const otherPermission = companion.locator('[data-slot="conversation.input.permission"] button').first()
+    await otherPermission.click()
+    const accessPicker = page.getByRole('menuitem', { name: /Full access/i })
+    await accessPicker.waitFor()
+    await expectAnchoredMenu(page.getByRole('menu'), otherPermission, companion.locator('[data-composer-card]'))
+    await page.screenshot({ path: join(evidence, 'native-permission-dropdown.png') })
+    await accessPicker.click()
+    const risk = page.getByRole('dialog', { name: 'Enable Full access?' })
+    await risk.waitFor()
+    expect(await risk.getByRole('button', { name: 'Enable Full access', exact: true }).isDisabled()).toBe(true)
+    await risk.getByRole('button', { name: 'Cancel', exact: true }).click()
+    expect(await otherPermission.getAttribute('aria-label')).not.toMatch(/Full access/i)
+    expect(await agentMode.textContent()).toBe('Code · Brief')
+    expect(await nativePermission.count()).toBe(0)
+    await host.ctx.sessionController.selectModel({
+      sessionId: companionId,
+      provider: 'acp-codex',
+      model: 'mock-model-a',
+    })
+    await otherPermission.waitFor({ state: 'detached' })
     await writeComposerDraft(page, page.locator('[data-composer-input]').first(), 'E2E_ACP_PRESET')
     const send = card.getByRole('button', { name: 'Send message', exact: true })
     expect(await send.evaluate((button) => button.closest('[data-slot]')?.getAttribute('data-slot'))).toBe(
@@ -148,24 +230,31 @@ it('adds an optional ACP preset without replacing defaults or native composition
     await vi.waitFor(() => expect(delayed).toHaveBeenCalledOnce())
     await card.locator('[data-acp-intent-pending]').waitFor()
     const draft = card.locator('[data-composer-input]')
+    const promptCount = () =>
+      readFileSync(join(host.workspaceCwd, 'agent.log'), 'utf8').split('--> session/prompt ').length - 1
     await draft.press('Enter')
     await send.click()
-    expect(readFileSync(join(host.workspaceCwd, 'agent.log'), 'utf8')).not.toContain('--> session/prompt ')
-    await writeComposerDraft(page, companion.locator('[data-composer-input]'), 'Independent draft')
+    expect(promptCount()).toBe(0)
+    await writeComposerDraft(page, companion.locator('[data-composer-input]'), 'Independent message')
+    const companionTurn = host.whenTurnSettled()
+    await companion.getByRole('button', { name: 'Send message', exact: true }).click()
+    expect(await companionTurn).toBe(
+      await companion.locator('[data-conversation-session]').getAttribute('data-conversation-session'),
+    )
+    expect(promptCount()).toBe(1)
     await expect.poll(() => agentMode.innerText(), { timeout: 10_000 }).toBe('Confirm Agent setting')
     await writeComposerDraft(page, draft, 'E2E_ACP_PRESET')
     await draft.press('Enter')
     await send.click()
-    expect(readFileSync(join(host.workspaceCwd, 'agent.log'), 'utf8')).not.toContain('--> session/prompt ')
+    expect(promptCount()).toBe(1)
     await agentMode.click()
     await page.getByRole('menuitem', { name: 'Use current Agent settings' }).click()
     await card.locator('[data-acp-intent-pending]').waitFor({ state: 'hidden' })
     // The option was appended, but neither the write reply nor the live stream
     // may release this composer's Send until the Host durability checkpoint settles.
-    const acpId = SessionId((await card.getAttribute('data-conversation-session'))!)
     const checkpoint = vi.fn()
     const offCheckpoint = host.ctx.on('session/flush', async (owner) => {
-      if (owner.id !== acpId) return
+      if (owner.id !== mainId) return
       checkpoint()
       await durable.promise
     })
@@ -176,11 +265,11 @@ it('adds an optional ACP preset without replacing defaults or native composition
     await card.locator('[data-acp-intent-pending]').waitFor()
     await draft.press('Enter')
     await send.click()
-    expect(readFileSync(join(host.workspaceCwd, 'agent.log'), 'utf8')).not.toContain('--> session/prompt ')
+    expect(promptCount()).toBe(1)
     durable.resolve()
     offCheckpoint()
     await card.locator('[data-acp-intent-pending]').waitFor({ state: 'hidden' })
-    const stored = await host.ctx.sessionPersistence.open(acpId, 'read')
+    const stored = await host.ctx.sessionPersistence.open(mainId, 'read')
     try {
       const record = (await stored.read()).events
         .map(pluginRecordOf)
@@ -189,7 +278,7 @@ it('adds an optional ACP preset without replacing defaults or native composition
     } finally {
       await stored.close()
     }
-    await expect.poll(() => agentMode.innerText()).toBe('Plan')
+    await expect.poll(() => agentMode.textContent()).toBe('Plan · Brief')
     restoreWrite()
     restoreWrite = undefined
     await page.evaluate(() => globalThis.__DSH_ACP_COMPOSER_PROBE__!.closeCompanion())
@@ -217,11 +306,14 @@ it('adds an optional ACP preset without replacing defaults or native composition
     })
     expect((await host.ctx.agentPresets.list()).some((row) => row.id === 'acp-adapter')).toBe(false)
     expect(host.ctx.agentPresets.presetForSession(agent.session)).toBe('acp-adapter')
-    expect(await manager.setBundleEnabled('@zaimokuza/dsh-acp-adapter', true)).toMatchObject({ application: 'applied' })
+    expect(await manager.setBundleEnabled('@zaimokuza/dsh-acp-adapter', true)).toMatchObject({
+      application: 'applied',
+    })
     expect((await host.ctx.agentPresets.resolve('acp-adapter')).broken).toBeUndefined()
     expect(host.ctx.agentPresets.defaultId).toBe('standard')
     await agentMode.waitFor()
-    expect(await nativePermission.isVisible()).toBe(false)
+    // The original ACP route remains selected while its control snapshot is stale.
+    expect(await nativePermission.count()).toBe(0)
     await page.getByRole('button', { name: /^Select model, current Mock Model A/ }).click()
     await page.getByRole('menuitem', { name: /^Model/ }).click()
     await page.getByRole('menuitemradio', { name: 'Mock Model B', exact: true }).click()
@@ -236,6 +328,7 @@ it('adds an optional ACP preset without replacing defaults or native composition
     expect(await switched).toBe(sessionId)
     await expect.poll(() => page.getByText('E2E_ACP_PRESET_OK', { exact: true }).count()).toBe(2)
     expect(agent.session.requestHeader()?.config.model).toBe('mock-model-b')
+    await expect.poll(() => nativePermission.count()).toBe(0)
     expect(host.ctx.agentPresets.defaultId).toBe('standard')
     expect(errors).toEqual([])
   } finally {
@@ -256,6 +349,7 @@ it('can resend the original message after the Agent refuses the pending model', 
     const fault = join(directory, 'fault')
     writeFileSync(fault, 'none')
     await host.ctx.settings.replace('dsh-acp-adapter', {
+      legacyAcpPreset: true,
       agents: {
         'switch-fixture': {
           name: 'Switch fixture',

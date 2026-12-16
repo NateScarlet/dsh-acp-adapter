@@ -54,6 +54,64 @@ const render = (element: ReactElement): ReactNode => {
   throw new Error('Expected a component or Context Provider in this render step')
 }
 
+describe('DSH program calls in ACP work details', () => {
+  const calls = [
+    { parentCallId: 'root', callId: 'first', name: 'read', seq: 11, time: 10, isError: false },
+    { parentCallId: 'root', callId: 'second', name: 'run_code', seq: 13, time: 12, isError: false },
+    { parentCallId: 'second', callId: 'nested', name: 'edit', seq: 12, time: 11, isError: true },
+  ]
+  it('renders a single ACP root with the original nested DSH identities and outcomes', () => {
+    const block = nativeActivityToolBlock(
+      withDetail({ toolName: 'run_code', hostProgramCalls: { rootCallId: 'root', calls } }),
+    )
+    expect(block.callId).toBe(nativeActivityToolBlock(withDetail({ toolName: 'run_code' })).callId)
+    expect(block.subCalls).toMatchObject([
+      { callId: 'first', name: 'read', isError: false, subCalls: [] },
+      { callId: 'second', name: 'run_code', subCalls: [{ callId: 'nested', name: 'edit', isError: true }] },
+    ])
+  })
+  it('keeps two independent disclosure owners for a program without subcalls', () => {
+    const useDisclosure = vi.fn(() => ({ expanded: false, toggle() {}, setExpanded() {} }))
+    const renderFactorySlot = vi.fn((_name: string, _props: NativeToolOwner) => 'native-program')
+    const owner = { node: { kind: 'assistant-step', key: 'assistant', data: {} }, useDisclosure, renderFactorySlot }
+    const result = render(
+      renderNativeActivityTool(
+        owner as never,
+        withDetail({
+          toolName: 'run_code',
+          rawInput: { code: 'inspect(1)' },
+        }),
+        t,
+      ) as ReactElement,
+    )
+    expect(result).toBe('native-program')
+    expect(renderFactorySlot.mock.calls[0]![1].useDisclosure).toBe(useDisclosure)
+    expect(useDisclosure).not.toHaveBeenCalled()
+  })
+  it('projects basename-only labels beyond child 32 and explains omissions outside the native tree', () => {
+    const many = Array.from({ length: 33 }, (_, i) => ({ ...calls[0]!, callId: String(i), file: 'sample.ts' }))
+    const useDisclosure = vi.fn()
+    const renderFactorySlot = vi.fn((_name: string, _props: NativeToolOwner) => 'native-program')
+    const owner = { node: { kind: 'assistant-step', key: 'assistant', data: {} }, useDisclosure, renderFactorySlot }
+    const detail = { toolName: 'run_code', hostProgramCalls: { rootCallId: 'root', calls: many, omitted: 10 } }
+    const result = render(renderNativeActivityTool(owner as never, withDetail(detail), t) as ReactElement)
+    const subs = renderFactorySlot.mock.calls[0]![1].node.data.root.subCalls
+    expect(subs).toHaveLength(33)
+    expect(subs[32]!.args.text('file_path')).toBe('sample.ts')
+    expect(JSON.stringify(result)).toContain('10 more subcalls')
+    many[0]!.file = '/outside/sample.ts'
+    expect(nativeActivityToolBlock(withDetail(detail)).subCalls[0]!.args.text('file_path')).toBeUndefined()
+  })
+  it('ignores detached trees and Agent-supplied raw output', () => {
+    expect(nativeActivityToolBlock(withDetail({ hostProgramCalls: { rootCallId: 'other', calls } })).subCalls).toEqual(
+      [],
+    )
+    expect(
+      nativeActivityToolBlock(withDetail({ rawOutput: { hostProgramCalls: { rootCallId: 'root', calls } } })).subCalls,
+    ).toEqual([])
+  })
+})
+
 describe('Host terminal outcome presentation', () => {
   const originalOutput = { type: 'text', text: 'Exited with code 2. Final output:\n\nshell syntax error\n' }
   const content = [{ type: 'terminal', terminalId: 'known-terminal' }]

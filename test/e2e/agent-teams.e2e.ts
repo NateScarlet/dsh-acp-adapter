@@ -1,3 +1,5 @@
+import { activityRow, closeSessionPanel } from './session-panel.ts'
+import { checkEstablishedMemberModel } from './established-member-model.ts'
 import { openNativeMemberAside, openNativeMembers } from './native-team-ui.ts'
 import { treeMember, treeMembers } from './subagent-tree.ts'
 import { acpPermissionAudit } from './acp-permission-audit.ts'
@@ -68,6 +70,7 @@ describe.each([
         const policyGate = join(host.workspaceCwd, 'teams-policy-ready')
         const provider = `acp-${profile}`
         await host.ctx.settings.replace('dsh-acp-adapter', {
+          delegationInteraction: 'interactive',
           agents: {
             [profile]: {
               name: `Fixture ${profile}`,
@@ -125,10 +128,10 @@ describe.each([
           { timeout: 30000 },
         )
         finishSetup(bootstrap)
-        await openNativeMemberAside(page, 'calculator')
+        await openNativeMemberAside(page, member.id)
         const sidebar = page.locator('[data-sidebar-chat]')
         await sidebar.waitFor()
-        const memberSettings = sidebar.getByRole('button', { name: /^Session ·/ })
+        const memberSettings = sidebar.locator('[data-acp-agent-menu-trigger]')
         await memberSettings.waitFor()
         await memberSettings.click()
         expect(await page.getByRole('menuitem', { name: /^DSH tool approval/ }).count()).toBe(0)
@@ -145,7 +148,8 @@ describe.each([
               event.data.source.form === 'snapshot',
           )
           expect(JSON.stringify(initial)).toContain('Approval prompts are disabled in this session')
-          expect(JSON.stringify(initial)).toContain('Your own Agent tools use your normal permission request mechanism')
+          expect(JSON.stringify(initial)).toContain('Agent <name> sent a message:')
+          expect(JSON.stringify(initial)).toContain('For your own Agent tools, request permission as usual')
           expect(JSON.stringify(initial)).not.toContain('operations that require approval are rejected automatically')
         })
         const child = required(host.ctx.agents.get(member.id))
@@ -162,16 +166,18 @@ describe.each([
           expect(readFileSync(log, 'utf8')).not.toContain('member elicitation ')
         } else
           await page
-            .getByRole('button', { name: 'calculator · Pending request', exact: true })
+            .getByRole('button', { name: 'View request · calculator', exact: true })
             .waitFor({ timeout: 20_000 })
         const panel = await openNativeMembers(page)
-        await panel.getByText('Compute fixture', { exact: true }).first().waitFor()
-        await panel.getByText('calculator', { exact: true }).first().waitFor()
+        await panel
+          .locator('[data-session-panel-section="shared-tasks"] [data-activity-row]')
+          .getByText('Compute fixture', { exact: true })
+          .waitFor()
+        await activityRow(panel, 'subagents', member.id).locator('[data-subagent-open-aside]').waitFor()
         if (profile === 'devin' && decision === 'allow') await verifyTaskBoard(panel, host, lead)
-        await page.keyboard.press('Escape')
-        await panel.waitFor({ state: 'hidden' })
+        await closeSessionPanel(page)
         if (profile !== 'codex') {
-          await page.getByRole('button', { name: 'calculator · Pending request', exact: true }).click()
+          await page.getByRole('button', { name: 'View request · calculator', exact: true }).click()
           await page.locator('[data-acp-team-approvals]').waitFor()
         }
         await sidebar.waitFor()
@@ -183,9 +189,9 @@ describe.each([
             .getByRole(profile === 'codex' ? 'radio' : 'button', { name: 'Allow once', exact: true })
             .isVisible(),
         ).toBe(true)
-        // Native addressed children expose no model-switch control or /model entry.
-        expect(await sidebar.getByRole('button', { name: /Select model/ }).count()).toBe(0)
         if (profile === 'codex') {
+          // The parent owns this question. The continuable child's normal composer still has its native model selector.
+          await sidebar.getByRole('button', { name: 'Select model, current Mock Model A', exact: true }).waitFor()
           // The native multi-scope overlay hides the parent's fallback composer
           // without unmounting it. Only the child's composer remains visible.
           expect(await scopeQuestion.isVisible()).toBe(true)
@@ -339,6 +345,8 @@ describe.each([
         const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
         await lead.whenIdle()
         finishSetup(completion)
+        const pendingInput =
+          profile === 'codex' ? await checkEstablishedMemberModel(host, page, sidebar, child, events) : undefined
         const wake = setupDecisions(
           [
             { owner: 'lead', callId: 'team-1', tool: 'list_agents', args: {} },
@@ -366,7 +374,13 @@ describe.each([
         await child.whenIdle()
         await lead.whenIdle()
         finishSetup(wake)
-        expect(host.ctx.tools.schemas(lead).some((tool) => tool.name === 'interrupt_agent')).toBe(false)
+        if (pendingInput !== undefined) {
+          const admitted = events.filter(
+            (e) => e.sessionId === child.id && e.type === 'user/message' && e.data.id === pendingInput,
+          )
+          expect(admitted).toHaveLength(1)
+        }
+        expect(host.ctx.tools.get('interrupt_agent', lead)).toBeUndefined()
         expect(host.ctx.subagents.interruptByUser(child.id)).toEqual({ accepted: true })
         await child.whenIdle()
         expect(new Set(executions.filter((item) => !item.isError).map((item) => item.name))).toEqual(
@@ -419,8 +433,10 @@ describe.each([
 /** The native task board observes Host mutations and owns expansion and readiness display. */
 async function verifyTaskBoard(panel: Locator, host: AdapterWorld, lead: Agent) {
   const task = required(host.ctx.agentTeams.listTasks(lead).find((task) => task.subject === 'Compute fixture'))
-  const compute = panel.locator(`[data-team-task="${task.id}"]`)
-  const blocked = panel.locator('[data-team-task]').filter({ hasText: 'Blocked fixture' })
+  const compute = activityRow(panel, 'shared-tasks', task.id)
+  const blockedTask = required(host.ctx.agentTeams.listTasks(lead).find((item) => item.subject === 'Blocked fixture'))
+  const blocked = activityRow(panel, 'shared-tasks', blockedTask.id)
+  await expect.poll(() => blocked.getAttribute('data-activity-status')).toBe('waiting')
   expect(await panel.getByRole('button', { name: 'Complete', exact: true }).count()).toBe(0)
   await blocked.getByRole('img', { name: 'Blocked by dependencies', exact: true }).waitFor()
   const toggle = compute.locator('button[aria-expanded]')
@@ -435,7 +451,10 @@ async function verifyTaskBoard(panel: Locator, host: AdapterWorld, lead: Agent) 
   await expect(
     host.ctx.agentTeams.updateTask(lead, { taskId: task.id, expectedRevision: task.revision, action: 'complete' }),
   ).rejects.toThrow()
-  await compute.locator('[data-team-task-details]').getByText('Concurrent update', { exact: true }).waitFor()
+  await panel
+    .locator(`[data-activity-content="${task.id}"] [data-team-task-details]`)
+    .getByText('Concurrent update', { exact: true })
+    .waitFor()
   const current = () => required(host.ctx.agentTeams.listTasks(lead).find((item) => item.id === task.id))
   await host.ctx.agentTeams.updateTask(lead, {
     taskId: task.id,
@@ -443,6 +462,7 @@ async function verifyTaskBoard(panel: Locator, host: AdapterWorld, lead: Agent) 
     action: 'complete',
   })
   await compute.getByRole('img', { name: 'Completed', exact: true }).waitFor()
+  expect(await compute.getAttribute('data-activity-status')).toBe('done')
   await blocked.getByRole('img', { name: 'Pending', exact: true }).waitFor()
   expect(await blocked.getByRole('img', { name: 'Blocked by dependencies', exact: true }).count()).toBe(0)
   await host.ctx.agentTeams.updateTask(lead, {
@@ -451,5 +471,6 @@ async function verifyTaskBoard(panel: Locator, host: AdapterWorld, lead: Agent) 
     action: 'reopen',
   })
   await compute.getByRole('img', { name: 'Pending', exact: true }).waitFor()
+  expect(await compute.getAttribute('data-activity-status')).toBe('waiting')
   await blocked.getByRole('img', { name: 'Blocked by dependencies', exact: true }).waitFor()
 }

@@ -16,7 +16,7 @@
 //   hostComposition  src/host/composition/**   —— 注册表组合、llm-stub、入口壳
 //   hostEntry        src/index.ts              —— 包入口（只允许 re-export hostComposition）
 //   clientData       src/client/data/**        —— 面板/选择器逻辑（仅可下行 import contract；
-//                                             store slices 可使用 Alpha 公共 dsh-client-store）
+//                                             公共 DSH 数据依赖按下方清单检查）
 //   clientUi         src/client/ui/**          —— UI 组件与样式（可 import react + 岛的文案类型）
 //   clientEntry      src/client/index.ts       —— client 入口
 //
@@ -45,8 +45,8 @@
 //   - protocol 及以下各层不得 import domain/host/remote（依赖只向下流）
 //   - client/* 的相对 import 只允许逃向 src/contract/（共享 wire 类型）；react 只允许出现在
 //     clientUi
-//   - clientData 只许同层 + contract import；另显式允许 DSH 公共 store 与
-//     RemoteJournalStream 两个基础设施边
+//   - clientData 只许同层 + contract 和清单中的 DSH 公共数据依赖
+//     仅 Remote 解码入口使用 dsh-util-values 校验隔离窗口的普通对象
 //
 // 实现：fs 直读 src/**/*.ts，正则抽静态 import/export-from 与动态 import 的
 // specifier，相对 specifier 解析回 src 相对路径定层后对照白名单。先例：
@@ -185,12 +185,40 @@ const ALLOWED_SRC_ESCAPES: Readonly<Record<string, readonly string[]>> = {
 
 /** Exact shared pure-leaf edges; do not widen layer-level import permissions. */
 const ALLOWED_CROSS_FILE_EDGES = new Set([
+  // The replay record and the protocol share one Agent-issued historical position.
+  'protocol/v1/connection.ts->contract/fork-point.ts',
+  'runtime/session/fork-point.ts->contract/fork-point.ts',
+  'runtime/session/session-runtime.ts->contract/fork-point.ts',
+  'runtime/session/fork-point.ts->agents/codex.ts',
+  // Replay proofs and persisted identities use the same canonical JSON encoding.
+  'runtime/session/codex-fork-replay.ts->contract/json-values.ts',
+  'persistence/sidecar-values.ts->contract/json-values.ts',
   // Only protocol facts cross these boundaries; approval ownership stays with the common runtime.
   'runtime/session/session-runtime.ts->agents/opencode.ts',
+  'runtime/session/prompt-permission.ts->agents/opencode.ts',
+  // Decode the peer’s own correlated MCP request or elicitation; the runtime still owns the prompt and lease.
+  'runtime/session/session-runtime.ts->agents/codex.ts',
+  'runtime/session/prompt-permission.ts->agents/devin.ts',
+  // Type-only evidence passed to the Host’s tool directory for initial inspection and revalidation.
+  'runtime/session/mcp-lease.ts->agents/mcp-tool.ts',
   'domain/policy/permissions.ts->agents/antigravity.ts',
-  'protocol/v1/connection.ts->contract/redaction.ts',
+  'protocol/v1/errors.ts->contract/redaction.ts',
+  // The ledger and its durable decoder share the recorded shape; projected row identities
+  // also use one unambiguous anchor across recovery, lookup, and SQLite migration.
+  'runtime/session/dispatch-ledger.ts->contract/dispatch.ts',
+  'persistence/sidecar.ts->contract/dispatch.ts',
+  // The persisted completion receipt and the plugin panel share a single storage outcome type.
+  'persistence/storage-preference.ts->contract/storage.ts',
+  'persistence/sidecar-schema.ts->contract/external-subagent.ts',
+  'persistence/activity-journal.ts->contract/external-subagent.ts',
+  // Both the legacy SQLite decoder and live chat receipts apply the same display-evidence redaction.
+  'persistence/review-history-reader.ts->contract/review-operation-detail.ts',
+  'runtime/session/review-reply-activity.ts->contract/review-operation-detail.ts',
+  // The SQLite reader requests one extra row beyond the shared review page size to determine the next cursor.
+  'persistence/review-history-reader.ts->contract/review-history.ts',
   'domain/observability/redaction.ts->contract/redaction.ts',
   'runtime/session/session-runtime.ts->contract/live-diagnostic-trace.ts',
+  'runtime/session/prompt-lifecycle.ts->contract/live-diagnostic-trace.ts',
   // The MCP lease passes Host-owned non-execution evidence through the runtime.
   // This is a type-only shared leaf, not a runtime dependency on Host policy/UI.
   'runtime/session/mcp-lease.ts->contract/tool-control-outcome.ts',
@@ -315,8 +343,11 @@ describe(' 分层架构守卫', () => {
       .filter((i) => layerOf(i.fromFile) === 'clientData')
       .filter(
         (i) =>
+          // Reuse DSH's realm-safe JSON prototype check at the RPC boundary only.
+          !(i.fromFile === 'client/data/logic.ts' && i.specifier === '@deepseek-ai/dsh-util-values') &&
           ![
             '@deepseek-ai/dsh-client-store',
+            '@deepseek-ai/dsh-util-crypto',
             '@deepseek-ai/dsh-api-gateway/client',
             '@deepseek-ai/dsh-typert-protocol',
             '@deepseek-ai/dsh-settings/types',

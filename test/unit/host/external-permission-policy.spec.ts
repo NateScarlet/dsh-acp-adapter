@@ -1,10 +1,13 @@
+import { detachedSession } from '../../support/session.ts'
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { codexElicitationPolicyAvailable } from '../../../src/agents/codex.ts'
 import type * as acp from '@agentclientprotocol/sdk'
 import AcpPermissionPolicy, {
+  type AcpElicitationPolicyRequest,
   type AcpExternalPolicyDecision,
   type AcpExternalPolicyRequest,
 } from '../../../src/host/composition/external-permission-policy.ts'
@@ -34,7 +37,7 @@ async function fixture() {
   const ctx = new Context()
   contexts.push(ctx)
   const fiber = await ctx.plugin(AcpPermissionPolicy)
-  const session = Session.create(SessionId(`policy-${contexts.length}`))
+  const session = detachedSession(SessionId(`policy-${contexts.length}`))
   const agent = { ctx, session, id: session.id, status: 'running' } as Agent
   const request: AcpExternalPolicyRequest = { agent, requestId: 'request-1', profile: 'antigravity', params: facts() }
   return { ctx, fiber, agent, request, service: ctx.acpPermissionPolicy }
@@ -52,6 +55,60 @@ describe('explicit ACP machine policy contract', () => {
       // @ts-expect-error nested option identity is also readonly
       request.params.options[0]!.optionId = 'changed'
     }
+  })
+
+  it('isolates opt-in elicitation policies and snapshots the raw form plus the corresponding call', async () => {
+    const f = await fixture()
+    const toolCall = {
+      toolCallId: 'target',
+      rawInput: { server: 'bridge', tool: 'target', arguments: { path: 'a' } },
+      _meta: { is_mcp_tool_call: true },
+    }
+    const params: acp.CreateElicitationRequest = {
+      sessionId: 'session',
+      mode: 'form',
+      toolCallId: 'target',
+      message: 'Approve?',
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_params: { path: 'a' } },
+      requestedSchema: { type: 'object', properties: { persist: { type: 'string', enum: ['once', 'always'] } } },
+    }
+    const req: AcpElicitationPolicyRequest = {
+      requestId: 'form',
+      agent: f.agent,
+      profile: 'codex',
+      dshTool: { name: 'target' },
+      params,
+      toolCall,
+    }
+    const binary = vi.fn(async () => 'allow-once' as const)
+    f.ctx.on('dsh-acp/permission-policy', binary)
+    f.ctx.on('dsh-acp/binary-permission-policy', binary)
+    expect(await f.service.evaluateElicitation(req)).toEqual('not-applicable')
+    expect(binary).not.toHaveBeenCalled()
+    f.ctx.on('dsh-acp/elicitation-permission-policy', async (input) => {
+      expect(input.agent).toBe(f.agent)
+      expect(input.params).toEqual(params)
+      expect(Object.isFrozen(input.params)).toBe(true)
+      expect(Object.isFrozen(input.toolCall.rawInput)).toBe(true)
+      expect(input.toolCall.rawInput).toEqual({ server: 'bridge', tool: 'target', arguments: { path: 'a' } })
+      return 'deny-once'
+    })
+    const answer = f.service.evaluateElicitation(req)
+    toolCall.rawInput.arguments.path = 'changed'
+    expect(await answer).toEqual('deny-once')
+    const vendor = '@agentclientprotocol/codex-acp'
+    expect(codexElicitationPolicyAvailable(vendor, params, toolCall)).toBe(false)
+    toolCall.rawInput.arguments.path = 'a'
+    expect(codexElicitationPolicyAvailable(vendor, params, toolCall)).toBe(true)
+    expect(codexElicitationPolicyAvailable('foreign-agent', params, toolCall)).toBe(false)
+    expect(
+      codexElicitationPolicyAvailable(
+        vendor,
+        { ...params, _meta: { ...params._meta, approvals_reviewer: 'user' } },
+        toolCall,
+      ),
+    ).toBe(false)
+    expect(codexElicitationPolicyAvailable(vendor, params, { ...toolCall, status: 'completed' })).toBe(false)
   })
 
   it('has no default decision and never invokes the legacy approval chain', async () => {

@@ -1,7 +1,12 @@
-param([switch]$Live)
+param([switch]$Live, [switch]$DevinAccount)
 # CI bootstrap only. All package commands run in the unprivileged child account.
 $ErrorActionPreference = 'Stop'
-if ($Live -and $env:DEVIN_TEST_MODEL -cne 'swe-2-high') { throw 'Live Windows CI requires the configured Devin test model' }
+$liveToken = $env:WINDSURF_API_KEY
+Remove-Item Env:WINDSURF_API_KEY -ErrorAction SilentlyContinue
+if ($Live -and $DevinAccount) { throw 'Choose a single Devin test mode' }
+$usesLogin = $Live -or $DevinAccount
+if ($usesLogin -and !$liveToken) { throw 'Missing DEVIN_CLI_TOKEN Secret' }
+if ($Live -and $env:DEVIN_TEST_MODEL -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\z') { throw 'Live Windows CI requires the configured Devin test model' }
 if ($Live -and ($env:GITHUB_RUN_ID -notmatch '^\d{1,15}$' -or $env:GITHUB_RUN_ATTEMPT -notmatch '^\d{1,15}$')) { throw 'Live Windows CI requires numeric workflow run metadata' }
 $auditUser = 'dsh-acp-ci'
 $auditRoot = Join-Path $env:RUNNER_TEMP ('dsh-acp-user-' + [guid]::NewGuid().ToString('N'))
@@ -10,7 +15,10 @@ $workspace = (Get-Location).Path
 $developerKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
 $developerProperty = 'AllowDevelopmentWithoutDevLicense'
 $previousDeveloperMode = Get-ItemPropertyValue -Path $developerKey -Name $developerProperty -ErrorAction SilentlyContinue
+$createdAuditRoot = $false
 $createdUser = $false
+$createdProfileSid = $null
+$child = $null
 $grantedWorkspace = $false
 $traceCopyFailed = $false
 $traceRunSucceeded = $false
@@ -27,6 +35,7 @@ function Invoke-AuditCleanup([string]$Operation, [scriptblock]$Action) {
 }
 try {
   New-Item -ItemType Directory -Path $auditRoot | Out-Null
+  $createdAuditRoot = $true
   if ($Live) {
     if (!$runnerTraceDirectory) { throw 'Live Windows CI requires a dedicated trace output directory' }
     New-Item -ItemType Directory -Path (Join-Path $auditRoot 'devin-live-diagnostics') -Force | Out-Null
@@ -38,6 +47,12 @@ try {
   $auditPassword = ConvertTo-SecureString ('Aa1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
   $account = New-LocalUser -Name $auditUser -Password $auditPassword -AccountNeverExpires -PasswordNeverExpires
   $createdUser = $true
+  # Start-Process loads a profile for every mode, including credential-free checks.
+  $sid = $account.SID.Value
+  if (!$sid -or (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'")) {
+    throw 'CI requires a fresh ordinary-user profile'
+  }
+  $createdProfileSid = $sid
   $usersGroup = Get-LocalGroup -SID 'S-1-5-32-545'
   if (!(Get-LocalGroupMember -Group $usersGroup | Where-Object { $_.SID -eq $account.SID })) {
     Add-LocalGroupMember -Group $usersGroup -Member $account
@@ -59,10 +74,21 @@ try {
   $stderr = Join-Path $auditRoot 'stderr.log'
   $arguments = '-NoLogo -NoProfile -NonInteractive -File "' + (Join-Path $workspace 'scripts/windows-user-ci.ps1') + '" -AuditRoot "' + $auditRoot + '"'
   if ($Live) {
-    $arguments += ' -Live -DevinTestModel swe-2-high -WorkflowRunId ' + $env:GITHUB_RUN_ID + ' -WorkflowRunAttempt ' + $env:GITHUB_RUN_ATTEMPT
+    if ([string]::IsNullOrWhiteSpace($env:DEVIN_TEST_COST) -or $env:DEVIN_TEST_COST.Length -gt 512) { throw 'Missing or invalid authorized Devin price' }
+    $costBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:DEVIN_TEST_COST))
+    $arguments += ' -Live -DevinTestModel ' + $env:DEVIN_TEST_MODEL + ' -DevinTestCostBase64 ' + $costBase64 + ' -WorkflowRunId ' + $env:GITHUB_RUN_ID + ' -WorkflowRunAttempt ' + $env:GITHUB_RUN_ATTEMPT
   }
-  $child = Start-Process -FilePath (Get-Command pwsh).Source -ArgumentList $arguments -WorkingDirectory $workspace -Credential $credentials -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-  if (!$child.WaitForExit(1800000)) { $child.Kill(); throw 'Ordinary-user CI timed out' }
+  if ($DevinAccount) { $arguments += ' -DevinAccount' }
+  $childEnvironment = @{}
+  if ($usesLogin) { $childEnvironment.WINDSURF_API_KEY = $liveToken }
+  $liveToken = $null
+  try {
+    $child = Start-Process -FilePath (Get-Command pwsh).Source -ArgumentList $arguments -WorkingDirectory $workspace -Credential $credentials -LoadUserProfile -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Environment $childEnvironment -PassThru
+  } finally {
+    $childEnvironment.Clear()
+  }
+  $timeoutMs = if ($Live) { 9 * 60000 } else { 30 * 60000 }
+  if (!$child.WaitForExit($timeoutMs)) { throw 'Ordinary-user CI timed out' }
   $child.WaitForExit()
   Write-Host "Ordinary-user CI exit code: $($child.ExitCode)"
   Get-Content $stdout
@@ -76,6 +102,18 @@ try {
 } catch {
   $primaryFailure = $_
 } finally {
+  if ($child) {
+    Invoke-AuditCleanup 'ordinary-user process' {
+      try {
+        if (!$child.HasExited) {
+          $child.Kill($true)
+          if (!$child.WaitForExit(10000)) { throw 'Ordinary-user process did not exit' }
+        }
+      } finally {
+        $child.Dispose()
+      }
+    }
+  }
   if ($Live) {
     try {
       $childTraceDirectory = Join-Path $auditRoot 'devin-live-diagnostics'
@@ -111,9 +149,34 @@ try {
       if ($remaining) { throw 'Audit account still has a workspace access entry after revocation' }
     }
   }
-  if ($createdUser) { Invoke-AuditCleanup 'ordinary-user account' { Remove-LocalUser -Name $auditUser } }
-  Invoke-AuditCleanup 'audit directory' {
-    if (Test-Path -LiteralPath $auditRoot) { Remove-Item -LiteralPath $auditRoot -Recurse -Force }
+  if ($createdUser -and $createdProfileSid) {
+    # The CLI can resolve Known Folders even after its parent is killed. Remove only the profile created by this run.
+    Invoke-AuditCleanup 'ordinary-user profile' {
+      $filter = "SID='$createdProfileSid'"
+      $deadline = [DateTime]::UtcNow.AddSeconds(30)
+      do {
+        $ownedProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter $filter
+        if (!$ownedProfile) { break }
+        if ($ownedProfile.SID -ne $createdProfileSid -or $ownedProfile.Special) { throw 'Unexpected CI profile owner' }
+        if (!$ownedProfile.Loaded) {
+          $profileDirectory = $ownedProfile.LocalPath
+          Remove-CimInstance -InputObject $ownedProfile
+          if ((Get-CimInstance -ClassName Win32_UserProfile -Filter $filter) -or (Test-Path -LiteralPath $profileDirectory)) { throw 'CI profile still exists' }
+          break
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { throw "CI profile still loaded (references: $($ownedProfile.refCount))" }
+        Start-Sleep -Milliseconds 500
+      } while ($true)
+    }
+  }
+  if ($createdUser) { Invoke-AuditCleanup 'ordinary-user account' { Remove-LocalUser -SID $account.SID } }
+  if ($createdAuditRoot) {
+    Invoke-AuditCleanup 'audit directory' {
+      # Wait for outstanding handles without masking permission or directory errors.
+      # The runner's Node lives outside the directory being removed.
+      node -e "require('node:fs/promises').rm(process.argv[1], { recursive: true, force: true, maxRetries: 12, retryDelay: 300 }).catch(e => { console.error(e.code, e.syscall); process.exitCode = 1 })" $auditRoot
+      if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $auditRoot)) { throw 'Could not remove the audit directory' }
+    }
   }
   if ($Live -and $traceRunSucceeded -and $traceCopyFailed) {
     $cleanupFailures.Add('Failed to preserve safe Devin live diagnostics')

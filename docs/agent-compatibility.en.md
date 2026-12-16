@@ -2,7 +2,7 @@
 
 [中文](agent-compatibility.md)
 
-An ordinary ACP Agent needs no new runtime, dedicated client, or implementation class. Add its command and arguments manually in settings to use the shared ACP handshake, capability discovery, session lifecycle, tool approval, and activity projection. Catalog metadata provides installation and display information only; a new catalog entry must not automatically gain proprietary behavior.
+Start with the generic ACP path. This guide is for contributors adding an Agent-specific difference. Add its command and arguments manually in settings to use the shared ACP handshake, capability discovery, session lifecycle, tool approval, and activity projection. Catalog metadata provides installation and display information only; a new catalog entry must not automatically gain proprietary behavior.
 
 ## Minimum steps for adding a difference
 
@@ -13,9 +13,13 @@ An ordinary ACP Agent needs no new runtime, dedicated client, or implementation 
 
 CodeBuddy’s handshake name is `codebuddy-code`. Some versions omit `agentInfo`. For those versions the adapter recognizes a direct `codebuddy --acp` or `codebuddy-code --acp` launch. It also recognizes the Registry’s `npx` launch of `@tencent-ai/codebuddy-code` when the profile declares `runtime: codebuddy`. This lets the adapter discover each model’s reasoning levels.
 
-After CodeBuddy confirms a cancellation, the next message reloads the original session. This applies to profiles with `runtime: codebuddy` and recognized direct launches. A manually configured command that identifies itself as another Agent keeps that Agent’s cancellation behavior. The shared session runtime owns cancellation and persistence.
+After Stop, a peer identifying itself as `codebuddy-code` reloads the original session, including when launched through a company wrapper. Anonymous connections retain the configured CodeBuddy runtime or recognized launch fallback. Other named peers keep their own cancellation behavior. See the [protocol regression](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/test/unit/runtime/session-runtime-restore.spec.ts).
 
-For other examples in `src/agents/`, see Qwen for handshake-based discovery, Devin and Codex for probe parameters, Claude for notifications, and Antigravity for executable overrides.
+Session controls, Teams and model discovery share the [model, reasoning and mode classifiers](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/src/contract/config-options.ts). Normalize for classification and send the Agent’s original option ID on the wire.
+
+The model menu lists the models advertised by the Agent. When there are more than four choices, use the DSH search box to filter by name or ID. Filtering does not permanently hide models.
+
+For other examples in `src/agents/`, see Devin and Codex for probe parameters, Claude for notifications, and Antigravity for executable overrides.
 
 ## Keep the four identities separate
 
@@ -28,13 +32,17 @@ For other examples in `src/agents/`, see Qwen for handshake-based discovery, Dev
 
 Only the previously supported Devin/Codex/Claude profile IDs retain the historical runtime fallback; new Agents should explicitly bind any behavior they need. Agents that use only standard capabilities remain generic. Identity matches must be exact: command substrings and display titles must not grant permissions.
 
-## Shared owners that remain in place
+## Shared session and approval responsibilities
 
-Optional AI approval backends live in `src/host/approval-review/`. Devin owns its process pool and OpenCode owns its isolated text-generation process. Both use the same decision and isolation contracts. The shared permission handler can return a one-time grant after it records the assessment.
+Optional AI approval backends live in `src/host/approval-review/`. Devin owns its process pool and OpenCode owns its isolated text-generation process. Both use the same decision and isolation contracts. After recording the assessment, the shared permission handler can return the original one-time allow or decline option.
 
-The existing runtime/host/persistence owners retain process ownership, timeout and cancellation, session continuity, fork/recovery, pending settlement, DSH tool directory generations, approval targets, and persistence boundaries. Agent modules must not directly register DSH tools, change approval policy, commit storage, rewrite historical bindings, or hold Host services.
+The runtime, Host and persistence modules manage processes, timeouts and cancellation, session continuity, forks and recovery, pending tool results, tool catalog versions, approval targets and writes to storage. Agent modules report the protocol differences for the current connection. The shared modules act on them.
 
-The protocol layer manages Qwen’s active turns and heartbeats. The domain layer parses delegations from Devin and Claude. When moving either behavior, move its event producers and consumers together and retain negative cases for cancellation, disablement, late notifications, and cross-session activity.
+The domain layer parses delegations from Devin and Claude. Move event producers and consumers together and keep tests for cancellation, disablement, late notifications and cross-session activity.
+
+## Existing Qwen Code profiles
+
+Starting with `0.3.0-rc.1.1`, Qwen Code remains in the unverified catalog for generic ACP connections. Upgrades preserve settings and history. Support for its custom questions, background jobs, scheduled notifications and Windows npm launcher has ended. Check the connection again. If the old `.cmd` launcher fails, specify an executable and its arguments.
 
 ## Removed Kimi support
 
@@ -42,9 +50,9 @@ The catalog no longer displays Kimi. Old `runtime: kimi` configurations and old 
 
 The official Registry snapshot is retained unchanged; catalog composition filters out retired entries. The persisted launch fingerprint retains the original `KIMI_CODE_HOME` serialization position and ordering to avoid changing the identity hash of every existing Agent. It grants neither access nor a launch environment override. Historical compatibility is read-only: it neither relaxes binding comparisons nor rewrites user history.
 
-## Devin version requirement
+## Devin tool bridge and tested version
 
-This branch supports Devin CLI `3000.14.30821` and later. CI checks the session tool bridge with that pinned version. If you use an older CLI, upgrade to the [latest stable release](https://docs.devin.ai/cli/changelog/stable) and confirm with `devin --version`. The adapter supplies the tool bridge through standard ACP session `mcpServers`. HTTP loopback routing preserves existing proxy exclusions and adds only `127.0.0.1`.
+CI checks the session tool bridge with a [pinned Devin CLI release](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/scripts/devin-ci-release.ts). At runtime, the adapter uses the CLI’s advertised transport capabilities to supply the bridge through standard ACP session `mcpServers`. The CLI version helps identify the build when reporting an issue. Before opening a session, the client also checks the negotiated ACP protocol version. It currently implements ACP v1. HTTP loopback routing preserves existing proxy exclusions and adds only `127.0.0.1`.
 
 Existing user MCP configuration and launchers are not automatically deleted. Each new session supplies its own bridge; generic stdio transport remains available for Agents without HTTP support. Devin requests use manual approval by default. The supported local CLI can use [AI approval](permission-policy.en.md#ai-approval) in plugin details.
 

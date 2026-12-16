@@ -7,10 +7,8 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
 import { expect, it, vi } from 'vitest'
 import type { AcpRemoteService } from '../../src/remote/service.ts'
 import { ACP_AGENT_MANAGED_MODEL_ID } from '../../src/contract/model-selection.ts'
-import { ACP_IN_PLACE_MODEL_SWITCH_PRESETS } from '../../src/contract/model-transition.ts'
+import { requiredProjection } from './required.ts'
 import { launchAdapterWorld, root } from './scaffold.ts'
-
-const nativePresets = ACP_IN_PLACE_MODEL_SWITCH_PRESETS.filter((preset) => preset !== 'acp-adapter')
 
 type WireEvent = {
   method: string
@@ -37,6 +35,7 @@ async function openFixture(host: Host, preset: string, managed: boolean, env: Re
       .map((line) => JSON.parse(line))
   fault('none')
   await host.ctx.settings.replace('dsh-acp-adapter', {
+    ...(preset === 'acp-adapter' && { legacyAcpPreset: true }),
     agents: {
       'switch-fixture': {
         name: 'Switch fixture',
@@ -70,8 +69,6 @@ async function start(
 ) {
   const { directory, trace, fault, agent, session, sessionId } = await openFixture(host, preset, managed, {
     ...(steering ? { MOCK_SWITCH_STEERING: 'yes' } : {}),
-    // 原生预设只在 Agent 声明支持具名切模时原地切换；fixture 以 OpenCode 身份声明该能力。
-    ...(!namedPeer && preset !== 'acp-adapter' ? { MOCK_SWITCH_AGENT_NAME: 'OpenCode' } : {}),
     ...(namedPeer ? { MOCK_SWITCH_AGENT_NAME: namedPeer.name } : {}),
   })
   const choose = (model: string) => host.ctx.sessionController.selectModel({ sessionId, provider, model })
@@ -157,7 +154,7 @@ it('keeps the first unsent image available to retry on a model that supports it'
       freshness: 'live',
       managedModel: { optionId: 'model', confirmed: 'fixture/text' },
     })
-    const failure = host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch
+    const failure = requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch
     expect(failure).toBeDefined()
     const switchResult = await controls.setAgentSessionOption(sessionId, {
       kind: 'config',
@@ -191,118 +188,24 @@ it('keeps the first unsent image available to retry on a model that supports it'
   }
 })
 
-it.each(nativePresets)('switches the ACP model in place on %s with its history preserved', async (preset) => {
-  const host = await launchAdapterWorld()
-  try {
-    const run = await start(host, preset)
-    const signal = new AbortController().signal
-    const sessions = async () =>
-      (await host.ctx.sessionController.list({}, signal)).items.map((row) => String(row.sessionId))
-    const before = await sessions()
-    expect(before).toContain(String(run.agent.id))
-    // 原生预设仍加载宿主压缩服务；上下文由外部 Agent 自行管理。
-    expect(host.ctx.agentPresets.serviceFor(run.agent, 'compaction')).toBeDefined()
-    const db = new DatabaseSync(join(host.ctx.dshHomePath!('dsh-acp'), 'sidecar.sqlite'), { readOnly: true })
-    const binding = () => {
-      const row = db.prepare('SELECT payload FROM bindings WHERE dsh_session_id=?').get(String(run.agent.id)) as
-        { payload: string } | undefined
-      if (row === undefined) throw new Error('ACP binding is missing')
-      return JSON.parse(row.payload) as { agentSessionId: string; bindingEpoch: number }
-    }
-    let beforeBinding: { agentSessionId: string; bindingEpoch: number } | undefined
-    let afterBinding: { agentSessionId: string; bindingEpoch: number } | undefined
-    try {
-      beforeBinding = binding()
-      expect((await run.submit('SECOND')).kind).toBe('completed')
-      afterBinding = binding()
-    } finally {
-      db.close()
-    }
-    // 切模不重建会话：绑定会话与代次保持不变。
-    expect(afterBinding).toEqual(beforeBinding)
-    expect(run.header()).toBe('b')
-    expect(run.prompts()).toHaveLength(2)
-    expect(run.prompts()[1]).toMatchObject({
-      session: run.prompts()[0]!.session,
-      model: 'b',
-      markers: ['SWITCH_TEST_SECOND'],
-      history: ['SWITCH_TEST_FIRST'],
-    })
-    expect(await sessions()).toEqual(before)
-    expect(run.events().some((event) => event.method === 'session/load')).toBe(false)
-  } finally {
-    await host.close()
-  }
-})
-
-it.each(nativePresets)(
-  'keeps the original ACP session after a refused switch in %s and retries on it',
+it.each(['standard', 'cordis', 'ptc', 'minimal'])(
+  'preserves the independent-session boundary for %s',
   async (preset) => {
     const host = await launchAdapterWorld()
     try {
       const run = await start(host, preset)
-      run.fault('refuse')
-      expect((await run.submit('SECOND')).kind).toBe('error')
+      expect(host.ctx.agentPresets.serviceFor(run.agent, 'compaction')).toBeDefined()
+      const result = await run.submit('SECOND')
+      expect(result.kind).toBe('error')
+      expect(JSON.stringify(result)).toContain('ACP_MODEL_SWITCH_UNAVAILABLE')
       expect(run.header()).toBe('a')
+      expect(run.events().filter((e) => e.target === 'b')).toEqual([])
       expect(run.prompts()).toHaveLength(1)
-      expect(run.events().filter((event) => event.target === 'b')).toHaveLength(1)
-      await run.retry('b')
-      expect(run.header()).toBe('b')
     } finally {
       await host.close()
     }
   },
 )
-
-it.each(nativePresets)('reloads the original ACP session after a disconnect in %s', async (preset) => {
-  for (const failure of ['disconnect-before', 'disconnect-after'] as const) {
-    const host = await launchAdapterWorld()
-    try {
-      const run = await start(host, preset)
-      run.fault(failure)
-      expect((await run.submit('SECOND')).kind).toBe('error')
-      expect(run.header()).toBe('a')
-      expect(run.prompts()).toHaveLength(1)
-      const beforeRetry = run.events().length
-      await run.retry('b')
-      expect(run.header()).toBe('b')
-      const retried = run.events().slice(beforeRetry)
-      expect(retried[0]).toMatchObject({ method: 'session/load', model: failure === 'disconnect-before' ? 'a' : 'b' })
-    } finally {
-      await host.close()
-    }
-  }
-})
-
-it('verifies the original ACP session after a lost acknowledgement in a native preset', async () => {
-  const host = await launchAdapterWorld()
-  try {
-    const run = await start(host, 'standard')
-    run.fault('hold-ack')
-    const pending = run.submit('SECOND')
-    void pending.catch(() => {})
-    await vi.waitFor(() => expect(run.events().some((event) => event.applied === 'b')).toBe(true), { timeout: 10000 })
-    const plugin = (await host.ctx.pluginManager.listPlugins()).find(
-      (row) => row.moduleName === '@zaimokuza/dsh-acp-adapter',
-    )!
-    expect(await host.ctx.pluginManager.setPluginEnabled(plugin.entryId, false)).toMatchObject({
-      application: 'applied',
-    })
-    expect((await pending).kind).not.toBe('completed')
-    expect(run.header()).toBe('a')
-    expect(await host.ctx.pluginManager.setPluginEnabled(plugin.entryId, true)).toMatchObject({
-      application: 'applied',
-    })
-    await vi.waitFor(() => expect(host.ctx.llm.listProviders().some((entry) => entry.id === provider)).toBe(true))
-    const beforeRetry = run.events().length
-    await run.retry('b')
-    const retried = run.events().slice(beforeRetry)
-    expect(retried[0]).toMatchObject({ method: 'session/load', model: 'b' })
-    expect(retried.some((event) => event.target === 'b')).toBe(false)
-  } finally {
-    await host.close()
-  }
-})
 
 it('does not send the first message on the Agent default if the chosen named model is refused', async () => {
   const host = await launchAdapterWorld()
@@ -330,30 +233,6 @@ it('does not send the first message on the Agent default if the chosen named mod
     await host.close()
   }
 })
-
-it.each(['refuse', 'unconfirmed', 'disconnect-before', 'disconnect-after'])(
-  'keeps the committed source and retries on the original ACP session after %s',
-  async (failure) => {
-    const host = await launchAdapterWorld()
-    try {
-      const run = await start(host)
-      run.fault(failure)
-      expect((await run.submit('SECOND')).kind).toBe('error')
-      expect(run.header()).toBe('a')
-      expect(run.prompts()).toHaveLength(1)
-      expect(run.events().filter((e) => e.target === 'b')).toHaveLength(1)
-      const beforeRetry = run.events().length
-      await run.retry('b')
-      if (failure.startsWith('disconnect')) {
-        const retried = run.events().slice(beforeRetry)
-        expect(retried[0]).toMatchObject({ method: 'session/load', model: failure === 'disconnect-before' ? 'a' : 'b' })
-        expect(retried.filter((e) => e.target === 'b')).toHaveLength(failure === 'disconnect-before' ? 1 : 0)
-      }
-    } finally {
-      await host.close()
-    }
-  },
-)
 
 it.each([
   ['standard', 'OpenCode'],
@@ -506,7 +385,7 @@ it.each([false, true])(
         await run.choose('a')
         run.fault('none')
         const session = run.agent.session
-        const ticket = host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch
+        const ticket = requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch
         expect(ticket).toBeDefined()
         const settled = host.whenTurnSettled()
         const controls = host.ctx.get('dshAcp') as AcpRemoteService
@@ -596,7 +475,7 @@ it.each(['refuse', 'unconfirmed', 'disconnect-before', 'disconnect-after'])(
       ).rejects.toThrow()
       expect((await run.submit('SECOND')).kind).toBe('error')
       expect(run.prompts()).toHaveLength(1)
-      const ticket = host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch
+      const ticket = requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch
       expect(ticket).toBeDefined()
       run.fault('none')
       const settled = host.whenTurnSettled()
@@ -671,7 +550,7 @@ it('keeps input available when the original Agent reloads with a renamed model s
     expect(loads.at(-1)).toMatchObject({ selectorId: 'llm_model', model: 'a' })
     expect(run.events().filter((entry) => entry.method === 'session/set_config_option')).toHaveLength(0)
     expect(run.prompts()).toHaveLength(1)
-    const unsent = host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch
+    const unsent = requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch
     expect(unsent).toBeDefined()
     run.fault('none')
     const settled = host.whenTurnSettled()
@@ -705,7 +584,7 @@ it('retries a verified final-lease failure once without duplicating the native u
     run.fault('refuse-second-lease')
     expect((await run.submit('SECOND')).kind).toBe('error')
     expect(run.prompts()).toHaveLength(1)
-    const ticket = host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch
+    const ticket = requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch
     expect(ticket).toBeDefined()
     const users = () =>
       session.snapshotEvents().filter((ev) => ev.type === 'user/message' && ev.data.source.kind === 'user')
@@ -740,7 +619,7 @@ it('keeps a delivered protocol failure out of the resend path and permits an exp
     await select('b')
     run.fault('prompt-error')
     expect((await run.submit('SECOND')).kind).toBe('error')
-    expect(host.ctx.sessionProjections.snapshot(session).values.acpExecution?.unsentModelSwitch).toBeUndefined()
+    expect(requiredProjection(host, session, 'acpExecution')?.unsentModelSwitch).toBeUndefined()
     expect((await controls.agentSessionSnapshot(session.id)).managedModel?.recovery).toBe('possibly-delivered')
     run.fault('none')
     expect((await select('a')).managedModel?.recovery).toBeUndefined()

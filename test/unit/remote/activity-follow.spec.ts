@@ -23,7 +23,7 @@ const idle = () => new Promise<void>((resolve) => setImmediate(resolve))
 const abortListenerCount = (signal: AbortSignal) => getEventListeners(signal, 'abort').length
 
 function createService(source: {
-  page: (sessionId: string, after: number, limit: number) => Promise<readonly AcpActivityRecord[]>
+  snapshotPage: () => Promise<readonly AcpActivityRecord[]>
   head: () => Promise<number>
   subscribe: (sessionId: string, filter: unknown, listener: (activity: AcpActivityRecord) => void) => () => void
   ownedSessionReadGate?: (sessionId: string) => boolean | Promise<boolean>
@@ -37,7 +37,10 @@ function createService(source: {
     ...(source.activityReadStatus === undefined ? {} : { activityReadStatus: source.activityReadStatus }),
     activityTimeline: {
       snapshot: async () => [],
-      page: source.page,
+      page: async () => {
+        throw new Error('opening must not read the revision stream')
+      },
+      snapshotPage: source.snapshotPage,
       head: source.head,
       subscribe: source.subscribe,
     },
@@ -45,9 +48,36 @@ function createService(source: {
 }
 
 describe('ACP activity follow lifecycle', () => {
+  it('opens a live-only subscription without reading historical revisions', async () => {
+    const snapshotPage = vi.fn(async () => [])
+    let listener: ((activity: AcpActivityRecord) => void) | undefined
+    const service = createService({
+      snapshotPage,
+      head: async () => 100_000,
+      subscribe: (_session, _filter, subscriber) => {
+        listener = subscriber
+        return () => undefined
+      },
+    })
+    const abort = new AbortController()
+    const iterator = service.activityFollow('session-1', { liveOnly: true }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({
+        value: { type: 'opened', cursor: 100_000, activities: [] },
+      })
+      expect(snapshotPage).not.toHaveBeenCalled()
+      const pending = iterator.next()
+      listener?.(row(100_001))
+      await expect(pending).resolves.toMatchObject({ value: { type: 'entry', activity: { revisionSeq: 100_001 } } })
+    } finally {
+      abort.abort()
+      await iterator.return?.()
+    }
+  })
+
   it('distinguishes an initial binding wait from a confirmed denial', async () => {
     const source = {
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => 0,
       subscribe: () => () => undefined,
       ownedSessionReadGate: () => false,
@@ -73,7 +103,7 @@ describe('ACP activity follow lifecycle', () => {
       .mockRejectedValueOnce(new Error('binding store unavailable'))
       .mockResolvedValue('owned')
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => 0,
       subscribe,
       activityReadStatus: status,
@@ -98,7 +128,7 @@ describe('ACP activity follow lifecycle', () => {
     let listener: ((activity: AcpActivityRecord) => void) | undefined
     let unsubscribed = false
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => 0,
       subscribe: (_sessionId, _filter, subscriber) => {
         listener = subscriber
@@ -133,7 +163,7 @@ describe('ACP activity follow lifecycle', () => {
     let listener: ((activity: AcpActivityRecord) => void) | undefined
     let unsubscribed = false
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => 0,
       subscribe: (_sessionId, _filter, subscriber) => {
         listener = subscriber
@@ -160,7 +190,7 @@ describe('ACP activity follow lifecycle', () => {
     let unsubscribed = false
     const failure = new Error('opening head failed')
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => {
         throw failure
       },
@@ -180,7 +210,7 @@ describe('ACP activity follow lifecycle', () => {
     let resolveHead: ((head: number) => void) | undefined
     let unsubscribed = false
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: () =>
         new Promise((resolve) => {
           resolveHead = resolve
@@ -206,7 +236,7 @@ describe('ACP activity follow lifecycle', () => {
     let resolvePage: ((page: readonly AcpActivityRecord[]) => void) | undefined
     let unsubscribed = false
     const service = createService({
-      page: () =>
+      snapshotPage: () =>
         new Promise((resolve) => {
           resolvePage = resolve
         }),
@@ -231,7 +261,7 @@ describe('ACP activity follow lifecycle', () => {
   it('uses the ordered revision high-water mark to ignore a duplicate without skipping the next row', async () => {
     let listener: ((activity: AcpActivityRecord) => void) | undefined
     const service = createService({
-      page: async () => [],
+      snapshotPage: async () => [],
       head: async () => 0,
       subscribe: (_sessionId, _filter, subscriber) => {
         listener = subscriber

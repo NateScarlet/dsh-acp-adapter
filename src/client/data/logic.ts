@@ -7,13 +7,30 @@
  * @module @zaimokuza/dsh-acp-adapter/client/logic
  */
 
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
+import {
+  isNativeFileWorkspace,
+  type DelegationInteraction,
+  type NativeFileToolName,
+} from '../../contract/delegation.ts'
+import type { ApprovalReviewSelection, ReviewHighRiskAction } from '../../contract/approval-review.ts'
 import { antigravityCliLoginHint, catalogEntryOf } from './catalog.ts'
 import { DEFAULT_DEVIN_REVIEW_MODEL, isDevinReviewModel } from '../../contract/devin-review.ts'
 import { isOpenCodeReviewModel } from '../../contract/opencode-review.ts'
+import {
+  isOpenCodeProjectToolName,
+  supportsOpenCodeProjectTools,
+  type OpenCodeProjectTool,
+} from '../../contract/opencode-project-tools.ts'
 
 // Shared profile shape and runtime binding rules; no imports of host implementations.
 
-import { ACP_AGENT_ID_PATTERN, effectiveRuntimeOf, catalogIdOf } from '../../contract/agent-config.ts'
+import {
+  ACP_AGENT_ID_PATTERN,
+  effectiveRuntimeOf,
+  catalogIdOf,
+  validExecutableCommand,
+} from '../../contract/agent-config.ts'
 import type { AcpAgentConfig, AcpConfiguredRuntime } from '../../contract/agent-config.ts'
 import { ACP_AGENT_CONFIG_STATES } from '../../contract/remote.ts'
 import type { AcpAgentConfigState } from '../../contract/remote.ts'
@@ -24,8 +41,15 @@ export type { AcpAgentConfigState } from '../../contract/remote.ts'
 /** Resolved `dsh-acp-adapter` settings section. */
 export interface AcpSettings {
   agents: Record<string, AcpAgentConfig>
-  /** Default policy snapshotted by newly initialized ACP sessions. */
   aiApproval?: boolean
+  delegationInteraction?: DelegationInteraction
+  followParentMode?: boolean
+  createAgentSessionTool?: boolean
+  handoffHistoryTool?: boolean
+  expandAgentSettings?: boolean
+  legacyAcpPreset?: boolean
+  highRiskAction?: ReviewHighRiskAction
+  reviewSelection?: ApprovalReviewSelection
   devinReviewModel?: string
 }
 
@@ -41,15 +65,18 @@ export const ACP_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const ACP_SECRET_ENV_KEY_PATTERN = /KEY|PASSWORD|SECRET|TOKEN|^(?:DEFAULT_AUTH_REQUEST|CODEX_CONFIG)$/i
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const proto: unknown = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
+  // Isolated clients receive RPC records from the parent document's JavaScript realm.
+  return hasPlainPrototype(value) && !Array.isArray(value)
 }
 
 // ---------- Editor drafts: staged text parsed only on save ----------
 
 /** The agent editor's staged text: what is on screen is exactly what a save parses. */
 export interface AgentDraft {
+  openCodeProjectTools?: OpenCodeProjectTool[]
+  delegatedMode?: string
+  nativeFileTools?: NativeFileToolName[]
+  nativeFileWorkspacesText?: string
   id: string
   name: string
   command: string
@@ -94,7 +121,7 @@ export function agentLoginHint(
 }
 
 /**
- * Seed the editor from a catalog entry（add-menu 按 {@link ACP_CATALOG_ENTRIES}
+ * Seed the editor from a catalog entry（add-menu 按 {@link catalogEntries}
  * 逐条渲染；catalog 条目来自 data/catalog.ts，见该模块头注释）。未知 id
  * 返回 undefined——菜单只从列表渲染，正常不可达；调用方据此不打开编辑器。
  */
@@ -129,6 +156,12 @@ export function draftFromAgent(id: string, config: AcpAgentConfig): AgentDraft {
     (effectiveRuntimeOf(id, config) !== undefined || catalogEntryOf(id) === undefined)
       ? {}
       : { catalogId: catalogIdOf(id, config) }),
+    ...(config.delegatedMode && { delegatedMode: config.delegatedMode }),
+    ...(config.nativeFileTools?.length && { nativeFileTools: [...config.nativeFileTools] }),
+    ...(config.openCodeProjectTools?.length && {
+      openCodeProjectTools: config.openCodeProjectTools.map((row) => ({ ...row })),
+    }),
+    ...(config.nativeFileWorkspaces?.length && { nativeFileWorkspacesText: config.nativeFileWorkspaces.join('\n') }),
     command: config.command,
     argsText: formatArgsText(config.args),
     envText: formatEnvText(visibleEnv),
@@ -210,8 +243,13 @@ export type DraftErrorKey =
   | 'errorIdTaken'
   | 'errorNameRequired'
   | 'errorCommandRequired'
+  | 'errorCommandFormat'
   | 'errorEnvKey'
   | 'errorEnvDuplicate'
+  | 'errorNativeFileWorkspace'
+  | 'errorOpenCodeProjectDirectory'
+  | 'errorOpenCodeProjectTool'
+  | 'errorOpenCodeProjectLauncher'
   | 'errorRuntimeTaken'
 
 /** One validation failure: locale key plus template params (e.g. the env line number). */
@@ -222,6 +260,7 @@ export interface DraftError {
 
 /** Per-field validation outcome; `config` is present exactly when nothing failed. */
 export interface DraftValidation {
+  readonly openCodeProjectTools?: DraftError
   readonly id?: DraftError
   readonly name?: DraftError
   readonly command?: DraftError
@@ -231,6 +270,7 @@ export interface DraftValidation {
    * 存量 profile 绑定。params 携带 `{runtime, id, name}` 点名已有 profile——
    * UI 据此展示「打开已有配置」出口，不自动覆盖/删除。
    */
+  readonly nativeFileWorkspaces?: DraftError
   readonly runtime?: DraftError
   /** The parsed, storage-ready config; undefined while any error stands. */
   readonly config?: AcpAgentConfig
@@ -255,12 +295,15 @@ export function validateAgentDraft(
   const id = draft.id.trim()
   const name = draft.name.trim()
   const command = draft.command.trim()
+  const args = parseArgsText(draft.argsText)
   const loginHint = draft.loginHint.trim()
   const validation: {
     id?: DraftError
     name?: DraftError
     command?: DraftError
     env?: DraftError
+    nativeFileWorkspaces?: DraftError
+    openCodeProjectTools?: DraftError
     runtime?: DraftError
   } = {}
   if (id === '') validation.id = { key: 'errorIdRequired' }
@@ -268,7 +311,30 @@ export function validateAgentDraft(
   else if (id !== editingId && Object.hasOwn(agents, id)) validation.id = { key: 'errorIdTaken' }
   if (name === '') validation.name = { key: 'errorNameRequired' }
   if (command === '') validation.command = { key: 'errorCommandRequired' }
+  else if (!validExecutableCommand(command)) validation.command = { key: 'errorCommandFormat' }
   const parsedEnv = parseEnvText(draft.envText)
+  const nativeFileWorkspaces = (draft.nativeFileWorkspacesText ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (!nativeFileWorkspaces.every(isNativeFileWorkspace))
+    validation.nativeFileWorkspaces = { key: 'errorNativeFileWorkspace' }
+  const projectTools = draft.openCodeProjectTools ?? []
+  if (projectTools.length && !supportsOpenCodeProjectTools(id, { ...draft, command, args })) {
+    validation.openCodeProjectTools = { key: 'errorOpenCodeProjectLauncher' }
+  } else {
+    for (const [index, row] of projectTools.entries()) {
+      const key = !isNativeFileWorkspace(row.directory)
+        ? 'errorOpenCodeProjectDirectory'
+        : !isOpenCodeProjectToolName(row.tool)
+          ? 'errorOpenCodeProjectTool'
+          : undefined
+      if (key) {
+        validation.openCodeProjectTools = { key, params: { row: index + 1 } }
+        break
+      }
+    }
+  }
   if (!parsedEnv.ok) {
     const key: DraftErrorKey = parsedEnv.failure.reason === 'key' ? 'errorEnvKey' : 'errorEnvDuplicate'
     validation.env = { key, params: { line: parsedEnv.failure.line } }
@@ -293,6 +359,8 @@ export function validateAgentDraft(
     validation.command !== undefined ||
     validation.env !== undefined ||
     validation.runtime !== undefined ||
+    validation.nativeFileWorkspaces !== undefined ||
+    validation.openCodeProjectTools !== undefined ||
     !parsedEnv.ok
   ) {
     return validation
@@ -302,7 +370,13 @@ export function validateAgentDraft(
     config: {
       name,
       command,
-      args: parseArgsText(draft.argsText),
+      args,
+      ...(projectTools.length && {
+        openCodeProjectTools: projectTools.map(({ directory, tool }) => ({ directory, tool })),
+      }),
+      ...(draft.delegatedMode?.trim() && { delegatedMode: draft.delegatedMode.trim() }),
+      ...(draft.nativeFileTools?.length && { nativeFileTools: [...draft.nativeFileTools] }),
+      ...(nativeFileWorkspaces.length && { nativeFileWorkspaces: [...new Set(nativeFileWorkspaces)] }),
       // 掩码键原样合回（用户同名重填的显式行优先 = 轮换值）
       env: { ...draft.maskedEnv, ...parsedEnv.env },
       ...(loginHint === '' ? {} : { loginHint }),
@@ -341,6 +415,14 @@ export interface PanelSettingsState {
   writable: boolean
   agents: Record<string, AcpAgentConfig>
   aiApproval: boolean
+  delegationInteraction?: DelegationInteraction
+  followParentMode?: boolean
+  createAgentSessionTool?: boolean
+  handoffHistoryTool?: boolean
+  expandAgentSettings?: boolean
+  legacyAcpPreset?: boolean
+  highRiskAction?: ReviewHighRiskAction
+  reviewSelection?: ApprovalReviewSelection
   devinReviewModel: string
   revision: number | undefined
 }
@@ -358,8 +440,20 @@ export function panelSettingsOf(snapshot: AcpScopeSnapshot): PanelSettingsState 
   return {
     status,
     writable: snapshot.writable,
+    ...(snapshot.value?.delegationInteraction && { delegationInteraction: snapshot.value.delegationInteraction }),
+    ...(snapshot.value?.followParentMode !== undefined && { followParentMode: snapshot.value.followParentMode }),
     agents: snapshot.value?.agents ?? {},
     aiApproval: snapshot.value?.aiApproval === true,
+    ...(snapshot.value?.createAgentSessionTool !== undefined && {
+      createAgentSessionTool: snapshot.value.createAgentSessionTool,
+    }),
+    ...(snapshot.value?.handoffHistoryTool !== undefined && { handoffHistoryTool: snapshot.value.handoffHistoryTool }),
+    ...(snapshot.value?.expandAgentSettings !== undefined && {
+      expandAgentSettings: snapshot.value.expandAgentSettings,
+    }),
+    ...(snapshot.value?.legacyAcpPreset !== undefined && { legacyAcpPreset: snapshot.value.legacyAcpPreset }),
+    ...(snapshot.value?.highRiskAction && { highRiskAction: snapshot.value.highRiskAction }),
+    ...(snapshot.value?.reviewSelection && { reviewSelection: snapshot.value.reviewSelection }),
     devinReviewModel: snapshot.value?.devinReviewModel ?? DEFAULT_DEVIN_REVIEW_MODEL,
     revision: snapshot.revision,
   }
@@ -418,7 +512,7 @@ export type AcpProbePhase = 'initialize' | 'session'
 
 /** One provider row of the dshAcp Remote `health` view (src/contract/remote.ts). */
 export interface AcpProviderHealth {
-  reviewVersionUnsupported?: true
+  reviewIdentity?: string
   openCodeReviewModels?: readonly { id: string; name: string }[]
   devinReviewModels?: readonly { id: string; name: string }[]
   id: string
@@ -430,6 +524,7 @@ export interface AcpProviderHealth {
   version: string | null
   /** Configuration state derived by the Host. */
   state: AcpAgentConfigState
+  checking?: true
   unavailableReason?: 'agent-retired'
   probe:
     | { status: 'never'; at: null }
@@ -495,6 +590,8 @@ function decodeHealthRow(raw: unknown): AcpProviderHealth | undefined {
   // 五态：词表外一律整行拒绝（health 响应整体失格，与 decodeHealthResponse 口径一致）
   if (typeof state !== 'string' || !(ACP_AGENT_CONFIG_STATES as readonly string[]).includes(state)) return undefined
   if (unavailableReason !== undefined && unavailableReason !== 'agent-retired') return undefined
+  const checking = raw['checking']
+  if (checking !== undefined && checking !== true) return undefined
   const probeRow = decodeProbeRow(probe)
   if (probeRow === undefined) return undefined
   const validChoices = (
@@ -504,8 +601,9 @@ function decodeHealthRow(raw: unknown): AcpProviderHealth | undefined {
     choices === undefined ||
     (Array.isArray(choices) &&
       choices.every((choice) => isPlainObject(choice) && valid(choice['id']) && typeof choice['name'] === 'string'))
-  const reviewVersionUnsupported = raw['reviewVersionUnsupported']
-  if (reviewVersionUnsupported !== undefined && reviewVersionUnsupported !== true) return undefined
+  const reviewIdentity = raw['reviewIdentity']
+  if (reviewIdentity !== undefined && (typeof reviewIdentity !== 'string' || !/^[a-f0-9]{16}$/.test(reviewIdentity)))
+    return undefined
   const choices = raw['devinReviewModels']
   const openCodeChoices = raw['openCodeReviewModels']
   if (!validChoices(choices, isDevinReviewModel) || !validChoices(openCodeChoices, isOpenCodeReviewModel))
@@ -519,8 +617,9 @@ function decodeHealthRow(raw: unknown): AcpProviderHealth | undefined {
     executable,
     version,
     state: state as AcpAgentConfigState,
+    ...(checking && { checking }),
     probe: probeRow,
-    ...(reviewVersionUnsupported ? { reviewVersionUnsupported } : {}),
+    ...(reviewIdentity && { reviewIdentity }),
     ...(choices === undefined ? {} : { devinReviewModels: choices }),
     ...(openCodeChoices === undefined ? {} : { openCodeReviewModels: openCodeChoices }),
     ...(unavailableReason === undefined ? {} : { unavailableReason }),

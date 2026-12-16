@@ -8,6 +8,7 @@ import type { RemoteAccessFrame } from '@deepseek-ai/dsh-api-remote-access'
 
 const hooks = vi.hoisted(() => ({ values: [] as unknown[], cursor: 0 }))
 vi.mock('react', () => ({
+  Fragment: Symbol.for('react.fragment'),
   createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
     type,
     props: { ...props, ...(children.length === 0 ? {} : { children }) },
@@ -27,10 +28,11 @@ vi.mock('react', () => ({
 import { en, zh } from '../../../src/client/ui/locales.ts'
 import { UnroutedHistoryDock } from '../../../src/client/ui/UnroutedHistoryDock.ts'
 import { UnsentModelSwitchInput } from '../../../src/client/ui/UnsentModelSwitchInput.ts'
+import { AgentSessionMenu } from '../../../src/client/ui/AgentSessionMenu.ts'
 import { AcpAgentControl } from '../../../src/client/ui/AcpAgentControl.ts'
 import { AcpRecoveryDock } from '../../../src/client/ui/AcpRecoveryDock.ts'
 import { ManagedModelRecovery } from '../../../src/client/ui/ManagedModelRecovery.ts'
-import { TeamMemberModelControl } from '../../../src/client/ui/TeamMemberModelControl.ts'
+import { RestoreMemberModel } from '../../../src/client/ui/RestoreMemberModel.ts'
 import type { AcpAgentSessionSnapshotView, AcpRecoveryView } from '../../../src/contract/remote.ts'
 
 // Exercise selection handlers with the same grant updates used by a mounted DSH client.
@@ -137,40 +139,25 @@ function setup(owner = false) {
     useSession: (select: (value: object) => unknown) => select({ running: false, openState: 'ready' }),
     useProjection: () => ({ lastUsed: { provider: 'acp-codex' }, next: { provider: 'acp-codex' } }),
     t: (key: string) => key,
-    useNativePermissionSeat: () => true,
-    openToolPermissions: vi.fn(async () => true),
+    useAgentSettings: () => false,
+    publishReview: () => () => {},
     nativeStopLabel: () => 'Stop',
     useRouteOwnership: (select: (value: AcpOwnedRoutesView) => unknown) =>
       select({ providers: ['acp-codex'], historicalProviders: [] }),
   }
   const control = () => {
     seed([undefined, 0, snapshot, false, false, null, false, 0])
-    return AcpAgentControl({
+    const control = AcpAgentControl({
       ...common,
       watchDefaultProvider: () => () => {},
       getDefaultProvider: async () => 'acp-codex',
       feedback: { report: vi.fn() },
-    } as never) as Tree
+    } as never)
+    return nodes(control).find((node) => node.type === AgentSessionMenu)!
   }
-  const model = (status: 'inactive' | 'running' = 'inactive', blocked = false, memberBlocked = false) => {
-    seed([
-      false,
-      {
-        currentModel: 'a',
-        pendingModel: null,
-        writable: true,
-        ...(blocked ? { unavailableReason: 'model-switch' } : {}),
-        models: [
-          { id: 'a', name: 'A' },
-          { id: 'b', name: 'B' },
-        ],
-      },
-      false,
-      false,
-      null,
-      0,
-    ])
-    return TeamMemberModelControl({
+  const model = (status: 'inactive' | 'running' = 'inactive', pendingModel: string | null = 'b') => {
+    seed([])
+    return RestoreMemberModel({
       ...common,
       lead: 'lead',
       member: {
@@ -178,22 +165,23 @@ function setup(owner = false) {
         profileId: 'codex',
         name: 'Child',
         model: 'a',
+        pendingModel,
         modelWritable: true,
-        ...(memberBlocked ? { modelUnavailableReason: 'model-switch' } : {}),
+        modelUnavailableReason: 'model-switch',
         status,
         description: null,
       },
-      initialModel: 'a',
-      sessionReady: true,
       isCurrent: () => true,
-      onMenuOpen: () => {},
+      reload: vi.fn(),
+      reportFailure: vi.fn(),
     } as never)
   }
+  const openAudit = vi.fn()
   const recovery = (
     confirmRebind = false,
     kind: AcpRecoveryView['kind'] = 'outcome-unknown',
     cause: string | null = null,
-    { open = true, failedRetry = false } = {},
+    { open = true, failedRetry = false, auditSession = '' } = {},
   ) => {
     seed([
       { dshSessionId: 'lead', kind, cause, detail: null },
@@ -207,7 +195,13 @@ function setup(owner = false) {
       0,
       confirmRebind,
     ])
-    return AcpRecoveryDock({ ...common, createNewSession } as never)
+    return AcpRecoveryDock({
+      ...common,
+      createNewSession,
+      openAudit,
+      useAuditTarget: (select: (owner: { sessionId: string } | null) => unknown) =>
+        select(auditSession ? { sessionId: auditSession } : null),
+    } as never)
   }
   const imported = (nativeModels: string[] = ['m']) => {
     seed([])
@@ -232,7 +226,7 @@ function setup(owner = false) {
       openIndependent: createNewSession,
     } as never)
   }
-  return { state, remote, control, model, recovery, managedRecovery, imported, createNewSession }
+  return { state, remote, control, model, recovery, managedRecovery, imported, createNewSession, openAudit }
 }
 function groups(tree: Tree): { choices: { disabled: boolean; write: { kind: string } }[] }[] {
   return tree.props.groups as never
@@ -242,9 +236,6 @@ function select(tree: Tree, kind: string) {
     .flatMap((group) => group.choices)
     .find((item) => item.write.kind === kind)!
   ;(tree.props.onSelect as (choice: unknown) => void)(choice)
-}
-function modelMenu(value: unknown): Tree {
-  return nodes(value).find((node) => Array.isArray(node.props.items))!
 }
 function recoveryButton(value: unknown, label: string): Tree {
   return nodes(value).find(
@@ -338,45 +329,33 @@ it('rechecks actual grants in an already-open mode menu and updates after revoca
   expect(h.remote.setAgentSessionOption).toHaveBeenCalledOnce()
 })
 
-it('requires both lead and child model-write grants and rechecks an open member menu before dispatch', () => {
+it('rechecks lead, child and native write grants before restoring an old pending member model', () => {
   const h = setup()
-  const action = ['dshAcp/setTeamMemberModel']
-  grants(h.state, 'lead', action)
-  expect((modelMenu(h.model()).props.items as { disabled: boolean }[]).every((item) => item.disabled)).toBe(true)
-  grants(h.state, 'child', action)
-  const opened = modelMenu(h.model())
-  expect((opened.props.items as { disabled: boolean }[]).some((item) => item.disabled)).toBe(false)
-  grants(h.state, 'lead', [])
-  ;(opened.props.onSelect as (id: string) => void)('b')
+  const action = 'dshAcp/setTeamMemberModel'
+  grants(h.state, 'lead', ['dshAcp/teamMembers', action])
+  expect(h.model()).toBeNull()
+  grants(h.state, 'child', [action])
+  expect(h.model()).toBeNull()
+  grants(h.state, 'child', [action, 'subagents/selectModelByUser'])
+  const restore = nodes(h.model())[0]!.props.onClick as () => void
+  grants(h.state, 'lead', [action])
+  restore()
+  grants(h.state, 'lead', ['dshAcp/teamMembers', action])
+  grants(h.state, 'child', [action])
+  restore()
   expect(h.remote.setTeamMemberModel).not.toHaveBeenCalled()
-  grants(h.state, 'lead', action)
-  ;(modelMenu(h.model()).props.onSelect as (id: string) => void)('b')
-  expect(h.remote.setTeamMemberModel).toHaveBeenCalledExactlyOnceWith('lead', 'child', 'b')
+  grants(h.state, 'child', [action, 'subagents/selectModelByUser'])
+  restore()
+  restore()
+  expect(h.remote.setTeamMemberModel).toHaveBeenCalledExactlyOnceWith('lead', 'child', 'a')
 })
 
-it('keeps native owner model controls enabled without granting a busy member a write', () => {
+it('exposes no override for a running member or one without a pending change', () => {
   const h = setup(true)
-  expect((modelMenu(h.model()).props.items as { disabled: boolean }[]).some((item) => item.disabled)).toBe(false)
-  const busy = modelMenu(h.model('running'))
-  expect((busy.props.items as { disabled: boolean }[]).every((item) => item.disabled)).toBe(true)
-  ;(busy.props.onSelect as (id: string) => void)('b')
+  expect(h.model('running')).toBeNull()
+  expect(h.model('inactive', null)).toBeNull()
+  expect(h.model()).not.toBeNull()
   expect(h.remote.setTeamMemberModel).not.toHaveBeenCalled()
-})
-
-it('explains member model-switch refusal and permits only restoring the current model', () => {
-  for (const fromMember of [false, true]) {
-    const h = setup(true)
-    const menu = modelMenu(h.model('inactive', !fromMember, fromMember))
-    expect(menu.props.items).toEqual([
-      { id: 'a', label: 'A', disabled: false },
-      { id: 'b', label: 'B', disabled: true },
-    ])
-    expect(menu.props.footer).toEqual([{ type: 'label', id: 'read-only', text: 'teamModelSwitchUnavailable' }])
-    ;(menu.props.onSelect as (id: string) => void)('b')
-    expect(h.remote.setTeamMemberModel).not.toHaveBeenCalled()
-    ;(menu.props.onSelect as (id: string) => void)('a')
-    expect(h.remote.setTeamMemberModel).toHaveBeenCalledExactlyOnceWith('lead', 'child', 'a')
-  }
 })
 
 it('requires confirmation before blank rebind and rechecks grants at the final confirmation', () => {
@@ -457,7 +436,7 @@ it.each([
 })
 
 it.each([false, true])(
-  'replaces the default explanation with one alert after a failed retry (dialog open: %s)',
+  'retains the original reason in recovery details and shows a single failed retry alert (dialog open: %s)',
   (open) => {
     const h = setup(true)
     const view = h.recovery(false, 'session-lost', 'id-not-found', { open, failedRetry: true }) as Tree
@@ -465,8 +444,13 @@ it.each([false, true])(
     const surface = open ? dialog : banner
     const alerts = nodes(surface).filter(({ props }) => props.role === 'alert')
     expect(alerts.map(({ props }) => props.children)).toEqual([['recoveryReconnectFailed']])
-    expect(surface.props.description).toBeUndefined()
-    expect(nodes(surface).flatMap(({ props }) => props.children ?? [])).not.toContain('recoverySessionLost')
+    if (open) {
+      expect(dialog.props.description).toBe('recoverySessionLost')
+      const diagnostic = nodes(dialog).find((node) => node.type === 'pre')
+      expect(diagnostic?.props).toMatchObject({ role: 'region', tabIndex: 0, 'aria-label': 'recoveryDiagnostics' })
+    } else {
+      expect(nodes(banner).flatMap(({ props }) => props.children ?? [])).not.toContain('recoverySessionLost')
+    }
   },
 )
 
@@ -475,6 +459,20 @@ it('offers no recovery decisions for an interrupted turn before its automatic re
   const view = h.recovery(false, 'outcome-unknown', 'transport-disconnected')
   expect(nodes(view).flatMap(({ props }) => props.children ?? [])).toContain('recoveryContinueOnSend')
   expect(nodes(view).some(({ props }) => typeof props.onClick === 'function')).toBe(false)
+})
+
+it('opens read-only troubleshooting only for the verified Session without retry or reset', () => {
+  const h = setup(true)
+  const notice = (auditSession: string) =>
+    h.recovery(false, 'outcome-unknown', 'transport-disconnected', { auditSession, open: false })
+  expect(recoveryButton(notice('other'), 'auditShortcut')).toBeUndefined()
+  const view = notice('lead')
+  expect(nodes(view).filter(({ props }) => typeof props.onClick === 'function')).toHaveLength(1)
+  ;(recoveryButton(view, 'auditShortcut').props.onClick as () => void)()
+  expect(h.openAudit).toHaveBeenCalledExactlyOnceWith({ sessionId: 'lead' })
+  expect(h.remote.retryOriginal).not.toHaveBeenCalled()
+  expect(h.remote.rebindRecoveryBlank).not.toHaveBeenCalled()
+  expect(h.createNewSession).not.toHaveBeenCalled()
 })
 
 it('offers only available model and creation actions in an imported history', () => {

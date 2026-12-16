@@ -1,9 +1,10 @@
-import { createElement as h, useEffect, useState, useSyncExternalStore } from 'react'
+import { createElement as h, Fragment, useEffect, useState, useSyncExternalStore } from 'react'
 import type { HTMLAttributes, ReactNode } from 'react'
-import { Button, DisclosureRow, IconInfoOutlineMedium, Modal, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, DisclosureRow, IconInfoOutlineMedium, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { ScopedModal } from './ScopedModal.ts'
 import type { CrossBackendPhase } from '../data/cross-backend-controller.ts'
 import type { CrossBackendModelSelection } from '../data/cross-backend-controller.ts'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { isAcpAgentManagedModel, isAcpCurrentConfigModel } from '../../contract/model-selection.ts'
 import type { CrossBackendCoordinator } from '../coordinator/cross-backend-coordinator.ts'
 import type { AcpLocaleKey } from './locales.ts'
@@ -19,13 +20,13 @@ export function crossBackendSelectionLabel(
   t: Translate,
 ): string {
   const group = catalog?.groups.find((candidate) => candidate.id === selection.provider)
-  const provider = profileName ?? group?.name ?? t('crossBackendAgent')
+  const provider = profileName ?? group?.name
   const model = isAcpCurrentConfigModel(selection.model)
     ? t('agentCurrentConfiguration')
     : isAcpAgentManagedModel(selection.model)
       ? t('agentManagedModel')
       : (group?.models.find((candidate) => candidate.id === selection.model)?.name ?? selection.model)
-  return `${provider} · ${model}`
+  return provider && provider !== model ? `${provider} · ${model}` : model
 }
 
 function HandoffButton({
@@ -109,23 +110,15 @@ export function CrossBackendModal({
     }
   }, [loadModelCatalog, pending?.ticket.key])
   if (pending === null) return null
-  const source = pending.ticket.sourceSelection
   const target = pending.ticket.targetSelection
   const modelSwitch = pending.reason === 'model-switch'
   const canHandoff = pending.canHandoff === true && pending.failure === null
   const targetName = crossBackendSelectionLabel(target, catalog, profileName(target.provider), t)
-  const description = modelSwitch
-    ? t('crossBackendModelSwitchDescription', {
-        target: targetName,
-      })
-    : pending.ticket.sourceUnavailable
-      ? t('crossBackendSourceUnavailable')
-      : source === undefined
-        ? t('crossBackendExistingHistory')
-        : `${t('crossBackendFromTo', {
-            source: crossBackendSelectionLabel(source, catalog, profileName(source.provider), t),
-            target: targetName,
-          })} ${t(canHandoff ? 'handoffSwitchDescription' : 'crossBackendDescription')}`
+  const descriptionKey = pending.ticket.sourceUnavailable
+    ? 'crossBackendSourceUnavailable'
+    : pending.ticket.sourceSelection === undefined
+      ? 'crossBackendExistingHistory'
+      : 'crossBackendDescription'
   const phaseKey: Record<CrossBackendPhase, AcpLocaleKey> = {
     'create-unknown': 'independentCreationUnknown',
     'preset-unavailable': 'independentPresetUnavailable',
@@ -148,14 +141,14 @@ export function CrossBackendModal({
           ? t(pending.handoffError)
           : null
   return h(
-    Modal,
+    ScopedModal,
     {
       open: true,
       onClose: () => {
         void coordinator.cancel()
       },
-      title: t(modelSwitch ? 'crossBackendModelSwitchTitle' : 'crossBackendTitle'),
-      description,
+      title: t('crossBackendTitle', { target: targetName }),
+      ...(pending.failure === null ? { description: t(descriptionKey) } : {}),
       closeLabel: t(modelSwitch ? 'crossBackendKeepModel' : 'crossBackendCancel'),
       backdropBlur: false,
       className: [css.dialog, canHandoff && css.handoffDialog].filter(Boolean).join(' '),
@@ -193,7 +186,7 @@ export function CrossBackendModal({
           Button,
           {
             variant: 'primary',
-            ...(canHandoff && !pending.busy && pending.confirmable ? { 'data-modal-autofocus': '' } : {}),
+            ...(pending.failure === null && !pending.busy && pending.confirmable ? { 'data-modal-autofocus': '' } : {}),
             disabled: pending.busy || !pending.confirmable,
             onClick: () => {
               void coordinator.confirm(pending.ticket.key, pending.failure?.phase === 'preset-unavailable')
@@ -208,11 +201,7 @@ export function CrossBackendModal({
                     ? 'independentUseDefault'
                     : hasDestination
                       ? 'unroutedHistoryOpen'
-                      : modelSwitch
-                        ? 'crossBackendNewModelSession'
-                        : canHandoff
-                          ? 'handoffBlank'
-                          : 'crossBackendContinue',
+                      : 'handoffBlank',
               ),
         ),
       ),
@@ -238,4 +227,13 @@ export function CrossBackendModal({
               ),
         ),
   )
+}
+
+export function CrossBackendSurface({
+  attachDocument,
+  ...props
+}: Parameters<typeof CrossBackendModal>[0] & {
+  attachDocument: (node: HTMLTemplateElement | null) => undefined | (() => void)
+}): ReactNode {
+  return h(Fragment, null, h('template', { ref: attachDocument }), h(CrossBackendModal, props))
 }

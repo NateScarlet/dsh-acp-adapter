@@ -1,9 +1,27 @@
+import { AcpSessionFacts } from '../../../src/host/composition/session-facts.ts'
+import { hasLocalToolHost } from '../../../src/host/handoff/execution-host.ts'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
+import { createDetachedSession, createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { CreateSessionAuthority, createIndependentSession } from '../../../src/host/tools/create-agent-session.ts'
+import {
+  CreateSessionAuthority,
+  createIndependentSession,
+  installCreateAgentSession,
+} from '../../../src/host/tools/create-agent-session.ts'
 import { IndependentSessionRequests, independentSessionSchema } from '../../../src/persistence/independent-session.ts'
 
 describe('independent Agent sessions', () => {
@@ -27,11 +45,63 @@ describe('independent Agent sessions', () => {
           return id
         },
       ),
+      checkTaskHosts: vi.fn((_source: string, _destination?: string) => {}),
       submit: vi.fn(async () => {}),
       submitted: vi.fn(async () => false),
     }
     return { deps, requests }
   }
+  it.each(['native', 'ptc'] as const)('withdraws and readmits the optional tool in the %s registry', async (mode) => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      const ptc = mode === 'ptc' ? new PtcToolRegistry(ctx, { name: 'run_code' }) : undefined
+      ctx.tools.setRoot(ptc ?? new NativeToolRegistry())
+      const session = await createLiveSession(ctx, { id: SessionId('owner') })
+      const agent = { id: session.id, session, status: 'running' } as Agent
+      ctx.provide('agents', { list: () => [agent], get: () => agent })
+      for (const name of ['llm', 'sessionQuery', 'sessionController', 'sessionPersistence', 'workspaceRegistry']) {
+        ctx.provide(name, {})
+      }
+      let enabled = false
+      const installed = setup()
+      const shutdown = installCreateAgentSession(
+        ctx,
+        installed.requests,
+        () => ['devin'],
+        () => 'verified',
+        () => enabled,
+      )
+      const step = () => ToolStep.capture(ctx.tools, agent)
+      const definition = () =>
+        (ptc?.bindings(agent, step()) ?? step().declarations).find((t) => t.name === 'create_agent_session')
+      expect(definition()).toBeUndefined()
+      enabled = true
+      await ctx.parallel('loader/volatile-update', [])
+      await expect.poll(definition).toBeDefined()
+      const original = definition()!
+      expect(original.host).toBe('independent')
+      const originalStep = step()
+      enabled = false
+      await ctx.parallel('loader/volatile-update', [])
+      expect(definition()).toBeUndefined()
+      enabled = true
+      await ctx.parallel('loader/volatile-update', [])
+      expect(definition()).toBeDefined()
+      expect(definition()).not.toBe(original)
+      await expect(
+        original.execute(selected, { agent, signal: new AbortController().signal } as never),
+      ).rejects.toMatchObject({ code: 'ACP_SESSION_TOOL_DISABLED' })
+      if (!ptc) expect(originalStep.declares(definition()!)).toBe(false)
+      await shutdown()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
   it('creates one independent destination per owner input and task even when the bridge changes its call id', async () => {
     const { deps, requests } = setup()
     const create = (owner: string, args: typeof selected & { task?: string }) =>
@@ -57,6 +127,30 @@ describe('independent Agent sessions', () => {
     expect(requests.list('unrelated')).toEqual([])
     expect((await create('next-owner-input', selected)).sessionId).not.toEqual(first.sessionId)
   })
+  it('allows a blank chat, refuses an automatic remote task and retries a changed destination exactly once', async () => {
+    const { deps, requests } = setup()
+    const task = { ...selected, task: 'run in the intended project' }
+    let remote: 'source' | 'destination' | undefined = 'source'
+    deps.checkTaskHosts.mockImplementation((_source, destination) => {
+      if (remote === 'source' || (remote === 'destination' && destination)) throw new Error('check execution hosts')
+    })
+    const call = (args: typeof selected & { task?: string }) =>
+      createIndependentSession(deps, 'source', 'owner', args, () => {})
+    expect((await call(selected)).status).toBe('created')
+    expect(deps.checkTaskHosts).not.toHaveBeenCalled()
+    await expect(call(task)).rejects.toThrow('check execution hosts')
+    expect(deps.create).toHaveBeenCalledTimes(1)
+    remote = 'destination'
+    await expect(call(task)).rejects.toThrow('check execution hosts')
+    expect(deps.submit).not.toHaveBeenCalled()
+    const target = requests.list('source')[0]!.sessionId
+    remote = undefined
+    expect(await call(task)).toEqual({ sessionId: target, status: 'task-queued' })
+    expect(await call(task)).toEqual({ sessionId: target, status: 'task-queued' })
+    expect(deps.create).toHaveBeenCalledTimes(2)
+    expect(deps.submit).toHaveBeenCalledTimes(1)
+  })
+
   it('reopens the reserved destination after a lost create reply and forbids minting a replacement', async () => {
     const { deps } = setup()
     deps.create.mockRejectedValueOnce(new Error('lost reply'))
@@ -139,4 +233,38 @@ it('binds authority to an admitted foreground owner input in a main Session, inc
   auth.claimed(child, 1, owner)
   auth.committed(child, owner)
   expect(auth.owner(child)).toBeUndefined()
+})
+
+it('reads the same official execution-host selection from attached and cold session data without opening an Agent', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    const cwd = process.cwd()
+    await ctx.plugin(LocalFileSystem, { cwd })
+    await ctx.plugin(WorkingDirectory, { defaultDirectory: cwd })
+    await ctx.plugin(AcpSessionFacts)
+    const session = await createDetachedSession(ctx, { id: SessionId('unloaded-source'), meta: { cwd } })
+    const data = session.readonlyView()
+    expect(hasLocalToolHost(ctx, session.id)).toBe(false)
+    expect(hasLocalToolHost(ctx, session.id, data)).toBe(true)
+    expect(hasLocalToolHost(ctx, 'different-id', data)).toBe(false)
+    const legacy = { cwd, environment: { id: 'ssh-build', cwd } }
+    session.append('workspace-root/change', legacy)
+    expect(ctx.workingDirectory.host(session)).toBeUndefined()
+    expect(ctx.sessionProjections.getProjections(session).values.acpExecution?.legacyToolEnvironment).toBe(true)
+    expect(hasLocalToolHost(ctx, session)).toBe(false)
+    expect(hasLocalToolHost(ctx, session.id, data)).toBe(false)
+    session.append('workspace-root/change', { cwd, host: { id: 'ssh-build', cwd } })
+    expect(ctx.sessionProjections.getProjections(session).values.acpExecution?.legacyToolEnvironment).toBeUndefined()
+    expect(hasLocalToolHost(ctx, session)).toBe(false)
+    expect(hasLocalToolHost(ctx, session.id, data)).toBe(false)
+    session.append('workspace-root/change', { cwd })
+    expect(hasLocalToolHost(ctx, session)).toBe(true)
+    expect(hasLocalToolHost(ctx, session.id, data)).toBe(true)
+    expect(ctx.sessions.get(session.id)).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

@@ -1,12 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { isNativeAcpControlPreset } from '../../contract/model-transition.ts'
 import { isAcpAgentManagedModel } from '../../contract/model-selection.ts'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 
 import type { AcpAgentSessionSnapshotView } from '../../contract/remote.ts'
 import { acpModelConfigOption } from '../../contract/model-selection.ts'
-import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
+import { acpConfigOptionKind } from '../../contract/config-options.ts'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import { acpLaunchFingerprintsCompatible } from '../../domain/session/launch-fingerprint.ts'
 import { sameSwitchableAgent, supportsAgentManagedModels } from '../../agents/compatibility.ts'
@@ -29,11 +30,7 @@ export function permitsOrdinaryModelScope(ctx: Context, agent: Agent): boolean {
   if (agent.session.header.origin === 'subagent') return false
   const presets = ctx.get('agentPresets', false)
   const preset = presets?.presetForSession(agent.session)
-  return (
-    typeof preset === 'string' &&
-    ['standard', 'cordis', 'ptc', 'minimal'].includes(preset) &&
-    presets?.composedPreset(agent.ctx) === preset
-  )
+  return isNativeAcpControlPreset(preset) && presets?.composedPreset(agent.ctx) === preset
 }
 
 export function managedModelUnavailable(): LlmError {
@@ -61,9 +58,7 @@ export async function managedModelSnapshot(
   const intent = named ? undefined : await sidecar.readManagedModelIntent(sessionId as never)
   if (!named && (!intent || intent.bindingKey !== modeIntentBindingKey(binding))) return snapshot
   const option = snapshot.configOptions?.find(
-    (item) =>
-      item.type === 'select' &&
-      (named ? normalizeAcpConfigOptionKey(item.category ?? '') === 'model' : item.id === intent?.optionId),
+    (item) => item.type === 'select' && (named ? acpConfigOptionKind(item) === 'model' : item.id === intent?.optionId),
   )
   const optionId = intent?.optionId ?? option?.id
   if (!optionId) return snapshot

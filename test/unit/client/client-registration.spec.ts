@@ -7,6 +7,8 @@ describe('client contribution', () => {
   it('declares the plugin detail, audit, and conversation seams', () => {
     expect(inject).toEqual([
       'uiConversation',
+      'contextMenus',
+      'modules',
       'slots',
       'locale',
       'remote',
@@ -17,6 +19,7 @@ describe('client contribution', () => {
       'layout',
       'sidebarRight',
       'configForms',
+      'remote.models',
       'remote.settings',
       'remote.session',
       'remote.workspace',
@@ -34,6 +37,9 @@ describe('client contribution', () => {
       ['conversation.input.model', [{ name: 'conversation.input.model', priority: 0, id: 'native-model-selector' }]],
     ])
     const lifecycle: string[] = []
+    const cleanups: Array<() => void> = []
+    const unregisterMenu = vi.fn()
+    const registerMenu = vi.fn((_contribution: unknown) => unregisterMenu)
     const child = Promise.withResolvers<SessionId>()
     const openSession = vi.fn()
     let mayReadChild = false
@@ -50,6 +56,8 @@ describe('client contribution', () => {
     }
     const workspaces = { list: { getSnapshot: () => ({ items: [{ workspaceId: 'w', sessionIds: ['source'] }] }) } }
     const ctx = {
+      modules: { loadCache: new Map() },
+      contextMenus: { register: registerMenu },
       on: () => () => {},
       remote: {
         $on: () => () => {},
@@ -83,19 +91,21 @@ describe('client contribution', () => {
       remoteAccess: { source: () => ({ getSnapshot: () => mayReadChild }) },
       workspaces,
       uiWorkspace: { openSession },
-      effect: (fn: () => unknown) => {
-        void fn()
+      sidebarRight: { mounted: { getSnapshot: () => 'source', subscribe: () => () => {} } },
+      effect: (fn: () => void | (() => void)) => {
+        const cleanup = fn()
+        if (cleanup) cleanups.push(cleanup)
       },
       slots: {
         subscribe: () => () => {},
         entriesOfSlot: () => [],
         entries: () => [],
-        inject: (name: string, factory: () => unknown) => {
-          const entry = factory()
+        inject: (_name: string, factory: () => unknown) => factory(),
+        register: (entry: { name: string }) => {
           injections.push(entry)
-          slotEntries.set(name, [...(slotEntries.get(name) ?? []), entry])
+          slotEntries.set(entry.name, [...(slotEntries.get(entry.name) ?? []), entry])
+          return () => {}
         },
-        register: (value: unknown) => value,
         registerFactory: () => () => {},
       },
       get: (name: string) =>
@@ -115,6 +125,7 @@ describe('client contribution', () => {
         const started = Promise.resolve(callback(ctx))
         return Object.assign(started, {
           dispose: async () => {
+            for (const cleanup of cleanups.reverse()) cleanup()
             lifecycle.push('ui-dispose')
           },
         })
@@ -126,23 +137,33 @@ describe('client contribution', () => {
       expect.arrayContaining([
         [...inject, 'remote.dshAcp'],
         ['modelDirectories'],
-        ['remote.subagents', 'uiSession'],
-        ['uiSession'],
+        ['remote.subagents', 'uiSession', 'uiSession.sessionStatus'],
+        ['uiSession', 'uiSession.sessionStatus'],
       ]),
     )
     expect(uiInjects).toHaveLength(4)
+    expect(registerMenu).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'dsh-acp.troubleshooting', target: 'sessionHeader' }),
+    )
+    expect(unregisterMenu).not.toHaveBeenCalled()
+    // This fixture has no native Chat renderer to compose. Diagnostics must not create a permanent View.
+    expect(slotEntries.has('conversation.view')).toBe(false)
     expect(definitions.map((definition) => definition.kind).sort()).toEqual([
       'acp-activity',
       'acp-activity-live',
       'acp-automatic-handoff-input',
       'acp-effective-route',
       'acp-prompt-anchor',
+      'acp-tool-files',
     ])
     expect(injections).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'plugins.bundle.config', key: '@zaimokuza/dsh-acp-adapter' }),
+        expect.objectContaining({ name: 'contextMenu.icon', key: 'dsh-acp.troubleshooting' }),
+        expect.objectContaining({ name: 'conversation.session.header.utilities', id: 'dsh-acp-troubleshooting' }),
         expect.objectContaining({ key: 'acp-activity' }),
         expect.objectContaining({ key: 'acp-inline-activity' }),
+        expect.objectContaining({ name: 'conversation.chat.turnTail', id: 'dsh-acp-tool-files' }),
         expect.objectContaining({ id: 'dsh-acp-agent-control' }),
         expect.objectContaining({ name: 'conversation.input.dock', id: 'dsh-acp-unrouted-history' }),
       ]),
@@ -182,6 +203,7 @@ describe('client contribution', () => {
       agentPreset: 'cordis',
     })
     await dispose()
+    expect(unregisterMenu).toHaveBeenCalledOnce()
     expect(lifecycle).toEqual(['mount', 'ui-dispose', 'dispose'])
   })
 

@@ -17,6 +17,7 @@ async function fixture(
     mcpKey?: () => unknown
     subprocess?: SubprocessSeam
     waitForCancel?: boolean
+    onPeerDisconnected?: () => void
   } = {},
 ) {
   const script = `
@@ -25,7 +26,7 @@ async function fixture(
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
       const request = JSON.parse(line);
       const reply = result => send({jsonrpc:'2.0',id:request.id,result});
-      if(request.method==='initialize') reply({protocolVersion:1,agentCapabilities:${JSON.stringify(image === undefined ? {} : { promptCapabilities: { image } })}});
+      if(request.method==='initialize') reply(${JSON.stringify({ protocolVersion: 1, ...(image !== undefined && { agentCapabilities: { promptCapabilities: { image } } }) })});
       if(request.method==='session/new') reply({sessionId:'image-fixture'});
       if(request.method==='session/prompt') {
         if(!${options.waitForCancel === true}) process.exit(0);
@@ -39,6 +40,7 @@ async function fixture(
   const argv = [process.execPath, '-e', script]
   const runtime = new AcpSessionRuntime({
     profileId: 'image-fixture',
+    ...(options.onPeerDisconnected && { onPeerDisconnected: options.onPeerDisconnected }),
     cwd: process.cwd(),
     config: { command: argv[0]!, args: argv.slice(1), env: {} },
     subprocess: options.subprocess ?? (await sharedTestSubprocess()).seam,
@@ -54,10 +56,13 @@ async function fixture(
 describe('live ACP input-image proof', () => {
   it.each([true, false, undefined])('uses the real initialize handshake (%s) only while connected', async (image) => {
     const runtime = await fixture(image)
+    expect(runtime.liveAgentCapabilities).toBeUndefined()
     expect(runtime.inputImageSupported).toBeUndefined()
     await runtime.start()
+    expect(runtime.liveAgentCapabilities).toBeDefined()
     expect(runtime.inputImageSupported).toBe(image)
     const closing = runtime.close()
+    expect(runtime.liveAgentCapabilities).toBeUndefined()
     expect(runtime.inputImageSupported).toBeUndefined()
     await closing
     expect(runtime.inputImageSupported).toBeUndefined()
@@ -149,9 +154,11 @@ describe('live ACP input-image proof', () => {
           })
         },
       }
-      const runtime = await fixture(true, { subprocess })
+      const disconnected = Promise.withResolvers<void>()
+      const runtime = await fixture(true, { subprocess, onPeerDisconnected: disconnected.resolve })
       await runtime.start()
       expect(runtime.inputImageSupported).toBe(true)
+      expect(runtime.approvalReviewConnection).toBeDefined()
       if (outcome === 'exit') {
         handle!.terminate()
         await handle!.done
@@ -161,7 +168,9 @@ describe('live ACP input-image proof', () => {
         await Promise.resolve()
         await Promise.resolve()
       }
-      await expect.poll(() => runtime.inputImageSupported).toBeUndefined()
+      await disconnected.promise
+      expect(runtime.inputImageSupported).toBeUndefined()
+      expect(runtime.approvalReviewConnection).toBeUndefined()
     },
   )
 

@@ -27,11 +27,13 @@
 
 .editor {
   display: grid;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
   max-height: min(60dvh, 460px);
   overflow-y: auto;
   padding: 14px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-specific-input-major);
   box-shadow: var(--dsw-elevation-soft);
@@ -43,7 +45,7 @@
 
 .header strong {
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .document,
@@ -65,7 +67,8 @@
 
 .task {
   display: grid;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
   color: var(--dsw-alias-label-secondary);
   font-size: 13px;
 }
@@ -75,23 +78,41 @@
 }
 
 .history {
+  align-items: flex-start;
   flex-wrap: nowrap;
+  line-height: 20px;
   font-size: 13px;
 }
 
 .history input {
   flex: none;
-  margin: 0;
+  margin: 3px 0 0;
 }
 
 .actions {
   justify-content: flex-end;
 }
 
+.copyStatus,
 .error {
   margin: 0;
-  color: var(--dsw-alias-state-error-primary);
   font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.task textarea:focus-visible,
+.history input:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
 }
 
 .retainedDocument {

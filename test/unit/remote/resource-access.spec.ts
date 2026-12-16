@@ -11,10 +11,14 @@ import type { RemoteAccessAction, RemoteAccessBinding } from '@deepseek-ai/dsh-a
 import type {} from '@deepseek-ai/dsh-api-gateway'
 import { createTeamManagement } from '../../../src/host/teams/management.ts'
 import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
+import { projectApprovalReviewPage } from '../../../src/host/composition/review-history.ts'
+import { AccountUsageService } from '../../../src/remote/account/service.ts'
 import { AcpRemoteService, type AcpRemoteServiceDeps } from '../../../src/remote/service.ts'
 import type { AcpApprovalChildView, AcpTeamMemberView } from '../../../src/contract/remote.ts'
 import { AcpNativeForkError } from '../../../src/domain/session/native-fork-error.ts'
 import { ACP_CONFIG_IDENTIFIER_MAX } from '../../../src/contract/config-options.ts'
+import { acpProbeConfigKey } from '../../../src/domain/session/agent-config.ts'
+import { supportsLocalApprovalReview } from '../../../src/contract/approval-review.ts'
 import { acpDeclaredModelRoute } from '../../../src/contract/model-selection.ts'
 
 // Exercise the exact published Host dispatch and principal implementation,
@@ -38,17 +42,24 @@ afterEach(async () => {
 
 const actions: readonly RemoteAccessAction[] = [
   'dshAcp/teamMembers',
+  'dshAcp/teamInteraction',
+  'dshAcp/setTeamInteraction',
   'dshAcp/approvalChildren',
   'dshAcp/createdAgentSessions',
   'dshAcp/teamMemberModels',
   'dshAcp/setTeamMemberModel',
+  'subagents/selectModelByUser',
   'dshAcp/health',
   'dshAcp/accountUsage',
+  'dshAcp/storageUsage',
+  'dshAcp/scheduleStorageCompaction',
+  'dshAcp/recentApprovalReviews',
   'dshAcp/handoff',
   'dshAcp/projectedSubagentIds',
   'dshAcp/backendOf',
   'dshAcp/registerNativeFork',
   'dshAcp/nativeForkScope',
+  'dshAcp/nativeForkUnsupported',
   'dshAcp/retryModelSwitchInput',
 ]
 
@@ -63,7 +74,10 @@ const member: AcpTeamMemberView = {
 
 async function fixture(
   options: {
+    reviewer?: Pick<AcpRemoteServiceDeps, 'registry' | 'subprocess'>
+    storage?: AcpRemoteServiceDeps['storage']
     ownedSessionReadGate?: AcpRemoteServiceDeps['ownedSessionReadGate']
+    recentApprovalReviews?: AcpRemoteServiceDeps['recentApprovalReviews']
     agentSessionControl?: AcpRemoteServiceDeps['agentSessionControl']
     management?: (ctx: Context) => NonNullable<AcpRemoteServiceDeps['teamManagement']>
   } = {},
@@ -92,6 +106,7 @@ async function fixture(
     authorize('destination')
     return null
   })
+  const nativeForkUnsupported = vi.fn(async () => true)
   const nativeForkScope = vi.fn(() => '11111111-1111-4111-8111-111111111111')
   const approvalChildren = vi.fn(async (): Promise<readonly AcpApprovalChildView[]> => [
     {
@@ -113,13 +128,17 @@ async function fixture(
     },
   ])
   new AcpRemoteService(ctx, {
+    ...(options.storage && { storage: options.storage }),
     createdSessions: () => [{ sessionId: 'member', agent: 'codex', model: 'target' }],
     registry: { agents: () => new Map(), probeCacheFor: () => undefined },
+    ...options.reviewer,
     nativeFork,
     retryModelSwitchInput,
     handoff,
     nativeForkScope,
+    nativeForkUnsupported,
     ...(options.agentSessionControl && { agentSessionControl: options.agentSessionControl }),
+    ...(options.recentApprovalReviews && { recentApprovalReviews: options.recentApprovalReviews }),
     checkExecutable: async () => true,
     queryVersion: async () => null,
     ownedSessionReadGate: options.ownedSessionReadGate ?? (async () => true),
@@ -169,10 +188,119 @@ async function fixture(
     handoff,
     nativeFork,
     nativeForkScope,
+    nativeForkUnsupported,
   }
 }
 
 describe('ACP resources through the published Gateway and Peer', () => {
+  it('returns safe permission history from the requested SQLite session and rechecks ownership and grants', async () => {
+    using folder = mkdtempDisposableSync(join(tmpdir(), 'dsh-acp-review-history-'))
+    const sidecar = createAcpSidecar({ root: folder.path })
+    try {
+      for (const id of ['lead', 'other']) {
+        await sidecar.append(SessionId(id), {
+          kind: 'permission',
+          time: 1,
+          data: {
+            phase: 'ai-review-result',
+            requestId: 'request',
+            attemptId: 'attempt',
+            agentSessionId: 'agent',
+            toolCallId: 'call',
+            model: id + '/review',
+            policyVersion: '1',
+            operationHash: 'hash',
+            durationMs: 12,
+            status: 'not_high',
+            reason: 'Writes outside the requested directory.',
+            detail: { paths: ['docs/draft.md'] },
+            taskScope: 'within_scope',
+          },
+        })
+      }
+      let owned = true
+      let afterRead = () => {}
+      const read = vi.fn(async (id: string, beforeSeq?: number) => {
+        const reviews = await sidecar.readPermissionHistory(SessionId(id), projectApprovalReviewPage, beforeSeq)
+        afterRead()
+        return reviews
+      })
+      const h = await fixture({ ownedSessionReadGate: () => owned, recentApprovalReviews: read })
+      const call = (id: string) => h.call(h.restricted, 'recentApprovalReviews', { sessionId: id })
+      h.hold(['lead', 'empty'])
+      await expect(call('lead')).resolves.toEqual({
+        sessionId: 'lead',
+        reviews: [
+          {
+            seq: 1,
+            reviewSeq: 1,
+            reviewTime: 1,
+            time: 1,
+            reason: 'Writes outside the requested directory.',
+            detail: { paths: ['docs/draft.md'] },
+            durationMs: 12,
+            reviewer: 'devin',
+            model: 'lead/review',
+            judgment: 'not_high',
+            scope: 'within_scope',
+            reply: 'unrecorded',
+          },
+        ],
+      })
+      await expect(call('empty')).resolves.toEqual({ sessionId: 'empty', reviews: [] })
+      await expect(call('other')).rejects.toMatchObject({ code: 'remote-access/denied' })
+      expect(read).toHaveBeenCalledTimes(2)
+      const page = (beforeSeq: number) =>
+        h.call(h.restricted, 'recentApprovalReviews', { sessionId: 'lead', beforeSeq })
+      await expect(page(0)).rejects.toMatchObject({ code: 'gateway/bad-request' })
+      await expect(page(1)).resolves.toEqual({ sessionId: 'lead', reviews: [] })
+      expect(read).toHaveBeenLastCalledWith('lead', 1)
+      owned = false
+      await expect(call('lead')).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+      expect(read).toHaveBeenCalledTimes(3)
+      owned = true
+      afterRead = () => h.hold([])
+      await expect(call('lead')).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+      h.hold(['lead'])
+      afterRead = () => {
+        owned = false
+      }
+      await expect(call('lead')).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+      owned = true
+      read.mockRejectedValueOnce(new Error('audit database unavailable'))
+      await expect(call('lead')).rejects.toMatchObject({
+        code: 'dsh-acp/config',
+        message: 'ACP approval history could not be read',
+      })
+    } finally {
+      await sidecar.dispose()
+    }
+  })
+  it('scopes the team interaction preference to the root and its write action before any member exists', async () => {
+    const view = { interaction: null, defaultInteraction: 'members' as const, availableBeforeMembers: true }
+    const readInteraction = vi.fn(() => view)
+    const setInteraction = vi.fn(async () => ({ ...view, interaction: 'interactive' as const }))
+    const h = await fixture({ management: () => ({ members: async () => [], readInteraction, setInteraction }) })
+    h.hold(['lead'], false, ['dshAcp/teamInteraction'])
+    await expect(h.call(h.restricted, 'teamInteraction', { lead: 'lead' })).resolves.toEqual(view)
+    await expect(h.call(h.restricted, 'teamInteraction', { lead: 'other' })).rejects.toMatchObject({
+      code: 'remote-access/denied',
+    })
+    const change = { lead: 'lead', interaction: 'interactive' }
+    await expect(h.call(h.restricted, 'setTeamInteraction', change)).rejects.toMatchObject({
+      code: 'remote-access/denied',
+    })
+    expect(setInteraction).not.toHaveBeenCalled()
+    h.hold(['lead'])
+    await expect(h.call(h.restricted, 'setTeamInteraction', change)).resolves.toMatchObject({
+      interaction: change.interaction,
+    })
+    await expect(
+      h.call(h.restricted, 'setTeamInteraction', { lead: 'other', interaction: null }),
+    ).rejects.toMatchObject({ code: 'remote-access/denied' })
+    await expect(h.call(h.restricted, 'setTeamInteraction', { lead: 'lead', interaction: 'all' })).rejects.toBeDefined()
+    expect(setInteraction).toHaveBeenCalledExactlyOnceWith('lead', 'interactive')
+  })
   it('keeps local account information behind global Host settings management', async () => {
     const h = await fixture()
     const args = { agentId: 'devin' }
@@ -182,6 +310,158 @@ describe('ACP resources through the published Gateway and Peer', () => {
     await expect(h.call(h.restricted, 'accountUsage', args)).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
     await expect(h.call(h.owner, 'accountUsage', args)).resolves.toMatchObject({ status: 'unsupported' })
   })
+
+  it('authorizes automatic quota reads before dispatch and keeps peeks passive', async () => {
+    const h = await fixture()
+    const args = { agentId: 'codex', refresh: false, peek: false, automatic: true }
+    const read = vi.spyOn(AccountUsageService.prototype, 'read').mockResolvedValue({
+      status: 'available',
+      provider: 'codex',
+      checkedAt: null,
+      plan: null,
+      credits: null,
+      windows: [],
+    })
+    try {
+      h.hold([], true, [], ['settings/mutate'])
+      await expect(h.call(h.restricted, 'accountUsage', args)).rejects.toMatchObject({ code: 'remote-access/denied' })
+      h.hold([], true, [], ['dshAcp/accountUsage'])
+      await expect(h.call(h.restricted, 'accountUsage', args)).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+      expect(read).not.toHaveBeenCalled()
+      h.hold([], true, [], ['settings/mutate', 'dshAcp/accountUsage'])
+      await h.call(h.restricted, 'accountUsage', args)
+      expect(read).toHaveBeenCalledExactlyOnceWith('codex', false, false, true, expect.any(Function))
+      await h.call(h.restricted, 'accountUsage', { ...args, peek: true })
+      expect(read).toHaveBeenLastCalledWith('codex', false, true)
+      await h.call(h.restricted, 'accountUsage', { agentId: 'codex', refresh: true })
+      expect(read).toHaveBeenLastCalledWith('codex', true, false, false, expect.any(Function))
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it.each(['dshAcp/accountUsage', 'settings/mutate'] as const)(
+    'withdraws account data if the caller loses %s while awaiting a response',
+    async (revoked) => {
+      const h = await fixture()
+      const access = ['dshAcp/accountUsage', 'settings/mutate'] as const
+      h.hold([], true, [], access)
+      const started = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<void>()
+      const read = vi.spyOn(AccountUsageService.prototype, 'read').mockImplementation(async () => {
+        started.resolve()
+        await finish.promise
+        return { provider: 'codex', status: 'ready', checkedAt: 1, plan: 'Team', credits: '0', windows: [] }
+      })
+      const call = h.call(h.restricted, 'accountUsage', { agentId: 'codex', refresh: false, peek: true })
+      await started.promise
+      h.hold(
+        [],
+        true,
+        [],
+        access.filter((action) => action !== revoked),
+      )
+      finish.resolve()
+      await expect(call).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+      expect(read).toHaveBeenCalledExactlyOnceWith('codex', false, true)
+      read.mockRestore()
+    },
+  )
+  it('requires global settings management before observing or scheduling storage maintenance', async () => {
+    const view = { bytes: 4096, reclaimedBytes: 0, state: 'idle' as const }
+    const storage = { status: vi.fn(() => view), schedule: vi.fn(() => ({ ...view, state: 'scheduled' as const })) }
+    const h = await fixture({ storage })
+    h.hold([], true)
+    for (const [method, args] of [
+      ['storageUsage', {}],
+      ['scheduleStorageCompaction', { enabled: true }],
+    ] as const)
+      await expect(h.call(h.restricted, method, args)).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    expect(storage.status).not.toHaveBeenCalled()
+    expect(storage.schedule).not.toHaveBeenCalled()
+    await expect(h.call(h.owner, 'storageUsage')).resolves.toEqual(view)
+    await expect(h.call(h.owner, 'scheduleStorageCompaction', { enabled: true })).resolves.toMatchObject({
+      state: 'scheduled',
+    })
+  })
+
+  it('shares cached status while keeping launch settings and active checks with settings managers', async () => {
+    const profile = {
+      name: 'Worker',
+      command: 'local-worker',
+      args: ['private-argument'],
+      loginHint: 'local help',
+      env: {},
+    }
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const listModels = vi.fn(async () => {
+      started.resolve()
+      await finish.promise
+      return []
+    })
+    const invalidateProbe = vi.fn()
+    const h = await fixture({
+      reviewer: {
+        subprocess: { ok: true, seam: { localExecution: true, spawn: vi.fn(), resolveExecutable: vi.fn() } },
+        registry: {
+          agents: () => new Map([['work', profile]]),
+          probeCacheFor: () => ({ invalidateProbe, listModels, probeSnapshot: () => undefined }),
+        },
+      },
+    })
+    const privateCheck = { request: { agentId: 'work', recheck: true } }
+    h.hold([], true)
+    await expect(h.call(h.restricted, 'health')).resolves.toMatchObject({
+      providers: [{ id: 'work', name: 'Worker', command: '', args: [], loginHint: null }],
+    })
+    await expect(h.call(h.owner, 'health')).resolves.toMatchObject({
+      providers: [{ command: 'local-worker', args: ['private-argument'], loginHint: 'local help' }],
+    })
+    await expect(h.call(h.restricted, 'health', privateCheck)).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    expect(listModels).not.toHaveBeenCalled()
+    expect(invalidateProbe).not.toHaveBeenCalled()
+    h.hold([], true, [], ['dshAcp/health', 'settings/mutate'])
+    const pending = h.call(h.restricted, 'health', privateCheck)
+    await started.promise
+    h.hold([], true)
+    finish.resolve()
+    await expect(pending).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    expect(listModels).toHaveBeenCalledOnce()
+  })
+
+  it.skipIf(!supportsLocalApprovalReview(process.platform))(
+    'exposes the review profile identity only to settings managers',
+    async () => {
+      const profile = { name: 'Private', command: 'opencode', args: ['acp'], env: {} }
+      const h = await fixture({
+        reviewer: {
+          registry: {
+            agents: () => new Map([['work', profile]]),
+            probeCacheFor: () => ({
+              invalidateProbe: () => {},
+              listModels: async () => [],
+              probeSnapshot: () => ({
+                key: acpProbeConfigKey(profile),
+                at: Date.now(),
+                result: {
+                  kind: 'ok',
+                  agentInfo: { name: 'OpenCode', version: '2.3.2' },
+                  models: [{ id: 'work/small' }],
+                },
+              }),
+            }),
+          },
+          subprocess: { ok: true, seam: { localExecution: true, spawn: vi.fn(), resolveExecutable: vi.fn() } },
+        },
+      })
+      h.hold([], true)
+      const view = async (peer: PeerScope) =>
+        ((await h.call(peer, 'health')) as { providers: Record<string, unknown>[] }).providers[0]
+      expect(await view(h.owner)).toHaveProperty('reviewIdentity', expect.stringMatching(/^[0-9a-f]{16}$/))
+      expect(await view(h.restricted)).not.toHaveProperty('reviewIdentity')
+    },
+  )
 
   it('clears first-turn settings only with the current grants and live request signal', async () => {
     const request = new AbortController()
@@ -373,6 +653,19 @@ describe('ACP resources through the published Gateway and Peer', () => {
     expect(h.selectModel).not.toHaveBeenCalled()
   })
 
+  it('requires the member’s native model permission in addition to the ACP grants', async () => {
+    const h = await fixture()
+    h.hold(
+      ['lead', 'member'],
+      false,
+      actions.filter((action) => action !== 'subagents/selectModelByUser'),
+    )
+    await expect(
+      h.call(h.restricted, 'setTeamMemberModel', { lead: 'lead', sessionId: 'member', model: 'ok' }),
+    ).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    expect(h.selectModel).not.toHaveBeenCalled()
+  })
+
   it('accepts a framed maximum-length member model while rejecting oversized Agent values', async () => {
     const h = await fixture()
     h.hold(['lead', 'member'])
@@ -380,7 +673,7 @@ describe('ACP resources through the published Gateway and Peer', () => {
     await expect(
       h.call(h.restricted, 'setTeamMemberModel', { lead: 'lead', sessionId: 'member', model }),
     ).resolves.toMatchObject({ currentModel: 'test-model' })
-    expect(h.selectModel).toHaveBeenCalledExactlyOnceWith('lead', 'member', model)
+    expect(h.selectModel).toHaveBeenCalledExactlyOnceWith('lead', 'member', model, expect.any(Function))
     for (const invalid of [`${model}x`, 'x'.repeat(ACP_CONFIG_IDENTIFIER_MAX + 1)])
       await expect(
         h.call(h.restricted, 'setTeamMemberModel', { lead: 'lead', sessionId: 'member', model: invalid }),
@@ -405,6 +698,27 @@ describe('ACP resources through the published Gateway and Peer', () => {
       code: 'dsh-acp/native-fork-scope-unavailable',
       details: { sessionId: 'source' },
     })
+  })
+
+  it('consults live fork evidence only for an authorized native fork and rechecks a withdrawn grant', async () => {
+    const h = await fixture()
+    const args = { sessionId: 'source', atSeq: 8, scope: '11111111-1111-4111-8111-111111111111' }
+    const check = () => h.call(h.restricted, 'nativeForkUnsupported', args)
+    h.hold(['another-session'], false, [...actions, 'session/fork'])
+    await expect(check()).rejects.toMatchObject({ code: 'remote-access/denied' })
+    h.hold(['source'])
+    await expect(check()).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    expect(h.nativeForkUnsupported).not.toHaveBeenCalled()
+    h.hold(['source'], false, [...actions, 'session/fork'])
+    await expect(check()).resolves.toBe(true)
+    h.nativeForkUnsupported.mockImplementationOnce(async () => {
+      h.hold(['source'])
+      return true
+    })
+    await expect(check()).rejects.toMatchObject({ code: 'dsh-acp/user-rejected' })
+    h.hold(['source'], false, [...actions, 'session/fork'])
+    h.nativeForkScope.mockReturnValue('22222222-2222-4222-8222-222222222222')
+    await expect(check()).rejects.toMatchObject({ code: 'dsh-acp/native-fork-scope-unavailable' })
   })
 
   it('preserves typed fork refusal details through the real Gateway', async () => {

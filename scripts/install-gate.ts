@@ -12,7 +12,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -56,16 +56,22 @@ function configRows(source: string): Record<string, unknown>[] {
 
 // Use the shipping bundle as the owner of its root rows. Nested preset plugin
 // ids can also occur in stock presets and must stay attached to their parent.
+const bundlePatchFiles = (packageJson.dsh.bundle.patch as string[]).map((path) => path.replace(/^\.\//, ''))
 const bundleRootIds = new Set(
-  configRows(readFileSync(join(root, packageJson.dsh.bundle.patch), 'utf8')).flatMap((patch) => {
-    if (!Array.isArray(patch.insert)) fail('install gate expects an additive bundle insert')
-    return patch.insert.map((row: unknown) => {
-      if (row === null || typeof row !== 'object' || !('id' in row) || typeof row.id !== 'string')
-        fail('bundle root entry must have an id')
-      return row.id
-    })
-  }),
+  bundlePatchFiles
+    .flatMap((path) => configRows(readFileSync(join(root, path), 'utf8')))
+    .flatMap((patch) => {
+      if (!Array.isArray(patch.insert)) fail('install gate expects an additive bundle insert')
+      return patch.insert.map((row: unknown) => {
+        if (row === null || typeof row !== 'object' || !('id' in row) || typeof row.id !== 'string')
+          fail('bundle root entry must have an id')
+        return row.id
+      })
+    }),
 )
+
+// Before it became a conditional group's child, the legacy preset was a root row.
+bundleRootIds.add('preset-acp-adapter')
 
 /** Allow this bundle's rows to change while preserving the complete stock tree. */
 export function assertOnlyBundleCompositionChanged(beforeDump: string, afterDump: string) {
@@ -214,7 +220,25 @@ export async function authenticatedBootstrap(launchUrl: string, fetchImpl = fetc
   }
   const origin = new URL(launchUrl).origin
   const response = await fetchImpl(`${origin}/`, { headers: { cookie } })
-  return { status: response.status, body: await response.text() }
+  const body = await response.text()
+  if (!response.ok) return { status: response.status, body }
+  const method = 'dshAcp/ownedProviderRoutes'
+  const rpcId = crypto.randomUUID()
+  const rpc = await fetchImpl(origin + '/api/' + method, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', method, rpcId, payload: { args: {} } }),
+  })
+  if (!rpc.ok) return { status: rpc.status, body: '' }
+  const frame = await rpc.json()
+  if (
+    frame?.type !== 'server-response' ||
+    frame.rpcId !== rpcId ||
+    frame.result?.ok !== true ||
+    !Array.isArray(frame.result.value?.providers)
+  )
+    return { status: 502, body: '' }
+  return { status: response.status, body }
 }
 
 /** Wait for DSH's authenticated URL, retrying transient 401/bootstrap races. */
@@ -243,7 +267,7 @@ export async function waitForAuthenticatedBootstrap({
     await new Promise((resolveDelay) => setTimeout(resolveDelay, intervalMs))
   }
   throw new Error(
-    `clean DSH web boot did not become authenticated HTTP-ready${lastStatus === undefined ? '' : ` (last HTTP status ${String(lastStatus)})`}`,
+    `clean DSH web boot did not serve the authenticated Web client and dshAcp/ownedProviderRoutes${lastStatus === undefined ? '' : ` (last HTTP status ${String(lastStatus)})`}`,
   )
 }
 
@@ -298,7 +322,7 @@ export function assertTarballEntries(entries: readonly string[]) {
   }
   for (const required of [
     'package.json',
-    'cordis.patch.yml',
+    ...bundlePatchFiles,
     'lib/index.js',
     'lib/client.js',
     'README.md',
@@ -437,8 +461,16 @@ async function main() {
   const evidence = join(tempRoot, 'result.json')
   let keep = false
   try {
-    const tgz = args.spec === undefined ? (args.tgz ?? packLocalTarball(tempRoot)) : undefined
-    if (tgz !== undefined && !existsSync(tgz)) fail(`tarball does not exist: ${tgz}`)
+    let tgz: string | undefined
+    if (args.tgz !== undefined) {
+      if (!existsSync(args.tgz)) fail(`tarball does not exist: ${args.tgz}`)
+      // pnpm includes a local file spec in its store index filename. Keep the
+      // path short and validate the same private copy that DSH will install.
+      tgz = join(tempRoot, 'adapter.tgz')
+      copyFileSync(args.tgz, tgz)
+    } else if (args.spec === undefined) {
+      tgz = packLocalTarball(tempRoot)
+    }
     const entries = tgz === undefined ? undefined : tarEntries(tgz)
     if (entries !== undefined) assertTarballEntries(entries)
     const env = {
@@ -543,7 +575,7 @@ async function main() {
         {
           packageName,
           sourceKind: args.spec === undefined ? 'tgz' : 'spec',
-          ...(tgz === undefined ? {} : { tarball: basename(tgz) }),
+          ...(tgz === undefined ? {} : { tarball: basename(args.tgz ?? tgz) }),
           ...(entries === undefined ? {} : { files: entries.length }),
           ...(update === undefined ? {} : { update }),
           boot,
@@ -553,7 +585,7 @@ async function main() {
       ) + '\n',
     )
     console.log(
-      `[install-gate] OK: ${entries?.length ?? 'source'} package; additive composition; removal clean${args.skipBoot ? '; boot skipped' : '; HTTP 200/client bootstrap'}`,
+      `[install-gate] OK: ${entries?.length ?? 'source'} package; additive composition; removal clean${args.skipBoot ? '; boot skipped' : '; HTTP 200/client bootstrap/ACP routes'}`,
     )
     if (process.env.KEEP_INSTALL_GATE === '1') console.log(`[install-gate] evidence: ${evidence}`)
   } catch (error) {

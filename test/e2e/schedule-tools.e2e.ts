@@ -1,12 +1,13 @@
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-schedule'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
-import { createDshToolBridge } from '../../src/host/tools/bridge.ts'
+import { pathToFileURL } from 'node:url'
 import { required } from './required.ts'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
-import { launchAdapterWorld, root } from './scaffold.ts'
+import { launchAdapterWorld, installedAdapterDirectory, root } from './scaffold.ts'
 import type { AdapterWorld } from './scaffold.ts'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import type { TestBrowser } from './browser.ts'
@@ -288,13 +289,16 @@ it('preserves a pending Schedule task when the native plugin is disabled and rem
     expect(plugin.readOnlyReason).toBeUndefined()
     const lead = required(host.ctx.agents.get(recoverySessionId))
     const staleEdit = required(host.ctx.tools.get('schedule_edit', lead))
+    const { createDshToolBridge } = (await host.ctx.loader.import(
+      pathToFileURL(join(installedAdapterDirectory, 'lib/host/tools/bridge.js')).href,
+    )) as typeof import('../../src/host/tools/bridge.ts')
     const lease = required(
       await createDshToolBridge(
         host.ctx,
         recoverySessionId,
         { mcpCapabilities: { http: true } },
         'devin',
-        host.ctx.tools.schemas(lead),
+        host.ctx.tools.getAll(lead).map((tool) => projectToolSchema(tool, false)),
       ),
     )
     const client = new Client({ name: 'schedule-remount-e2e', version: '1' })

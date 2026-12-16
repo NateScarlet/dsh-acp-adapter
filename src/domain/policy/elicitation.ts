@@ -7,6 +7,7 @@
 import type { AcpQuestionItem } from '../../contract/permission-question.ts'
 import type * as acp from '@agentclientprotocol/sdk'
 import { permissionCopy } from './permission-copy.ts'
+import type { AcpExternalPolicyOutcome } from '../../contract/permission-policy.ts'
 import type { AcpPermissionPresentation } from './events.ts'
 
 const SENSITIVE_FIELD =
@@ -387,14 +388,17 @@ export interface AcpNativeQuestionUnavailable {
 
 export interface AcpNativeElicitationDeps {
   readonly userQuestions?: AcpNativeUserQuestionService
-  /** The live OpenCode question call and its full wire schema matched. */
-  readonly openCodeQuestion?: true
+  /** The correlated tool uses a separate optional string for each select’s custom answer. */
+  readonly pairedQuestion?: 'claude' | 'opencode'
   /** Available only for verified external permission forms, never arbitrary questions. */
   readonly permissionQuestions?: AcpPermissionQuestionService
   readonly getAgent: () => unknown
   readonly locale?: string
   /** Supplied only by the live host bridge after exact request/call correlation. */
   readonly hostToolName?: string
+  /** Available only for the verified Codex MCP carrier, against the captured DSH lease. */
+  readonly humanQuestionAllowed?: () => boolean
+  readonly evaluateOnce?: (agent: unknown) => Promise<AcpExternalPolicyOutcome>
   /** Native child approval for an exactly correlated DSH tool; never answers arbitrary forms. */
   readonly approveDelegatedOnce?: (signal?: AbortSignal) => Promise<boolean>
   readonly log?: (message: string) => void
@@ -432,7 +436,8 @@ export function createAcpNativeElicitationHandler(
     const scopeTitles: Record<string, string> = zh
       ? { once: '仅允许一次', session: '在本次会话中允许', always: '始终允许，不再询问' }
       : { once: 'Allow once', session: 'Allow for this session', always: "Always allow, don't ask again" }
-    const presented = deps.openCodeQuestion
+    const claude = deps.pairedQuestion === 'claude'
+    const presented = deps.pairedQuestion
       ? schema.fields.filter((field) => !field.name.endsWith('_custom'))
       : schema.fields
     const fields = presented.map((field) => {
@@ -454,7 +459,11 @@ export function createAcpNativeElicitationHandler(
       return {
         ...field,
         scope,
-        question: scope ? (zh ? '授权范围' : 'Approval scope') : field.title?.trim() || field.name,
+        question: scope
+          ? zh
+            ? '授权范围'
+            : 'Approval scope'
+          : field.title?.trim() || (claude && (field.description?.trim() || message)) || field.name,
         options,
       }
     })
@@ -467,10 +476,25 @@ export function createAcpNativeElicitationHandler(
           : zh
             ? `允许 Agent 调用 DSH 工具“${deps.hostToolName}”吗？`
             : `Allow the Agent to use the DSH tool "${deps.hostToolName}"?`
+      // Older Claude bridges give typed text precedence over all checked items.
+      const customHint =
+        claude && field.type === 'array'
+          ? schema.fields.find((item) => item.name === `${field.name}_custom`)?.description
+          : undefined
       const questionText = field.question.trim()
       const detailParts: string[] = []
       const seenDetails = new Set<string>()
-      for (const part of [index === 0 ? introduction : undefined, field.description]) {
+      for (const part of [
+        index === 0 && !(claude && introduction === 'Please answer the following questions.')
+          ? introduction
+          : undefined,
+        field.description,
+        customHint === 'Type your own answer instead of choosing an option above (optional).'
+          ? zh
+            ? '当前版本的 Claude 会用自填答案替代所有勾选项。'
+            : 'This version of Claude uses your typed answer in place of all checked options.'
+          : undefined,
+      ]) {
         if (part === undefined || part.length === 0) continue
         const comparable = part.trim()
         if (comparable === questionText || seenDetails.has(comparable)) continue
@@ -483,7 +507,7 @@ export function createAcpNativeElicitationHandler(
         question: field.question,
         ...(detail.length === 0 ? {} : { detail }),
         // DSH questions cannot be declared optional; say that Skip is a valid answer.
-        ...(field.required || field.scope ? {} : { header: zh ? '可选' : 'Optional' }),
+        ...(field.required || field.scope || claude ? {} : { header: zh ? '可选' : 'Optional' }),
         ...(field.options.length === 0
           ? {}
           : {
@@ -499,6 +523,32 @@ export function createAcpNativeElicitationHandler(
       const agent = deps.getAgent()
       if (agent === undefined) return { action: 'cancel' }
       const scope = schema.fields[0]
+      if (
+        deps.evaluateOnce &&
+        deps.hostToolName &&
+        params._meta?.codex_approval_kind === 'mcp_tool_call' &&
+        schema.fields.length === 1 &&
+        scope?.name === 'persist' &&
+        scope.type === 'string' &&
+        scope.options?.some((option) => option.value === 'once') &&
+        scope.options.every((option) => Object.hasOwn(scopeTitles, option.value))
+      ) {
+        const once = validateValues(params, [{ name: 'persist', value: 'once' }])
+        if (once !== undefined) {
+          let decision: AcpExternalPolicyOutcome
+          try {
+            decision = await deps.evaluateOnce(agent)
+          } catch {
+            // Only the native question service may signal a delegated presentation fallback.
+            return { action: 'cancel' }
+          }
+          if (signal?.aborted || deps.getAgent() !== agent) return { action: 'cancel' }
+          if (decision === 'allow-once') return { action: 'accept', content: once }
+          if (decision === 'deny-once') return { action: 'decline' }
+          if (decision !== 'not-applicable') return { action: 'cancel' }
+        }
+      }
+      if (deps.humanQuestionAllowed?.() === false) return { action: 'cancel' }
       const permissionScope =
         deps.hostToolName !== undefined &&
         params._meta?.codex_approval_kind === 'mcp_tool_call' &&
@@ -524,22 +574,31 @@ export function createAcpNativeElicitationHandler(
           // Omit ordinary optional fields instead of fabricating an empty value.
           continue
         }
-        if (deps.openCodeQuestion && custom !== undefined) {
+        if (deps.pairedQuestion && custom !== undefined) {
           values.push({ name: `${field.name}_custom`, value: custom })
           if (item.selected.length === 0) continue
         }
         // Enum answers must be explicit displayed choices; never interpret free
         // text as a permission scope or guess from a protocol identifier.
-        if (
-          field.options.length > 0 &&
-          ((custom !== undefined && !deps.openCodeQuestion) ||
-            item.selected.some((label) => !field.options.some((option) => option.label === label)))
-        )
-          return { action: 'cancel' }
+        if (field.options.length > 0 && custom !== undefined && !deps.pairedQuestion) return { action: 'cancel' }
         if (field.type !== 'array' && item.selected.length > 1) return { action: 'cancel' }
-        const selected = item.selected.map(
-          (label) => field.options.find((option) => option.label === label)?.value ?? label,
-        )
+        const selected: string[] = []
+        for (const label of item.selected) {
+          if (field.options.length === 0) {
+            selected.push(label)
+            continue
+          }
+          let match = field.options.find((option) => option.label === label)
+          if (!match && claude) {
+            // DSH QuestionComposer.submittedLabel removes an unambiguous
+            // recommendation suffix. Claude still expects the original label.
+            const suffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
+            const matches = field.options.filter((option) => option.label.replace(suffix, '') === label)
+            if (matches.length === 1) match = matches[0]
+          }
+          if (!match) return { action: 'cancel' }
+          selected.push(match.value)
+        }
         if (field.type === 'array') values.push({ name: field.name, value: selected })
         else if (field.type === 'boolean') {
           const value = selected[0] ?? item.custom

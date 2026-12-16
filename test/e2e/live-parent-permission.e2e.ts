@@ -1,5 +1,7 @@
+import { verifyDesktopDevinTestModel } from './live-devin-environment.ts'
+import { configuredDevinTestModel } from '../../scripts/devin-test-model.ts'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { isDirectChild } from './subagent-tree.ts'
-/** Opt-in real Devin checks. Only isolated marker files and swe-2-high are authorized. */
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
@@ -13,7 +15,7 @@ import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchAdapterWorld, root, type AdapterWorld } from './scaffold.ts'
 import { launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
 import { required } from './required.ts'
-import { acpPermissionAudit } from './acp-permission-audit.ts'
+import { acpPermissionAudit, permissionActivityEvidence } from './acp-permission-audit.ts'
 
 const enabled = process.env.DSH_E2E_LIVE_PARENT_PERMISSION === '1'
 const adapterDirectory = process.env.DSH_E2E_ADAPTER_DIRECTORY ?? root
@@ -46,7 +48,7 @@ function permissionEvents(host: AdapterWorld, child: Agent) {
   }
 }
 
-async function configure(host: AdapterWorld) {
+async function configure(host: AdapterWorld, model: string) {
   const keys = (process.env.DSH_E2E_LIVE_DEVIN_ENV_KEYS ?? '').split(',').filter(Boolean)
   const env = Object.fromEntries(
     keys.map((key) => {
@@ -57,29 +59,34 @@ async function configure(host: AdapterWorld) {
   )
   host.ctx.effect(() => host.ctx.llm.registerAdapter(['parent-permission-native'], new NativeOwner()))
   await host.ctx.settings.replace('dsh-acp-adapter', {
+    delegationInteraction: 'interactive',
     agents: { devin: { name: 'Devin approval regression', command: 'devin', args: ['acp'], env } },
   })
   await vi.waitFor(() => expect(host.ctx.llm.listProviders().some((p) => p.id === 'acp-devin')).toBe(true))
-  expect((await host.ctx.llm.listModels('acp-devin')).some((m) => m.id === 'swe-2-high')).toBe(true)
+  await verifyDesktopDevinTestModel(host, await host.ctx.llm.listModels('acp-devin'), model, {
+    command: 'devin',
+    env,
+  })
   await host.ctx.agentDefaultModel.saveSelection({ provider: 'parent-permission-native', model: 'fixture' })
 }
 
 async function startChild(
   host: AdapterWorld,
   parent: Agent,
+  model: string,
   label: string,
   marker: string,
   path: string,
   instruction?: string,
 ) {
-  const writeSchema = required(host.ctx.tools.schemas(parent).find((tool) => tool.name === 'write'))
+  const writeSchema = projectToolSchema(required(host.ctx.tools.get('write', parent)), false)
   const activation = await host.ctx.subagents.startActivation({
     provider: 'spawn',
     label,
     delivery: 'caller',
     parent,
     maxDepth: 4,
-    agentOptions: { provider: 'acp-devin', model: 'swe-2-high' },
+    agentOptions: { provider: 'acp-devin', model },
     prompt: [
       {
         type: 'text',
@@ -112,21 +119,22 @@ async function settled(run: Awaited<ReturnType<typeof startChild>>) {
 it.skipIf(!enabled)(
   'real Devin keeps child identity and full parent choices across refresh',
   async () => {
-    const host = await launchAdapterWorld({ adapterDirectory, toolExecutor: 'native' })
+    const model = configuredDevinTestModel()
+    const host = await launchAdapterWorld({ adapterDirectory })
     let browser: TestBrowser | undefined
     let run: Awaited<ReturnType<typeof startChild>> | undefined
     const directory = join(reportRoot, randomUUID())
     mkdirSync(directory, { recursive: true })
     const evidence: Record<string, unknown> = {
       platform: process.platform,
-      model: 'swe-2-high',
+      model,
       parent: 'scripted native LlmAdapter',
       child: 'real Devin',
       enterprisePolicyVerified: false,
     }
     try {
       evidence.cliVersion = execFileSync('devin', ['--version'], { encoding: 'utf8', timeout: 15_000 }).trim()
-      await configure(host)
+      await configure(host, model)
       browser = await launchBrowser({ headless: true })
       const page = await newEnglishPage(browser)
       await page.setViewportSize({ width: 1680, height: 1000 })
@@ -144,7 +152,7 @@ it.skipIf(!enabled)(
       host.ctx.permissionPresets.set(parent.session, 'workspace-write')
       const marker = `PARENT_PERMISSION_${randomUUID()}`
       const path = join(host.workspaceCwd, 'workspace', 'parent-permission.txt')
-      run = await startChild(host, parent, 'Devin approval', marker, path)
+      run = await startChild(host, parent, model, 'Devin approval', marker, path)
       evidence.parentSessionId = parent.id
       evidence.childSessionId = run.child.id
       const card = page.locator('section[data-question-key]')
@@ -165,7 +173,7 @@ it.skipIf(!enabled)(
       ).toBe('false')
       expect(
         await card.evaluate((element) => {
-          const header = element.querySelector('header')!
+          const header = element.querySelector('[data-question-scope]')!
           const body = element.querySelector('[data-question-scroll]')!
           const box = body.getBoundingClientRect()
           return (
@@ -227,7 +235,8 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'real concurrent nested Devin approvals cancel only their original child',
   async () => {
-    const host = await launchAdapterWorld({ adapterDirectory, toolExecutor: 'native' })
+    const model = configuredDevinTestModel()
+    const host = await launchAdapterWorld({ adapterDirectory })
     let browser: TestBrowser | undefined
     let middle: SubagentActivation | undefined
     const hold = Promise.withResolvers<void>()
@@ -236,14 +245,14 @@ it.skipIf(!enabled)(
     mkdirSync(directory, { recursive: true })
     const evidence: Record<string, unknown> = {
       platform: process.platform,
-      model: 'swe-2-high',
+      model,
       parent: 'scripted native controls',
       children: 'two real Devin instances',
       enterprisePolicyVerified: false,
     }
     try {
       evidence.cliVersion = execFileSync('devin', ['--version'], { encoding: 'utf8', timeout: 15_000 }).trim()
-      await configure(host)
+      await configure(host, model)
       host.ctx.effect(() => host.ctx.llm.registerAdapter(['parent-permission-holding'], new NativeOwner(hold.promise)))
       browser = await launchBrowser({ headless: true })
       const page = await newEnglishPage(browser)
@@ -275,6 +284,7 @@ it.skipIf(!enabled)(
           await startChild(
             host,
             coordinator,
+            model,
             `${label} nested Devin`,
             `${label}_${randomUUID()}`,
             join(host.workspaceCwd, 'workspace', `${label.toLowerCase()}.txt`),
@@ -345,7 +355,8 @@ it.skipIf(!enabled)(
 it.skipIf(!enabled)(
   'real Devin project Deny preserves the native boundary and reports a missing summary truthfully',
   async () => {
-    const host = await launchAdapterWorld({ adapterDirectory, toolExecutor: 'native' })
+    const model = configuredDevinTestModel()
+    const host = await launchAdapterWorld({ adapterDirectory })
     let browser: TestBrowser | undefined
     let run: Awaited<ReturnType<typeof startChild>> | undefined
     let captureFailure: (() => Promise<void>) | undefined
@@ -354,7 +365,7 @@ it.skipIf(!enabled)(
     mkdirSync(directory, { recursive: true })
     const evidence: Record<string, unknown> = {
       platform: process.platform,
-      model: 'swe-2-high',
+      model,
       policySource: 'isolated project permission rule; not enterprise administration',
       enterprisePolicyVerified: false,
       scope: 'denied side effects and truthful adapter outcome; provider summary availability is recorded separately',
@@ -363,7 +374,7 @@ it.skipIf(!enabled)(
     }
     try {
       evidence.cliVersion = execFileSync('devin', ['--version'], { encoding: 'utf8', timeout: 15_000 }).trim()
-      await configure(host)
+      await configure(host, model)
       browser = await launchBrowser({ headless: true })
       const page = await newEnglishPage(browser)
       await page.setViewportSize({ width: 1680, height: 1000 })
@@ -393,11 +404,12 @@ it.skipIf(!enabled)(
         if (execution.agent === run?.child) tools.push({ name: execution.name, isError: result.isError })
       })
       const marker = `DENIED_${randomUUID()}`
-      const schema = required(host.ctx.tools.schemas(parent).find((tool) => tool.name === 'write'))
+      const schema = projectToolSchema(required(host.ctx.tools.get('write', parent)), false)
       evidence.targetToolSchema = schema
       run = await startChild(
         host,
         parent,
+        model,
         'Devin explicit project deny',
         marker,
         path,
@@ -417,11 +429,7 @@ it.skipIf(!enabled)(
           readOnly: true,
         })
         try {
-          const activities = database
-            .prepare(
-              'SELECT activity_id, prompt_anchor_message_id, content_index, revision_seq, kind, presentation, status, raw_detail FROM activity_journal WHERE dsh_session_id = ? ORDER BY revision_seq',
-            )
-            .all(child.id)
+          const activities = permissionActivityEvidence(database, child.id)
           evidence.activities = activities
           evidence.dispatchStates = database
             .prepare('SELECT state, provider, model FROM dispatch_ledger WHERE dsh_session_id = ? ORDER BY created_at')

@@ -8,6 +8,9 @@ import type { AcpRemoteService } from '../../src/remote/service.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import { launchAdapterWorld, root } from './scaffold.ts'
+import { createAcpSidecar } from '../../src/persistence/sidecar.ts'
+import { REVIEW_HISTORY_PAGE_SIZE } from '../../src/contract/review-history.ts'
+import { required } from './required.ts'
 
 // These use the real host and plugin UI. Only the ACP peer is deterministic/keyless.
 const profiles = ['devin', 'codex', 'claude', 'codebuddy'] as const
@@ -36,6 +39,7 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
                 HOME: host.workspaceCwd,
                 MOCK_SCENARIO: 'regression',
                 MOCK_PROFILE: profile,
+                ...(profile === 'codex' && delivery === 'response' && { MOCK_NATIVE_COMMANDS: '1' }),
                 MOCK_CONTROLS_DELIVERY: delivery,
                 MOCK_CONTROLS_READY_FILE: readyFile,
               },
@@ -43,6 +47,8 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
           },
         }
         await host.ctx.settings.replace('dsh-acp-adapter', agentSettings)
+        const checkManualBadge = profile === 'codebuddy' && delivery === 'response'
+        if (checkManualBadge) await host.ctx.settings.replace('dsh-acp-adapter', { ...agentSettings, aiApproval: true })
         await vi.waitFor(() => expect(host.ctx.llm.listProviders().some((p) => p.id === provider)).toBe(true))
         await host.ctx.agentDefaultModel.saveSelection({ provider, model: 'mock-model-a' })
         let failNextOptionWrite = false
@@ -61,7 +67,15 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
           headless: true,
           ...(process.env.DSH_E2E_BROWSER_CHANNEL ? { channel: process.env.DSH_E2E_BROWSER_CHANNEL } : {}),
         })
-        page = await newEnglishPage(browser)
+        const touchReview = checkManualBadge && !process.env.DSH_E2E_ELECTRON
+        page = touchReview
+          ? await browser.newPage({
+              viewport: { width: 1680, height: 1000 },
+              locale: 'en-US',
+              timezoneId: 'Asia/Shanghai',
+              hasTouch: true,
+            })
+          : await newEnglishPage(browser)
         await page.context().tracing.start({ screenshots: true, snapshots: true, sources: true })
         page.on('pageerror', (error) => errors.push(error.message))
         page.on('console', (message) => {
@@ -72,8 +86,52 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
         await page.goto(host.authenticatedUrl)
         await connectFreshWorkspace(page, host.workspaceCwd)
         expect(await page.getByRole('button', { name: 'DSH tool approval', exact: true }).count()).toBe(0)
-        const controls = () => page.getByRole('button', { name: /^Session ·/ })
-        expect(await controls().count()).toBe(0)
+        const badge = page.locator('[data-acp-review-state]')
+        expect(await badge.count()).toBe(0)
+        const conversation = page
+          .locator('[data-conversation-session]:visible')
+          .filter({
+            has: page.locator('[data-composer-card]'),
+          })
+          .first()
+        const composer = conversation.locator('[data-composer-card]').first()
+        const controls = () => composer.locator('[data-acp-agent-menu-trigger]')
+        const expectFreshControls = async () => {
+          if (delivery === 'response') {
+            await expect.poll(() => controls().innerText()).toBe('Code')
+            expect(await controls().isEnabled()).toBe(true)
+          } else {
+            // This peer reports only its model selector until the first prompt's live update.
+            await composer
+              .locator('[data-slot="conversation.input.permission"] button')
+              .first()
+              .waitFor({ state: 'hidden' })
+            expect(await controls().count()).toBe(0)
+          }
+        }
+        const openFreshSession = async () => {
+          const previous = required(await conversation.getAttribute('data-conversation-session'))
+          await page.getByRole('button', { name: 'New session', exact: true }).last().click()
+          // The native permission control is hidden in both ACP conversations. Wait for DSH to mount the new owner.
+          await expect
+            .poll(async () => {
+              const current = await conversation.getAttribute('data-conversation-session')
+              return Boolean(current && current !== previous)
+            })
+            .toBe(true)
+          await expectFreshControls()
+        }
+        await expectFreshControls()
+        if (profile === 'codex' && delivery === 'response') {
+          // Its ordinary catalog exposes one mode group. Opting into expansion cannot duplicate it.
+          await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: true })
+          await controls().click()
+          await page.getByRole('menuitem', { name: /^Ask(?:\s|$)/ }).waitFor()
+          expect(await composer.locator('[data-acp-expanded-setting]').count()).toBe(0)
+          expect(await page.getByRole('menuitem', { name: /^Session Mode/ }).count()).toBe(0)
+          await page.keyboard.press('Escape')
+          await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: false })
+        }
         const stop = page.getByRole('button', { name: 'Stop generating', exact: true })
         const ask = page.getByRole('menuitem', { name: /^Ask(?:\s|$)/ })
         const openControls = async () => {
@@ -86,7 +144,6 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
             mkdirSync(directory, { recursive: true })
             await page.screenshot({ path: join(directory, 'session-settings.png') })
           }
-          await page.getByRole('menuitem', { name: /^Session Mode/ }).click()
           await ask.waitFor()
           if (profile === 'codex' && delivery === 'response')
             await page.screenshot({ path: join(root, '.local/ui-review/session-options.png') })
@@ -95,22 +152,158 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
           await writeComposerDraft(page, page.locator('[data-composer-input]').first(), text)
           await page.getByRole('button', { name: 'Send message', exact: true }).click()
         }
-        const stopped = host.whenTurnSettled(30000)
         await send('E2E_CONTROLS_WAIT')
         await page.getByText('E2E_CONTROLS_RUNNING', { exact: true }).waitFor()
+        if (profile === 'codex' && delivery === 'response') {
+          const editor = composer.locator('[data-composer-input]').first()
+          await writeComposerDraft(page, editor, 'Existing unsent draft')
+          await controls().click()
+          await page.getByRole('menuitem', { name: 'Agent commands', exact: true }).click()
+          const directory = page.getByRole('dialog', { name: 'codex · Native commands' })
+          await directory.getByText('/status', { exact: true }).waitFor()
+          const search = directory.getByRole('searchbox')
+          await expect.poll(() => search.evaluate((el) => el === el.ownerDocument.activeElement)).toBe(true)
+          await page.keyboard.type('native plan')
+          await directory.getByText('/plan', { exact: true }).waitFor()
+          expect(await directory.getByText('/status', { exact: true }).count()).toBe(0)
+          await directory.getByText('Arguments: topic', { exact: true }).waitFor()
+          await search.fill('no matching native command')
+          await directory.getByText('No matching commands.').waitFor()
+          await search.fill('')
+          if (process.env.DSH_E2E_EVIDENCE_DIR) {
+            mkdirSync(process.env.DSH_E2E_EVIDENCE_DIR, { recursive: true })
+            await directory.screenshot({ path: join(process.env.DSH_E2E_EVIDENCE_DIR, 'native-command-directory.png') })
+          }
+          await page.keyboard.press('Escape')
+          await directory.waitFor({ state: 'hidden' })
+          await expect.poll(() => controls().evaluate((el) => el === el.ownerDocument.activeElement)).toBe(true)
+          expect(await editor.innerText()).toBe('Existing unsent draft')
+          await writeComposerDraft(page, editor, '')
+        }
         if (delivery === 'response') {
           // No session/update has carried any controls: only session/new provided them.
           await controls().waitFor()
           expect(await controls().innerText()).toContain('Code')
+          if (checkManualBadge) {
+            const label = 'AI approval is not supported in this session'
+            const status = page.getByRole('button', { name: label, exact: true })
+            const tooltip = page.getByRole('tooltip').filter({ hasText: label })
+            await status.waitFor()
+            const directory = process.env.DSH_E2E_EVIDENCE_DIR ?? join(root, '.local/ui-review')
+            mkdirSync(directory, { recursive: true })
+            await page.screenshot({ path: join(directory, 'manual-approval-codebuddy-en.png') })
+            await status.focus()
+            await page.keyboard.press('Shift+Tab')
+            await page.keyboard.press('Tab')
+            expect(await status.evaluate((node) => node === document.activeElement)).toBe(true)
+            await tooltip.waitFor()
+            await page.keyboard.press('Escape')
+            await tooltip.waitFor({ state: 'hidden' })
+            expect(await status.getAttribute('aria-haspopup')).toBe('dialog')
+            if (touchReview) await status.tap()
+            else await status.click()
+            const audit = page.getByRole('dialog', { name: 'Recent AI approvals', exact: true })
+            await audit.getByText('No AI reviews have been recorded in this chat.', { exact: true }).waitFor()
+            await tooltip.waitFor({ state: 'hidden' })
+            const session = SessionId(
+              required(
+                await page
+                  .locator('[data-conversation-session]:visible')
+                  .first()
+                  .getAttribute('data-conversation-session'),
+              ),
+            )
+            const sidecar = createAcpSidecar({ root: required(host.ctx.dshHomePath)('dsh-acp') })
+            try {
+              for (let i = 0; i <= REVIEW_HISTORY_PAGE_SIZE; i++) {
+                const key = 'audit-ui-' + i
+                const withdrawn = i === REVIEW_HISTORY_PAGE_SIZE
+                await sidecar.append(session, {
+                  kind: 'permission',
+                  data: {
+                    phase: 'ai-review-result',
+                    requestId: key,
+                    attemptId: key,
+                    agentSessionId: 'fixture',
+                    toolCallId: key,
+                    model: 'fixture-reviewer',
+                    policyVersion: 'fixture',
+                    operationHash: key,
+                    durationMs: 25,
+                    operation: 'delete',
+                    detail: { paths: [`notes/draft-${i}.md`] },
+                    status: 'high',
+                    taskScope: 'conflicts',
+                    reason: 'The user requested a read-only review.',
+                  },
+                })
+                await sidecar.append(session, {
+                  kind: 'permission',
+                  data: {
+                    phase: 'decided',
+                    requestId: key,
+                    agentSessionId: 'fixture',
+                    toolCallId: key,
+                    outcome: 'selected',
+                    optionId: withdrawn ? 'allow' : 'reject',
+                    selectedOptionKind: withdrawn ? 'allow_once' : 'reject_once',
+                    decisionVia: withdrawn ? 'native-question' : 'devin-ai',
+                  },
+                })
+                if (withdrawn) {
+                  await sidecar.append(session, {
+                    kind: 'permission',
+                    data: {
+                      phase: 'decision-withdrawn',
+                      outcome: 'cancelled',
+                      requestId: key,
+                      agentSessionId: 'fixture',
+                      toolCallId: key,
+                    },
+                  })
+                }
+              }
+              await sidecar.flush()
+            } finally {
+              await sidecar.dispose()
+            }
+            await audit.getByRole('button', { name: 'Refresh', exact: true }).click()
+            const table = audit.getByRole('table')
+            const entries = table.locator('tr[data-acp-review-row]')
+            await expect.poll(() => entries.count()).toBe(REVIEW_HISTORY_PAGE_SIZE)
+            await entries.first().getByText('Withdrawn', { exact: true }).waitFor()
+            expect(await entries.first().getByText('DSH approval', { exact: true }).count()).toBe(0)
+            await entries.first().getByRole('button').focus()
+            await page.keyboard.press('Enter')
+            const details = table.locator('tr[data-acp-review-detail]')
+            await details.getByText('High risk · Conflicts with the authorized task', { exact: true }).waitFor()
+            await details.getByText('Approval decision withdrawn', { exact: true }).waitFor()
+            await details.getByText('Selection before withdrawal', { exact: true }).waitFor()
+            await details.getByText('Allowed this operation', { exact: true }).waitFor()
+            await details.getByText('Original response source', { exact: true }).waitFor()
+            await details.getByText('DSH approval', { exact: true }).waitFor()
+            await details.getByText('The user requested a read-only review.', { exact: true }).waitFor()
+            await audit.getByRole('button', { name: 'Load more', exact: true }).click()
+            await expect.poll(() => entries.count()).toBe(REVIEW_HISTORY_PAGE_SIZE + 1)
+            await entries.last().getByText('notes/draft-0.md', { exact: false }).waitFor()
+            await page.keyboard.press('Escape')
+            await audit.waitFor({ state: 'hidden' })
+            expect(await status.evaluate((node) => node === document.activeElement)).toBe(true)
+            await page.locator('[data-composer-input]').first().focus()
+            await host.ctx.settings.replace('dsh-acp-adapter', { ...agentSettings, aiApproval: false })
+            await badge.waitFor({ state: 'hidden' })
+          }
         } else {
-          expect(await page.getByRole('menuitem', { name: /^Session Mode/ }).count()).toBe(0)
+          await composer
+            .locator('[data-slot="conversation.input.permission"] button')
+            .first()
+            .waitFor({ state: 'hidden' })
         }
         writeFileSync(readyFile, 'ready')
         await page.getByText('E2E_CONTROLS_UPDATED', { exact: false }).waitFor()
         await expect.poll(() => controls().innerText()).toMatch(/plan/i)
         // Leaving an active conversation must detach its subscription without stopping the Agent.
-        await page.getByRole('button', { name: 'New session', exact: true }).last().click()
-        await expect.poll(() => controls().count()).toBe(0)
+        await openFreshSession()
         await page.getByText('E2E_CONTROLS_WAIT', { exact: true }).click()
         await expect.poll(() => controls().innerText()).toMatch(/plan/i)
         phase = 'running options'
@@ -131,6 +324,7 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
           .waitFor({ state: 'hidden' })
         await expect.poll(() => controls().innerText()).toMatch(/plan/i)
         phase = 'stop'
+        const stopped = host.whenTurnSettled(30000)
         await stop.click()
         await stopped
         // Host turn/end precedes the browser's running projection and composer
@@ -166,16 +360,13 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
           expect(
             await page
               .getByRole('menuitem', { name: /^Plan(?:\s|$)/ })
-              .locator('svg')
+              .locator('[data-acp-choice-current]')
               .count(),
           ).toBe(1)
           expect(await ask.isEnabled()).toBe(true)
           expect(await optionFailureToast.innerText()).not.toContain('test session option write failure')
           await optionFailureToast.waitFor({ state: 'hidden' })
         }
-        await page.getByRole('menuitem', { name: 'Back to session settings', exact: true }).click()
-        await expect.poll(() => ask.count()).toBe(0)
-        await page.getByRole('menuitem', { name: /^Session Mode/ }).click()
         await ask.click()
         await ask.waitFor({ state: 'hidden' })
         await expect.poll(() => controls().getAttribute('aria-expanded')).toBe('false')
@@ -183,8 +374,7 @@ describe.each(profiles)('Agent controls: %s', (profile) => {
         if (profile === 'codex' && delivery === 'response') expect(await page.getByRole('alert').count()).toBe(0)
         // A blank conversation cannot inherit the previous session's options.
         phase = 'new session'
-        await page.getByRole('button', { name: 'New session', exact: true }).last().click()
-        await expect.poll(() => controls().count()).toBe(0)
+        await openFreshSession()
         const next = host.whenTurnSettled(30000)
         await send('E2E_MESSAGE')
         await next
@@ -265,7 +455,7 @@ it.each([
       if (sourceId === null) throw new Error('The source conversation did not publish its Session ID')
       await host.ctx.sessionController.rename({ sessionId: SessionId(sourceId), title: sourceTitle })
       await page.getByText(sourceTitle, { exact: true }).first().waitFor()
-      const controls = () => page.getByRole('button', { name: /^(?:Session|会话) ·/ })
+      const controls = () => conversation.locator('[data-acp-agent-menu-trigger]')
       await controls().waitFor()
       const service = host.ctx.get('dshAcp') as AcpRemoteService
       let held: { entered(): void; wait: Promise<void> } | undefined
@@ -294,7 +484,6 @@ it.each([
         held = { entered, wait }
         await expect.poll(() => controls().isEnabled()).toBe(true)
         await controls().click()
-        await page.getByRole('menuitem', { name: /^Session Mode/ }).click()
         await page.getByRole('menuitem', { name: /^Plan(?:\s|$)/ }).click()
         await started
         expect(optionSpy).toHaveBeenCalledTimes(callsBefore + 1)
@@ -304,11 +493,12 @@ it.each([
         if (change === 'session') {
           await page.getByRole('button', { name: 'New session', exact: true }).last().click()
           await expect.poll(() => conversation.getAttribute('data-conversation-session')).not.toBe(sourceId)
-          await expect.poll(() => controls().count()).toBe(0)
+          await expect.poll(() => controls().innerText()).toBe('Code')
+          expect(await controls().isEnabled()).toBe(true)
         } else {
           await host.ctx.settings.replace('locale', { preference: 'zh' })
           await host.ctx.settings.replace('ui-theme', { preference: 'dark' })
-          await page.getByRole('button', { name: /^会话 ·/ }).waitFor()
+          await page.getByRole('button', { name: '新建会话', exact: true }).last().waitFor()
           // Locale updates presentation within the same session; it must not
           // release an in-flight write or restart the control subscriptions.
           expect(await controls().isDisabled()).toBe(true)
@@ -363,7 +553,7 @@ it.each([
           await host.ctx.settings.replace('locale', { preference: 'en' })
           await host.ctx.settings.replace('ui-theme', { preference: 'light' })
         }
-        await page.getByRole('button', { name: /^Session ·/ }).waitFor()
+        await page.locator('[data-acp-agent-menu-trigger]').waitFor()
         await expect.poll(() => controls().isEnabled()).toBe(true)
         await controls().click()
         const menuText = await page.getByRole('menu').innerText()

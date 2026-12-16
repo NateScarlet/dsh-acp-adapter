@@ -8,7 +8,7 @@
 /// <reference types="node" />
 
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import { ACP_CONFIG_IDENTIFIER_MAX } from '../contract/config-options.ts'
+import { ACP_CONFIG_IDENTIFIER_MAX, acpConfigOptionKind, acpSelectOption } from '../contract/config-options.ts'
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -24,8 +24,8 @@ export const ACP_SNAPSHOT_FIELD_MAX = 128 as const
 export const ACP_SNAPSHOT_MODE_DESCRIPTION_MAX = 1024 as const
 /** 快照单选项的可选值条数硬上限（超出截断）。 */
 export const ACP_SNAPSHOT_VALUES_LIMIT = 64 as const
-/** 快照整体序列化字节数硬上限（超出先丢尾部非 model 类选项，再剥 values 列表）。 */
-export const ACP_SNAPSHOT_TOTAL_BYTES = 16384 as const
+/** The stored JSON budget is measured in UTF-16 code units, including for existing non-ASCII snapshots. */
+export const ACP_SNAPSHOT_TOTAL_CODE_UNITS = 16_384 as const
 
 /**
  * 标准化后的单个 config option 快照条目：只含展示与 allowed-values
@@ -39,6 +39,10 @@ interface AcpOptionsSnapshotOption {
   readonly name: string
   readonly value: string | boolean
   readonly values: readonly string[] | null
+  /** Presentation only, aligned with values. Old snapshots contain ids alone. */
+  readonly modeNames?: readonly string[]
+  /** Only the selected label of an Agent-specific select. Never an authority for writes. */
+  readonly selectedName?: string
 }
 
 /**
@@ -91,17 +95,35 @@ function snapshotOptionOf(option: SessionConfigOption): AcpOptionsSnapshotOption
   if (option.type === 'select') {
     if (typeof option.currentValue !== 'string' || !Array.isArray(option.options)) return undefined
     const values: string[] = []
+    const kind = acpConfigOptionKind(option)
+    const modeNames: string[] | undefined = kind === 'mode' ? [] : undefined
+    let selectedName: string | undefined
     for (const entry of option.options) {
       const nested = 'options' in entry ? entry.options : [entry]
       for (const item of nested) {
         if (typeof item.value !== 'string' || item.value.length > ACP_CONFIG_IDENTIFIER_MAX) continue
         if (values.length >= ACP_SNAPSHOT_VALUES_LIMIT) break
         values.push(item.value)
+        if (
+          kind === undefined &&
+          item.value === option.currentValue &&
+          typeof item.name === 'string' &&
+          item.name &&
+          item.name !== item.value
+        )
+          selectedName = snapshotField(item.name)
+        modeNames?.push(typeof item.name === 'string' ? snapshotField(item.name) : '')
       }
       if (values.length >= ACP_SNAPSHOT_VALUES_LIMIT) break
     }
     if (option.currentValue.length > ACP_CONFIG_IDENTIFIER_MAX) return undefined
-    return { ...base, value: option.currentValue, values }
+    return {
+      ...base,
+      value: option.currentValue,
+      values,
+      ...(modeNames?.length && { modeNames }),
+      ...(selectedName && { selectedName }),
+    }
   }
   if (option.type === 'boolean') {
     if (typeof option.currentValue !== 'boolean') return undefined
@@ -180,16 +202,15 @@ function snapshotContextUsageOf(
   return { used: usage.used, size: usage.size, cost: safeCost }
 }
 
-/** model 类选项判定（category 优先、约定 id 兜底——与 agent.ts modelOfConfigOptions 同口径）。 */
-function isModelSnapshotOption(option: AcpOptionsSnapshotOption): boolean {
+/** Preserve the historical storage priority when the Agent advertises no model selector. */
+function isLegacyModelSnapshotOption(option: AcpOptionsSnapshotOption): boolean {
   return option.category === 'model' || option.id === 'model'
 }
 
 /**
- * 活体权威快照 → 标准化有界快照（的唯一构造点）。未知 type 跳过；
- * 超 {@link ACP_SNAPSHOT_TOTAL_BYTES} 时先丢尾部非 model 类选项（model 类是
- * Current filter 参考交集的唯一消费者，保底），再剥剩余选项的 values 列表
- * （当前值保留——只读展示仍成立）。
+ * Project live controls into a bounded cold snapshot. Reserve the selector used by
+ * the live model picker across both limits, retaining its current value even if the
+ * selectable values no longer fit. Other controls retain their advertised order.
  */
 export function acpOptionsSnapshotOf(
   configOptions: readonly SessionConfigOption[] | undefined,
@@ -198,11 +219,16 @@ export function acpOptionsSnapshotOf(
   updatedAt: number,
   extras?: Pick<AcpOptionsSnapshotRecord, 'contextUsage' | 'modes'>,
 ): AcpOptionsSnapshotRecord {
+  const model = acpSelectOption(configOptions, 'model')
+  let reservedModel = model && snapshotOptionOf(model)
   const options: AcpOptionsSnapshotOption[] = []
   for (const option of configOptions ?? []) {
     if (options.length >= ACP_SNAPSHOT_OPTION_LIMIT) break
-    const narrowed = snapshotOptionOf(option)
+    const narrowed = option === model ? reservedModel : snapshotOptionOf(option)
     if (narrowed !== undefined) options.push(narrowed)
+  }
+  if (options.length === ACP_SNAPSHOT_OPTION_LIMIT && reservedModel && !options.includes(reservedModel)) {
+    options[options.length - 1] = reservedModel
   }
   const normalizedModes = snapshotModesOf(extras?.modes)
   const normalizedUsage = snapshotContextUsageOf(extras?.contextUsage)
@@ -221,10 +247,30 @@ export function acpOptionsSnapshotOf(
     ...(modes === undefined ? {} : { modes }),
   })
   let record = build(options, normalizedModes, normalizedUsage)
-  while (JSON.stringify(record).length > ACP_SNAPSHOT_TOTAL_BYTES) {
+  while (JSON.stringify(record).length > ACP_SNAPSHOT_TOTAL_CODE_UNITS) {
+    // Never let display names displace a prior control, value, or legacy mode.
+    if (record.options.some((option) => option.selectedName)) {
+      const withoutLabels = record.options.map((option) => {
+        if (!option.selectedName) return option
+        const { selectedName: _, ...rest } = option
+        return rest
+      })
+      record = build(withoutLabels, record.modes, record.contextUsage)
+      continue
+    }
+    if (record.options.some((option) => option.modeNames)) {
+      const withoutLabels = record.options.map((option) => {
+        if (!option.modeNames) return option
+        const { modeNames: _, ...rest } = option
+        return rest
+      })
+      record = build(withoutLabels, record.modes, record.contextUsage)
+      continue
+    }
     const list = [...record.options]
-    // Drop non-model options first; the model option remains the primary control snapshot.
-    const dropIndex = list.reduce((found, candidate, index) => (isModelSnapshotOption(candidate) ? found : index), -1)
+    const dropIndex = list.findLastIndex((option) =>
+      reservedModel ? option !== reservedModel : !isLegacyModelSnapshotOption(option),
+    )
     if (dropIndex >= 0) {
       list.splice(dropIndex, 1)
       record = build(list, record.modes, record.contextUsage)
@@ -232,7 +278,10 @@ export function acpOptionsSnapshotOf(
     }
     const valueIndex = list.findLastIndex((option) => option.values !== null && option.values.length > 0)
     if (valueIndex >= 0) {
-      list[valueIndex] = { ...list[valueIndex]!, values: null }
+      const option = list[valueIndex]!
+      const currentOnly = { ...option, values: null }
+      if (option === reservedModel) reservedModel = currentOnly
+      list[valueIndex] = currentOnly
       record = build(list, record.modes, record.contextUsage)
       continue
     }
@@ -285,8 +334,24 @@ export function toOptionsSnapshotRecord(raw: unknown): AcpOptionsSnapshotRecord 
         !(entry.values as unknown[]).every((v) => typeof v === 'string' && v.length <= ACP_CONFIG_IDENTIFIER_MAX))
     )
       return undefined
+    const names = entry.modeNames
+    const keepNames =
+      Array.isArray(names) &&
+      Array.isArray(entry.values) &&
+      names.length === entry.values.length &&
+      acpConfigOptionKind({ id: entry.id, category: entry.category }) === 'mode' &&
+      names.every((name) => typeof name === 'string' && name.length <= ACP_SNAPSHOT_FIELD_MAX)
     options.push({
       id: entry.id,
+      ...(keepNames && { modeNames: names as string[] }),
+      ...(typeof entry.selectedName === 'string' &&
+        entry.selectedName.length <= ACP_SNAPSHOT_FIELD_MAX &&
+        typeof entry.value === 'string' &&
+        Array.isArray(entry.values) &&
+        entry.values.includes(entry.value) &&
+        acpConfigOptionKind({ id: entry.id, category: entry.category }) === undefined && {
+          selectedName: entry.selectedName,
+        }),
       category: entry.category as string | null,
       name: entry.name,
       value: entry.value as string | boolean,

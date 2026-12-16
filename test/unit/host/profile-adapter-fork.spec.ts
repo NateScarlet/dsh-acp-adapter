@@ -1,12 +1,11 @@
+import { drain, ledgerFor, request, seam, user } from '../../support/profile-adapter.ts'
 import { withSessionFacts } from '../../support/session-facts.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
-import { createUserMessage, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
-import { AcpForkPreDispatchError } from '../../../src/runtime/session/session-runtime.ts'
+import { AcpForkHistoryUnverifiedError, AcpForkPreDispatchError } from '../../../src/runtime/session/session-runtime.ts'
 import type { AcpAgentConfig } from '../../../src/domain/session/agent-config.ts'
 import type { AcpProfileRuntime } from '../../../src/host/composition/profile-adapter.ts'
 import type { SessionLike, SessionEventLike } from '../../../src/domain/session/current-step-admission.ts'
@@ -14,10 +13,11 @@ import { createAcpSidecar } from '../../../src/persistence/sidecar.ts'
 import type { AcpSidecar } from '../../../src/persistence/sidecar.ts'
 import { acpCanonicalHash16 } from '../../../src/persistence/sidecar.ts'
 
+import type { AcpHistoryForkPoint } from '../../../src/contract/fork-point.ts'
+
 type FixtureSession = SessionLike & { snapshotEvents(): readonly SessionEventLike[] }
 
 const profile = (): AcpAgentConfig => ({ name: 'Fork test', command: 'agent', args: ['acp'], env: {} })
-const user = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 const makeSession = (
   message: ReturnType<typeof user>,
   extra: { parentSession?: string; inheritedEventCount?: number } = {},
@@ -30,26 +30,10 @@ const makeSession = (
       { type: 'user/message', seq: 2, data: message },
     ],
   })
-const request = (id: string, message: ReturnType<typeof user>): GenerateOptions =>
-  markAgentLoopRequest({
-    provider: 'acp-test',
-    model: 'model-a',
-    sessionId: id as never,
-    messages: [message],
-  })
-const seam = (): { ok: true; seam: never } => ({ ok: true, seam: undefined as never })
-
-function ledgerFor(sidecar: AcpSidecar) {
-  return {
-    begin: (record: Parameters<NonNullable<AcpSidecar['beginDispatch']>>[0]) => sidecar.beginDispatch(record),
-    settle: (sessionId: string, key: string) => sidecar.settleDispatch(sessionId as never, key),
-    read: (sessionId: string, key: string) => sidecar.readDispatch(sessionId as never, key),
-  }
-}
 
 function runtimeFactory(
   counts: { starts: number; forks: number; prompts: number },
-  fork?: (parent: string) => Promise<void>,
+  fork?: (parent: string, point?: AcpHistoryForkPoint) => Promise<void>,
   startError?: Error,
   preDispatchError?: AcpForkPreDispatchError,
 ): (options: unknown) => AcpProfileRuntime {
@@ -74,7 +58,7 @@ function runtimeFactory(
       close: async () => undefined,
     }
     if (fork !== undefined) {
-      runtime.fork = async (parent, _signal, _expected, beforeDispatch, validateBeforeDispatch) => {
+      runtime.fork = async (parent, _signal, _expected, beforeDispatch, validateBeforeDispatch, point) => {
         if (preDispatchError !== undefined) throw preDispatchError
         try {
           await beforeDispatch?.()
@@ -84,18 +68,12 @@ function runtimeFactory(
         }
         validateBeforeDispatch?.()
         counts.forks += 1
-        await fork(parent)
+        await fork(parent, point)
         acpSessionId = 'agent-child'
         return { sessionId: acpSessionId } as never
       }
     }
     return runtime
-  }
-}
-
-async function drain(iterable: AsyncIterable<unknown>): Promise<void> {
-  for await (const _ of iterable) {
-    /* consume */
   }
 }
 
@@ -109,6 +87,7 @@ async function parentWithReplay(
   sidecar: AcpSidecar,
   parentId: string,
   parent: FixtureSession,
+  historyForkPoint?: AcpHistoryForkPoint,
 ): Promise<FixtureSession> {
   const lookup = await sidecar.readLatestBinding(parentId as never)
   if (lookup?.status !== 'ok') throw new Error('parent binding was not created')
@@ -124,6 +103,7 @@ async function parentWithReplay(
     launchFingerprint: acpCanonicalHash16(binding.launchFingerprint),
     committedPromptOrdinal: binding.committedPromptOrdinal ?? 1,
     committedActivitySeq: 0,
+    ...(historyForkPoint === undefined ? {} : { historyForkPoint }),
   }
   return withSessionFacts({
     ...parent,
@@ -180,10 +160,166 @@ function sidecarProxy(
 }
 
 describe('provider adapter ACP fork boundary', () => {
+  it('attributes a missing fork capability only to the bound idle connection and current launch configuration', async () => {
+    const { root, sidecar } = await harness()
+    const message = user('parent')
+    const source = makeSession(message)
+    let currentProfile = profile()
+    let live: AcpProfileRuntime['liveAgentCapabilities'] = {}
+    const runtime = runtimeFactory({ starts: 0, forks: 0, prompts: 0 })({})
+    Object.defineProperty(runtime, 'liveAgentCapabilities', { get: () => live })
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => currentProfile,
+      seam(),
+      () => source,
+      ledgerFor(sidecar),
+      undefined,
+      () => runtime,
+      sidecar,
+    )
+    try {
+      await drain(adapter.stream(request('parent', message)))
+      const lookup = await sidecar.readLatestBinding('parent' as never)
+      if (lookup?.status !== 'ok') throw new Error('Missing parent binding')
+      const { binding } = lookup
+      const missing = () => adapter.liveReplyForkUnsupported('parent', source, binding)
+      expect(missing()).toBe(true)
+      expect(adapter.liveReplyForkUnsupported('parent', {}, binding)).toBe(false)
+      expect(
+        adapter.liveReplyForkUnsupported('parent', source, { ...binding, bindingEpoch: binding.bindingEpoch + 1 }),
+      ).toBe(false)
+      live = undefined
+      expect(missing()).toBe(false)
+      live = { sessionCapabilities: { fork: {} } }
+      expect(missing()).toBe(false)
+      live = {}
+      currentProfile = { ...currentProfile, command: 'new-agent' }
+      expect(missing()).toBe(false)
+    } finally {
+      await adapter.close()
+      await sidecar.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['before-intent', 'after-intent'] as const)(
+    'rejects a withdrawn cursor %s without fork or prompt dispatch',
+    async (when) => {
+      const { root, sidecar } = await harness()
+      const sessions = new Map<string, FixtureSession>()
+      const counts = { starts: 0, forks: 0, prompts: 0 }
+      let available = when === 'after-intent'
+      const factory = runtimeFactory(counts, async () => undefined)
+      const adapter = new AcpProfileAdapter(
+        'test',
+        profile,
+        seam(),
+        (id) => sessions.get(id),
+        ledgerFor(sidecar),
+        undefined,
+        (options) => ({ ...factory(options), isHistoryForkPointAvailable: () => available }),
+        sidecar,
+      )
+      try {
+        const parentMessage = user('parent')
+        const parent = makeSession(parentMessage)
+        sessions.set('parent', parent)
+        await drain(adapter.stream(request('parent', parentMessage)))
+        const boundary = await parentWithReplay(sidecar, 'parent', parent, { kind: 'cursor', cursorId: 'cursor-a' })
+        sessions.set('parent', boundary)
+        const childMessage = user('child')
+        sessions.set('child', childFromParent(boundary, 'parent', childMessage))
+        const write = sidecar.writeRecoveryState.bind(sidecar)
+        sidecar.writeRecoveryState = async (state) => {
+          await write(state)
+          if (state.cause === 'fork-intent') available = false
+        }
+        await expect(drain(adapter.stream(request('child', childMessage)))).rejects.toMatchObject({
+          code: 'ACP_FORK_UNAVAILABLE',
+        })
+        expect(counts).toEqual({ starts: 1, forks: 0, prompts: 1 })
+        const recovery = await sidecar.readRecoveryState('child' as never)
+        if (when === 'before-intent') expect(recovery).toBeUndefined()
+        else expect(recovery).toMatchObject({ kind: 'healthy', cause: 'fork-not-dispatched' })
+      } finally {
+        await adapter.close()
+        await sidecar.dispose()
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
+
   it.each([
-    ['ACP_FORK_UNSUPPORTED', 'agent-does-not-advertise-fork'],
-    ['ACP_FORK_PRECONDITION_FAILED', 'parent-binding-mismatch'],
-  ] as const)('uses a typed %s failure to reject a seeded fork', async (code, _reason) => {
+    undefined,
+    { kind: 'cursor', cursorId: 'cursor-first' } as const,
+    { kind: 'codex-message', messageId: 'answer-first' } as const,
+  ])('requires and forwards a durable position for older history: %j', async (point) => {
+    const { root, sidecar } = await harness()
+    const adapters: AcpProfileAdapter[] = []
+    try {
+      const sessions = new Map<string, FixtureSession>()
+      const parentMessage = user('parent first turn')
+      const parent = makeSession(parentMessage)
+      sessions.set('parent', parent)
+      const parentAdapter = new AcpProfileAdapter(
+        'test',
+        profile,
+        seam(),
+        (id) => sessions.get(id),
+        ledgerFor(sidecar),
+        undefined,
+        runtimeFactory({ starts: 0, forks: 0, prompts: 0 }),
+        sidecar,
+      )
+      adapters.push(parentAdapter)
+      await drain(parentAdapter.stream(request('parent', parentMessage)))
+      const firstBoundary = await parentWithReplay(sidecar, 'parent', parent, point)
+      sessions.set('parent', firstBoundary)
+      const current = await sidecar.readLatestBinding('parent' as never)
+      if (current?.status !== 'ok') throw new Error('missing parent binding')
+      await sidecar.append('parent' as never, {
+        kind: 'binding',
+        data: { ...current.binding, committedPromptOrdinal: 2 },
+      })
+      const childMessage = user('continue from first turn')
+      sessions.set('child', childFromParent(firstBoundary, 'parent', childMessage))
+      const counts = { starts: 0, forks: 0, prompts: 0 }
+      let received: AcpHistoryForkPoint | undefined
+      const childAdapter = new AcpProfileAdapter(
+        'test',
+        profile,
+        seam(),
+        (id) => sessions.get(id),
+        ledgerFor(sidecar),
+        undefined,
+        runtimeFactory(counts, async (_parent, position) => {
+          received = position
+        }),
+        sidecar,
+      )
+      adapters.push(childAdapter)
+      if (point === undefined) {
+        await expect(drain(childAdapter.stream(request('child', childMessage)))).rejects.toMatchObject({
+          code: 'ACP_FORK_UNAVAILABLE',
+        })
+        expect(counts).toEqual({ starts: 0, forks: 0, prompts: 0 })
+      } else {
+        await drain(childAdapter.stream(request('child', childMessage)))
+        expect(received).toEqual(point)
+        expect(counts).toEqual({ starts: 0, forks: 1, prompts: 1 })
+      }
+    } finally {
+      for (const adapter of adapters.reverse()) await adapter.close()
+      await sidecar.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['ACP_FORK_UNSUPPORTED', /does not advertise session forking \(session\/fork\)/],
+    ['ACP_FORK_PRECONDITION_FAILED', /source of this branch could not be verified/],
+  ] as const)('uses a typed %s failure to explain why a seeded fork was refused', async (code, reason) => {
     const { root, sidecar } = await harness()
     try {
       const sessions = new Map<string, FixtureSession>()
@@ -220,11 +356,65 @@ describe('provider adapter ACP fork boundary', () => {
             sidecar,
           ).stream(request('child', childMessage)),
         ),
-      ).rejects.toMatchObject({ code: 'ACP_FORK_UNAVAILABLE' })
+      ).rejects.toMatchObject({ code: 'ACP_FORK_UNAVAILABLE', message: expect.stringMatching(reason) })
       expect(counts).toEqual({ starts: 0, forks: 0, prompts: 0 })
       expect(await sidecar.readLatestBinding('child' as never)).toBeUndefined()
       expect(await sidecar.readRecoveryState('child' as never)).toBeUndefined()
     } finally {
+      await sidecar.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a rejected child unbound across another input, restart and explicit original-session recovery', async () => {
+    const { root, sidecar } = await harness()
+    const sessions = new Map<string, FixtureSession>()
+    const counts = { starts: 0, forks: 0, prompts: 0 }
+    const restore = vi.fn(async () => 'resumed' as const)
+    const input = user('parent')
+    const source = makeSession(input)
+    sessions.set('parent', source)
+    const create = () =>
+      new AcpProfileAdapter(
+        'test',
+        profile,
+        seam(),
+        (id) => sessions.get(id),
+        ledgerFor(sidecar),
+        undefined,
+        (options) => ({
+          ...runtimeFactory(counts, async () => {
+            throw new AcpForkHistoryUnverifiedError(new Error('mismatch'))
+          })(options),
+          restore,
+        }),
+        sidecar,
+      )
+    const original = create(),
+      reopened = create()
+    try {
+      await drain(original.stream(request('parent', input)))
+      const marked = await parentWithReplay(sidecar, 'parent', source)
+      sessions.set('parent', marked)
+      const question = user('child')
+      sessions.set('child', childFromParent(marked, 'parent', question))
+      await expect(drain(original.stream(request('child', question)))).rejects.toMatchObject({
+        code: 'ACP_FORK_UNAVAILABLE',
+      })
+      expect(await sidecar.readLatestBinding('child' as never)).toBeUndefined()
+      const state = await sidecar.readRecoveryState('child' as never)
+      expect(state).toMatchObject({ kind: 'reconciliation-required' })
+      expect(state?.acpSessionId).toBeUndefined()
+      for (const adapter of [original, reopened]) {
+        await expect(drain(adapter.stream(request('child', question)))).rejects.toMatchObject({
+          code: 'ACP_RECOVERY_REQUIRED',
+        })
+        await expect(adapter.retryOriginal('child')).rejects.toMatchObject({ code: 'ACP_BINDING_UNAVAILABLE' })
+      }
+      expect(restore).not.toHaveBeenCalled()
+      expect(counts).toEqual({ starts: 1, forks: 1, prompts: 1 })
+    } finally {
+      await Promise.all([original.close(), reopened.close()])
       await sidecar.dispose()
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -408,7 +598,7 @@ describe('provider adapter ACP fork boundary', () => {
     },
   )
 
-  it('rejects a seeded fork when the capability is unavailable', async () => {
+  it('keeps an unavailable local fork implementation distinct from a negotiated capability refusal', async () => {
     const { root, sidecar } = await harness()
     try {
       const sessions = new Map<string, FixtureSession>()
@@ -446,7 +636,10 @@ describe('provider adapter ACP fork boundary', () => {
             sidecar,
           ).stream(request('child', childMessage)),
         ),
-      ).rejects.toMatchObject({ code: 'ACP_FORK_UNAVAILABLE' })
+      ).rejects.toMatchObject({
+        code: 'ACP_FORK_UNAVAILABLE',
+        message: expect.stringContaining('cannot be branched right now'),
+      })
       expect(childCounts).toEqual({ starts: 0, forks: 0, prompts: 0 })
       expect(await sidecar.readLatestBinding('child' as never)).toBeUndefined()
     } finally {
@@ -934,6 +1127,9 @@ describe('delegated fork history contract', () => {
       )
       await expect(drain(adapter.stream(request('child', message)))).rejects.toMatchObject({
         code: 'ACP_DELEGATED_FORK_UNAVAILABLE',
+        ...(scenario === 'pre-dispatch-unsupported' && {
+          message: expect.stringContaining('Create an independent subtask with a self-contained task description.'),
+        }),
       })
       expect(counts).toEqual({ starts: 0, forks: 0, prompts: 0 })
       expect(await sidecar.readLatestBinding('child' as never)).toBeUndefined()

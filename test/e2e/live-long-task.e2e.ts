@@ -1,3 +1,5 @@
+import { verifyDesktopDevinTestModel } from './live-devin-environment.ts'
+import { configuredDevinTestModel } from '../../scripts/devin-test-model.ts'
 import { treeMember, treeMembers } from './subagent-tree.ts'
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -18,7 +20,7 @@ import type { TestBrowser } from './browser.ts'
 import { launchBrowser, newEnglishPage } from './browser.ts'
 import { required } from './required.ts'
 import { observeLiveExternalApprovals, type ExternalApprovalObservation } from './live-external-approval-observer.ts'
-import { launchAdapterWorld, root } from './scaffold.ts'
+import { launchAdapterWorld, installedAdapterDirectory, root } from './scaffold.ts'
 import type { AdapterWorld } from './scaffold.ts'
 import type { LongTaskBudget, LongTaskScene } from './live-long-task-budget.ts'
 import {
@@ -79,7 +81,6 @@ const agentProfiles = {
     provider: 'acp-devin',
     command: 'devin',
     args: ['acp'],
-    model: 'swe-2-high',
     versionArgs: ['--version'],
   },
   codebuddy: {
@@ -260,7 +261,10 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
     async () => {
       const profileName = explicitProfile()
       const scenarios = selectedScenarios()
-      const profile = agentProfiles[profileName]
+      const profile =
+        profileName === 'devin'
+          ? { ...agentProfiles.devin, model: configuredDevinTestModel() }
+          : agentProfiles[profileName]
       const runId = randomUUID()
       const evidenceDir = join(root, '.local', 'live-long-task', profileName, runId)
       mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
@@ -397,7 +401,7 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
             'agent-enumeration',
             async () => {
               const agents = (host?.ctx.agents.list() ?? []).filter(
-                (agent) => agent.options.provider === profile.provider,
+                (agent) => agent.model.current()?.provider === profile.provider,
               )
               cancellationOutcomes.push(
                 ...(await Promise.all(
@@ -1001,7 +1005,7 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
         }
         if (nativeLoader.internal === undefined) throw new Error('LONG_TASK_NATIVE_LOADER_UNAVAILABLE')
         const runtimeModule = (await nativeLoader.import(
-          pathToFileURL(resolve(root, 'lib/runtime/session/session-runtime.js')).href,
+          pathToFileURL(resolve(installedAdapterDirectory, 'lib/runtime/session/session-runtime.js')).href,
         )) as NativeRuntimeModule
         nativeDiagnosticTrace = host.ctx.get('acpLiveDiagnostics')
         if (nativeDiagnosticTrace === undefined) throw new Error('LONG_TASK_DIAGNOSTIC_OWNER_UNAVAILABLE')
@@ -1211,6 +1215,11 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
           expect(host.ctx.llm.listProviders().some((entry) => entry.id === profile.provider)).toBe(true),
         )
         const models = await host.ctx.llm.listModels(profile.provider)
+        if (profile.id === 'devin')
+          await verifyDesktopDevinTestModel(host, models, profile.model, {
+            command: profile.command,
+            env,
+          })
         expect(
           models.some((entry) => entry.id === profile.model),
           `Exact candidate ${profile.model} is absent from live catalog`,
@@ -1643,7 +1652,9 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
             const safeEvent: Record<string, unknown> = {
               ...event,
               sessionId: safeId(event.sessionId),
-              ...(event.acpSessionId === undefined ? {} : { acpSessionId: safeId(event.acpSessionId) }),
+              ...('acpSessionId' in event && event.acpSessionId !== undefined
+                ? { acpSessionId: safeId(event.acpSessionId) }
+                : {}),
               ...('leaseId' in event && event.leaseId !== undefined ? { leaseId: safeId(event.leaseId) } : {}),
               ...('mcpRequestId' in event && event.mcpRequestId !== undefined
                 ? { mcpRequestId: safeId(event.mcpRequestId) }
@@ -1679,7 +1690,9 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
           relativePath: file.path,
           content: readFileSync(sourcePathFor(join(host.workspaceCwd, 'workspace'), file.path), 'utf8'),
         }))
-        const packageJson = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }
+        const packageJson = JSON.parse(readFileSync(join(installedAdapterDirectory, 'package.json'), 'utf8')) as {
+          version: string
+        }
         const browserOptions = {
           headless: process.env.DSH_E2E_RETAIN !== '1',
           ...(process.env.DSH_E2E_BROWSER_CHANNEL ? { channel: process.env.DSH_E2E_BROWSER_CHANNEL } : {}),
@@ -2100,7 +2113,8 @@ describe.skipIf(process.env.DSH_E2E_LIVE_LONG_TASK !== '1')('opt-in live ACP lon
                 runtimeReaderId = child.id
                 memberSessionIds.add(String(child.id))
                 teamMemberFacts.push({ id: String(child.id), name: member.name, role: member.role })
-                expect(member).toMatchObject({ name: 'runtime-reader', root: lead, role: 'teammate' })
+                expect(member.root).toBe(lead)
+                expect(member).toMatchObject({ name: 'runtime-reader', role: 'teammate' })
                 expect(child.session.header).toMatchObject({ origin: 'subagent', parentSession: lead.id })
                 expect(child.options).toMatchObject({ provider: profile.provider, model: profile.model })
                 expect(child.session.header.cwd).toBe(lead.session.header.cwd)

@@ -1,10 +1,12 @@
 import { z } from 'zod'
+import type { AcpPlanOwner } from '../../contract/identified-plan.ts'
 import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import type { AcpActivityPresentation } from '../policy/activity-presentation.ts'
 import { acpReplayPayloadOf, acpReplayPayloadSchema } from './acp-replay-payload.ts'
 import type { ModelContextSnapshot } from './model-context-snapshots.ts'
 import { EXTERNAL_SUBAGENT_DESCRIPTOR_PROVIDER } from '../../contract/external-subagent.ts'
-import { firstTurnOptionsRecord, firstTurnOptionsSchema } from './first-turn-options.ts'
+import { firstTurnOptionsForModel, firstTurnOptionsRecord, firstTurnOptionsSchema } from './first-turn-options.ts'
+import { delegationInteractionRecord, delegationInteractions } from '../../contract/delegation.ts'
 import { unsentModelSwitchRecord, unsentModelSwitchSchema } from './unsent-model-switch.ts'
 
 export interface SessionEventLike {
@@ -40,7 +42,11 @@ export const sessionFactsSchema = z.object({
   acpReplaySeen: z.boolean(),
   /** The only provider this session's own requests were routed to; null before any, '' once they differ. */
   soleRequestProvider: z.string().nullable(),
+  /** Sequence of the latest choice made by this session, excluding fork-inherited choices. */
+  lastModelSelectionSeq: z.number().int().nonnegative().optional(),
   firstTurnOptions: firstTurnOptionsSchema.optional(),
+  delegationInteraction: z.enum(delegationInteractions).nullable().optional(),
+  legacyToolEnvironment: z.literal(true).optional(),
   preselectionRevision: z.number().int().positive().optional(),
   unsentModelSwitch: unsentModelSwitchSchema.extend({ failureSeq: z.number().int().nonnegative() }).optional(),
 })
@@ -62,33 +68,52 @@ export function initialSessionFacts(inheritedEventCount = 0): SessionFacts {
   }
 }
 
+/** Cleared choices must be absent for the Host's lossless JSON checkpoint. */
+function withFirstTurnOptions(
+  state: SessionFacts,
+  seq: number,
+  options?: SessionFacts['firstTurnOptions'],
+): SessionFacts {
+  const { firstTurnOptions: _previous, ...rest } = state
+  return { ...rest, preselectionRevision: seq + 1, ...(options && { firstTurnOptions: options }) }
+}
+
+const semanticEventTypes = ['user/message', 'assistant/message', 'tool/call', 'tool/result', 'request/header']
+
 /** One committed event; unrelated events retain identity and no transcript is cached. */
 export function applySessionFact(previous: SessionFacts, event: SessionEventLike): SessionFacts {
   let state = previous
+  if (event.type === delegationInteractionRecord && event.ignorable === true && state.inheritedRemaining === 0) {
+    const result = sessionFactsSchema.shape.delegationInteraction.safeParse(
+      (event.data as { interaction?: unknown } | null)?.interaction,
+    )
+    if (result.success && result.data !== undefined) return { ...state, delegationInteraction: result.data }
+  }
   if (event.type === firstTurnOptionsRecord && event.ignorable === true && !state.inheritedRemaining) {
     const parsed = firstTurnOptionsSchema.safeParse(event.data)
-    if (parsed.success)
-      return {
-        ...state,
-        firstTurnOptions: parsed.data.consumed ? undefined : parsed.data,
-        preselectionRevision: event.seq + 1,
-      }
+    if (parsed.success) return withFirstTurnOptions(state, event.seq, parsed.data.consumed ? undefined : parsed.data)
   }
   if (
     state.firstTurnOptions &&
     (acpReplayPayloadOf(event) !== undefined ||
-      event.type === 'working-directory/change' ||
+      event.type === 'workspace-root/change' ||
       (event.type === 'model/selection' &&
         (event.data as { provider?: string } | null)?.provider !== state.firstTurnOptions.provider))
   )
-    state = { ...state, firstTurnOptions: undefined, preselectionRevision: event.seq + 1 }
+    state = withFirstTurnOptions(state, event.seq)
+  if (state.firstTurnOptions && event.type === 'model/selection') {
+    const next = firstTurnOptionsForModel(state.firstTurnOptions, (event.data as { model?: string } | null)?.model)
+    if (next !== state.firstTurnOptions) state = withFirstTurnOptions(state, event.seq, next)
+  }
   if (
     state.unsentModelSwitch !== undefined &&
-    ['turn/start', 'agent/inbox/spliced', 'user/message', 'request/header', 'working-directory/change'].includes(
+    ['turn/start', 'agent/inbox/spliced', 'user/message', 'request/header', 'workspace-root/change'].includes(
       event.type,
     )
-  )
-    state = { ...state, unsentModelSwitch: undefined }
+  ) {
+    const { unsentModelSwitch: _settled, ...rest } = state
+    state = rest
+  }
   if (event.type === unsentModelSwitchRecord && event.ignorable === true && state.inheritedRemaining === 0) {
     const data = unsentModelSwitchSchema.safeParse(event.data)
     if (
@@ -102,7 +127,7 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
     state = {
       ...state,
       inheritedRemaining: state.inheritedRemaining - 1,
-      forkReplay: acpReplayPayloadOf(event) ?? state.forkReplay,
+      forkReplay: acpReplayPayloadOf(event) ?? (semanticEventTypes.includes(event.type) ? null : state.forkReplay),
     }
   if (previous.inheritedRemaining === 0 && !state.acpReplaySeen && acpReplayPayloadOf(event) !== undefined)
     state = { ...state, acpReplaySeen: true }
@@ -112,6 +137,8 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
     if (state.soleRequestProvider !== provider)
       state = { ...state, soleRequestProvider: state.soleRequestProvider === null ? provider : '' }
   }
+  if (event.type === 'model/selection' && previous.inheritedRemaining === 0)
+    state = { ...state, lastModelSelectionSeq: event.seq }
   if (event.type === 'turn/start')
     return { ...state, turnOpen: true, turnSeen: true, priorSemanticHistory: state.hasSemanticHistory }
   if (event.type === 'turn/end') {
@@ -128,6 +155,15 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
     }
   }
   const data = typeof event.data === 'object' && event.data !== null ? (event.data as Record<string, unknown>) : {}
+  // Pre-0.3 SSH selections used environment. DSH now reads only host and would
+  // otherwise interpret such an event as local. Track only the last selection.
+  if (event.type === 'workspace-root/change') {
+    if (data.environment != null && data.host === undefined)
+      return state.legacyToolEnvironment ? state : { ...state, legacyToolEnvironment: true }
+    if (!state.legacyToolEnvironment) return state
+    const { legacyToolEnvironment: _cleared, ...rest } = state
+    return rest
+  }
   if (event.type === 'subagent/descriptor' && previous.inheritedRemaining === 0)
     return {
       ...state,
@@ -163,7 +199,7 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
       ),
     }
   }
-  if (['user/message', 'assistant/message', 'tool/call', 'tool/result', 'request/header'].includes(event.type)) {
+  if (semanticEventTypes.includes(event.type)) {
     if (!state.hasSemanticHistory)
       state = {
         ...state,
@@ -178,7 +214,20 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
 export interface SessionLike {
   /** Current external tool execution location. Read again at transport dispatch. */
   readonly transferLocation?: { readonly workspaceId: string | null; readonly cwd: string } | undefined
-  dedicatedAcpRoute?(provider: string): boolean
+  /** Validate completed, visible source messages against the live DSH surface; recheck before delivery. */
+  historyContinuationGuard?(
+    reply: {
+      replyId: string
+      replyText: string
+      markerHash: string
+      userId?: string
+      currentIds: readonly string[]
+      stepStartSeq: number
+    },
+    signal?: AbortSignal,
+  ): Promise<(() => boolean) | undefined>
+  firstTurnAcpRoute?(provider: string): boolean
+  firstTurnAcpModel?(provider: string): string | undefined
   writeFirstTurnOptions?(options: z.infer<typeof firstTurnOptionsSchema>): void
   readCommittedModelRetry?(
     failureSeq: number,
@@ -210,8 +259,9 @@ export interface SessionLike {
     readonly step: number
     readonly startSeq: number
   }): (() => boolean) | undefined
+  planReplayAnchor?(profileId: string, agentSessionId: string): string | undefined
   /** Publish an observed Agent plan through the optional native todo projection. */
-  publishPlan?(plan: NonNullable<AcpActivityPresentation['plan']>): void
+  publishPlan?(plan: NonNullable<AcpActivityPresentation['plan']>, owner?: AcpPlanOwner): void
   /** Original host object used to match disposal, even when this read face is recreated. */
   readonly identity?: object
   /** Effective execution directory owned by DSH's workingDirectory service.
