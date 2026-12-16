@@ -1,5 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import { isSensitiveActivityField, redactSecretText } from '../../../../src/domain/observability/redaction.ts'
+import {
+  isSensitiveActivityField,
+  redactActivityValue,
+  redactSecretText,
+} from '../../../../src/domain/observability/redaction.ts'
+
+describe('activity value depth bound', () => {
+  it('keeps the sixth level of tool activity input and still omits deeper nesting', () => {
+    // 工具活动 detail 的包装（rawInput 等）本身占两层，选项字段位于第六层
+    const value = {
+      toolKind: 'other',
+      toolName: 'question',
+      rawInput: {
+        questions: [{ options: [{ label: '是', description: '继续执行', extra: { deep: 'omitted' } }] }],
+      },
+    }
+    expect(redactActivityValue(value)).toEqual({
+      toolKind: 'other',
+      toolName: 'question',
+      rawInput: {
+        questions: [{ options: [{ label: '是', description: '继续执行', extra: { deep: '[nested value omitted]' } }] }],
+      },
+    })
+  })
+})
 
 describe('shared secret redaction', () => {
   it('removes only user information from URL authorities, including encoded credentials', () => {

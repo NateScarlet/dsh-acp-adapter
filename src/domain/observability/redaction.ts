@@ -6,7 +6,7 @@ export { createSensitiveFieldMatcher, isSensitiveActivityField, redactSecretText
 export function redactActivityValue(input: unknown, maxStringChars = Infinity): unknown {
   const sensitive = createSensitiveFieldMatcher()
   function redact(value: unknown, depth: number): unknown {
-    if (depth > 5) return '[nested value omitted]'
+    if (depth > 6) return '[nested value omitted]'
     if (typeof value === 'string') {
       const text = redactSecretText(value)
       return text.length > maxStringChars ? `${text.slice(0, maxStringChars)}… [truncated]` : text
