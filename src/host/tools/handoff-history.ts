@@ -1,14 +1,16 @@
+import { observedLength, readObservedEvents } from '../composition/observation-events.ts'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { HarnessError, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type Session, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionHeader } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '../handoff/service.ts'
 import { handoffWorkspaces, observedWorkingDirectory, transferLocation } from '../handoff/destination.ts'
 import { sameTransferLocation } from '../../contract/handoff.ts'
+import { sessionAudience } from '../composition/session-audience.ts'
 
 import { handoffHistoryPage, handoffHistoryUnavailable as unavailable } from './handoff-history-page.ts'
 
@@ -20,7 +22,7 @@ function sharesLocation(
   ctx: Context,
   targetSession: Session,
   grant: HistoryGrant,
-  observed?: { header: SessionHeader; events: readonly SessionEvent[] },
+  observed?: { header: SessionHeader; cwd: string | undefined },
 ) {
   const registry = handoffWorkspaces(ctx)
   const target = targetSession.header
@@ -40,7 +42,7 @@ function sharesLocation(
   const sourceCwd = grant.sourceExecutionCwd ?? grant.sourceCwd
   if (liveSource) {
     if (transferLocation(ctx, liveSource, 'execution')?.cwd !== sourceCwd) return false
-  } else if (observed && observedWorkingDirectory(observed.header, observed.events) !== sourceCwd) return false
+  } else if (observed && observed.cwd !== sourceCwd) return false
   const memberships = registry
     .list()
     .filter((workspace) => workspace.sessionIds.includes(sourceId) || workspace.sessionIds.includes(target.id))
@@ -60,16 +62,6 @@ function recordPrincipal(principals: Set<Principal>, message: UserMessage) {
     principals.add(message.source.principal)
 }
 
-/** A tool result becomes part of the shared destination transcript. Every share
- * that publishes it must also publish the source, including on an owner's turn. */
-async function audienceCanRead(ctx: Context, destination: string, source: string) {
-  const shares: { list(): Promise<{ shares: readonly { sessionIds: readonly string[] }[] }> } | undefined =
-    ctx.get('liveshareShares')
-  if (!shares) return true
-  const list = await shares.list()
-  return list.shares.every((row) => !row.sessionIds.includes(destination) || row.sessionIds.includes(source))
-}
-
 function historyAuthority(scope: Context) {
   const entering = new WeakMap<Session, { turn: number; principals: Set<Principal> }>()
   scope.on(
@@ -87,11 +79,18 @@ function historyAuthority(scope: Context) {
     { global: true },
   )
 
-  return async (agent: Agent, source: string, signal: AbortSignal, requireTurn: boolean) => {
+  return async (
+    agent: Agent,
+    source: string,
+    signal: AbortSignal,
+    requireTurn: boolean,
+    audience = sessionAudience(scope, agent.id, new Set([source])),
+  ) => {
     using destination = await scope.sessionQuery.observeSession(agent.id, { signal, projectionMode: 'none' })
+    const events = await readObservedEvents(destination)
     signal.throwIfAborted()
     if (destination.header.id !== agent.id) throw unavailable()
-    const events = destination.events
+    const length = observedLength(destination)
     const boundary = events.findLastIndex((event) => event.type === 'turn/start' || event.type === 'turn/end')
     const start = events[boundary]
     if (requireTurn && start?.type !== 'turn/start') throw unavailable()
@@ -106,6 +105,8 @@ function historyAuthority(scope: Context) {
       }
     }
     const checkActors = () => {
+      if (!audience.current() || scope.agents.get(agent.id) !== agent) throw unavailable()
+      if (requireTurn && Number(agent.session.seq) !== length) throw unavailable()
       const live = entering.get(agent.session)
       if (start?.type === 'turn/start' && live?.turn === start.data.turn)
         live.principals.forEach((principal) => principals.add(principal))
@@ -120,7 +121,7 @@ function historyAuthority(scope: Context) {
           throw unavailable()
       }
     }
-    if (!(await audienceCanRead(scope, agent.id, source))) throw unavailable()
+    if (!(await audience.canRead())) throw unavailable()
     checkActors()
     return checkActors
   }
@@ -147,16 +148,27 @@ export function installHandoffHistory(ctx: Context, currentActivation: () => boo
         cursor: { type: 'string', description: 'Copy nextCursor to continue with the same filters.' },
       },
       output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
-      isConcurrencySafe: () => true,
+      // Parallel siblings append tool/call and tool/result while we await the
+      // grant. Keep this read exclusive so its destination log stays stable.
+      isConcurrencySafe: () => false,
       execute: async (read, { agent, signal }) => {
         if (!active() || !agent || scope.agents.get(agent.id) !== agent) throw unavailable()
+        // The initial grant can itself read a queued delivery receipt. Do not
+        // authorize an earlier call against a turn that started during that read.
+        const session = agent.session
+        const entrySeq = session.seq
+        const stillCurrent = () =>
+          active() && scope.agents.get(agent.id) === agent && agent.session === session && session.seq === entrySeq
         const grant = await scope.acpHandoffs.historyFor(agent.id)
-        if (!grant) throw unavailable()
-        await requireAuthority(agent, grant.sourceSessionId, signal, true)
+        if (!grant || !stillCurrent()) throw unavailable()
+        const audience = sessionAudience(scope, agent.id, new Set([grant.sourceSessionId]))
+        const checkActors = await requireAuthority(agent, grant.sourceSessionId, signal, true, audience)
+        if (!stillCurrent()) throw unavailable()
         using source = await scope.sessionQuery.observeSession(SessionId(grant.sourceSessionId), {
           signal,
           projectionMode: 'none',
         })
+        const events = await readObservedEvents(source)
         const current = await scope.acpHandoffs.historyCandidateFor(agent.id)
         if (
           !current ||
@@ -164,20 +176,23 @@ export function installHandoffHistory(ctx: Context, currentActivation: () => boo
           current.grant.throughSeq !== grant.throughSeq
         )
           throw unavailable()
-        // Delivery can await storage. Check the destination audience afterwards,
-        // then revalidate the receipt synchronously before producing any source text.
-        const checkActors = await requireAuthority(agent, grant.sourceSessionId, signal, true)
+        // Recheck sharing after all storage reads. Keep the original turn's
+        // fence: a fresh observation could silently authorize a later turn.
+        if (!(await audience.canRead())) throw unavailable()
         checkActors()
         signal.throwIfAborted()
         if (
-          scope.agents.get(agent.id) !== agent ||
-          !active() ||
+          !stillCurrent() ||
           !current.isCurrent() ||
           source.header.id !== grant.sourceSessionId ||
-          !sharesLocation(scope, agent.session, current.grant, source)
+          Number(source.data.seq) !== observedLength(source) ||
+          !sharesLocation(scope, agent.session, current.grant, {
+            header: source.header,
+            cwd: observedWorkingDirectory(source.header, events),
+          })
         )
           throw unavailable()
-        return JSON.stringify(handoffHistoryPage(source.events, grant.throughSeq, read))
+        return JSON.stringify(handoffHistoryPage(events, grant.throughSeq, read))
       },
     })
     registry.register(tool)

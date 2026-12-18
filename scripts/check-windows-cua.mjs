@@ -5,6 +5,7 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { assertFixtureImage, captureDesktopIssue } from './windows-capture.ts'
 
 async function report(message) {
   console.log(message)
@@ -80,8 +81,17 @@ async function verifyCaptureFailure(desktop, failure, offset) {
 }
 
 async function allowFixtureOnce(page) {
-  const card = page.locator('[data-approval-key]').filter({ hasText: /dsh-cua-fixture/i })
-  await card.waitFor({ timeout: 40_000 })
+  const deadline = Date.now() + 40_000
+  // Playwright concatenates the status, subject and heading when matching the whole card.
+  const subject = page.locator('[data-approval-scroll] strong').filter({ hasText: /^dsh-cua-fixture(?:\.exe)?$/i })
+  const card = page.locator('[data-approval-key]').filter({ has: subject })
+  const notice = page.locator('[data-cua-first-use]')
+  await card.or(notice).first().waitFor({ timeout: 40_000 })
+  if (await notice.isVisible()) {
+    // This acknowledgement only dismisses onboarding. Check the fixture identity again below.
+    await notice.getByRole('button', { name: /^Got it(?: \(\d+s\))?$/ }).click({ timeout: 5_000 })
+  }
+  await card.waitFor({ timeout: Math.max(1, deadline - Date.now()) })
   const remember = card.getByRole('checkbox', { name: 'Remember my choice for this app', exact: true })
   const persistent = (await remember.count()) !== 0
   if (persistent) assert.equal(await remember.isChecked(), false)
@@ -96,7 +106,7 @@ export async function verifyWindowsCua({ host, page, home, sessionId }) {
   assert.ok(agent && host.ctx.tools.get('cua', agent), 'Windows DSH did not register the native CUA tool')
   const exe = join(home, 'dsh-cua-fixture.exe')
   const source = fileURLToPath(new URL('../test/e2e/fixtures/cua-window.c', import.meta.url))
-  execFileSync('clang', [source, '-o', exe, '-luser32', '-lgdi32', '-lwtsapi32', '-ladvapi32'], {
+  execFileSync('clang', [source, '-o', exe, '-luser32', '-lgdi32', '-lwtsapi32', '-ladvapi32', '-lsecur32'], {
     stdio: 'inherit',
   })
   const desktop = JSON.parse(execFileSync(exe, ['--desktop-status'], { encoding: 'utf8', timeout: 30_000 }))
@@ -142,7 +152,7 @@ export async function verifyWindowsCua({ host, page, home, sessionId }) {
           capability.sessionLocked +
           '); listApps returned the native lock refusal.',
       )
-      return
+      return false
     }
     canCapture = capability.permissions.screenRecording
   }
@@ -159,16 +169,16 @@ export async function verifyWindowsCua({ host, page, home, sessionId }) {
     const target = { appHandle: app.appHandle, windowId: owned.windowId }
     const state = await call('getState', target)
     assert.equal(state.windowId, owned.windowId)
-    if (!canCapture) {
+    const issue = captureDesktopIssue(desktop) ?? (!canCapture ? 'screen recording unavailable' : undefined)
+    if (issue) {
       await report(
-        'Windows CUA window discovery, session-only approval and accessibility passed. Screenshot unverified because capture support is unavailable.',
+        'Windows CUA discovery, session-only approval and accessibility passed. Screenshot unverified. ' + issue + '.',
       )
-      return
+      return false
     }
     const shot = await call('screenshot', target)
     assert.equal(shot.windowId, owned.windowId)
-    assert.ok(shot.pixelWidth > 0 && shot.pixelHeight > 0)
-    const colors = await page.evaluate(
+    const sample = await page.evaluate(
       async ({ data, mimeType }) => {
         const blob = new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: mimeType })
         const bitmap = await createImageBitmap(blob)
@@ -177,23 +187,16 @@ export async function verifyWindowsCua({ host, page, home, sessionId }) {
         canvas.height = bitmap.height
         const ctx = canvas.getContext('2d')
         ctx.drawImage(bitmap, 0, 0)
-        return [0.25, 0.75].map((fraction) =>
+        const colors = [0.25, 0.75].map((fraction) =>
           Array.from(
             ctx.getImageData(Math.floor(canvas.width * fraction), Math.floor(canvas.height * 0.6), 1, 1).data,
           ).slice(0, 3),
         )
+        return { width: bitmap.width, height: bitmap.height, colors }
       },
       { data: shot.data, mimeType: shot.mimeType },
     )
-    for (const [i, expected] of [
-      [210, 35, 190],
-      [25, 190, 70],
-    ].entries()) {
-      assert.ok(
-        expected.every((value, channel) => Math.abs(colors[i][channel] - value) <= 12),
-        'Capture did not contain the fixture colors',
-      )
-    }
+    assertFixtureImage(sample, shot.pixelWidth, shot.pixelHeight)
     await report(
       'Windows CUA passed application discovery, session-only consent, accessibility and a verified ' +
         shot.pixelWidth +
@@ -201,6 +204,7 @@ export async function verifyWindowsCua({ host, page, home, sessionId }) {
         shot.pixelHeight +
         ' capture of the fixture window.',
     )
+    return true
   } finally {
     child.kill()
   }

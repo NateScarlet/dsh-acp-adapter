@@ -12,6 +12,7 @@ import { resolveTerminalJobs } from './terminal-jobs.ts'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createDshToolBridge, createDshToolBridgeKey } from '../tools/bridge.ts'
+import { installSessionQueryGuard } from '../tools/session-query-guard.ts'
 import { installStepToolAdmissions } from '../tools/step-tool-admissions.ts'
 import { ensureHostLiveDiagnostics } from './live-diagnostics.ts'
 import { ensureHostContinuity } from './host-continuity.ts'
@@ -337,6 +338,7 @@ export async function installInstalledProfileRegistry(
       },
     })
   installSessionReferenceGuard(ctx, ownsProvider)
+  installSessionQueryGuard(ctx, ownsProvider)
   // The additive composition has no AgentLoop constructor to hand this seam
   // down. Resolve the host-owned service at the composition boundary instead;
   // keeping the explicit option is useful for isolated tests and embedders.
@@ -614,14 +616,15 @@ export async function installInstalledProfileRegistry(
           principal,
           authorized,
           AbortSignal.any([signal, retryLifetime.signal]),
-          async (profile, optionId, target) => {
+          async (profile, intent) => {
             const adapter = profileAdapters.get(profile)
             if (!adapter || !canSelectModel?.()) throw new Error('ACP model selection is unavailable.')
             await adapter.setAgentSessionOption(
               id,
-              { kind: 'config', id: optionId, value: target },
+              { kind: 'config', id: intent.optionId, value: intent.target },
               canSelectModel,
               signal,
+              intent,
             )
           },
           canSwitchNamedModel,

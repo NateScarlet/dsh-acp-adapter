@@ -1,3 +1,4 @@
+import { observedLength, readObservedEvents } from './observation-events.ts'
 import { currentProjections } from './current-projections.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -36,7 +37,9 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-const planDockOwnerSchema = z.object({ activityId: z.string(), label: z.string() }).nullable()
+const planDockOwnerSchema = z
+  .union([z.object({ activityId: z.string(), label: z.string() }), z.object({ legacy: z.literal(true) })])
+  .nullable()
 
 const externalRecordView: AcpExecutionView = { externalSubagent: true }
 const ordinarySessionView: AcpExecutionView = { externalSubagent: false }
@@ -46,9 +49,9 @@ const unroutedHistoryView: AcpExecutionView = { externalSubagent: false, complet
 
 const acpExecutionProjection = {
   key: 'acpExecution',
-  stateVersion: 13,
+  stateVersion: 14,
   stateSchema: sessionFactsSchema,
-  init: (_header, inheritedEventCount) => initialSessionFacts(inheritedEventCount),
+  init: (header, inheritedEventCount) => initialSessionFacts(inheritedEventCount, header.id),
   apply: applySessionFact,
   wire: {
     viewSchema: z.object({
@@ -56,6 +59,9 @@ const acpExecutionProjection = {
       legacyToolEnvironment: z.literal(true).optional(),
       completedWithoutModel: z.literal(true).optional(),
       ownModelRequest: z.enum(['recorded', 'acp']).optional(),
+      autoResume: z
+        .object({ provider: z.string(), status: z.enum(['pending', 'delivered', 'unconfirmed']) })
+        .optional(),
       unsentModelSwitch: z.object({ failureSeq: z.number() }).optional(),
     }),
     view(state) {
@@ -65,6 +71,14 @@ const acpExecutionProjection = {
         view = state.soleRequestProvider && state.acpReplaySeen ? ownAcpRequestView : ownRequestView
       else if (state.completedWithoutModel && !state.turnOpen && !state.acpReplaySeen && !state.unsentModelSwitch)
         view = unroutedHistoryView
+      if (!state.externalSubagent && state.soleRequestProvider && state.autoResume)
+        view = {
+          ...view,
+          autoResume: {
+            provider: state.soleRequestProvider,
+            status: state.autoResume.delivered ? 'delivered' : state.turnOpen ? 'pending' : 'unconfirmed',
+          },
+        }
       if (!state.externalSubagent && !state.turnOpen && state.unsentModelSwitch !== undefined)
         view = { ...view, unsentModelSwitch: { failureSeq: state.unsentModelSwitch.failureSeq } }
       return state.legacyToolEnvironment ? { ...view, legacyToolEnvironment: true as const } : view
@@ -85,7 +99,7 @@ export class AcpSessionFacts extends Service {
     this.handle = await this.ctx.sessionProjections.register(acpExecutionProjection)
     await this.ctx.sessionProjections.register({
       key: 'acpPlanDock',
-      stateVersion: 1,
+      stateVersion: 2,
       stateSchema: planDockOwnerSchema,
       init: () => null,
       apply(state, event) {
@@ -130,9 +144,13 @@ export function acpSessionView(
       const query = ctx.get('sessionQuery', false)
       if (!query) return
       using cut = await query.observeSession(session.id, { projectionMode: 'none', ...(signal && { signal }) })
+      if (cut.source !== 'live' || signal?.aborted) return
+      const events = await readObservedEvents(cut)
       if (
-        cut.source !== 'live' ||
-        cut.events.some(
+        signal?.aborted ||
+        ctx.get('sessions', false)?.get(session.id) !== session ||
+        session.seq !== observedLength(cut) ||
+        events.some(
           (e) =>
             e.seq < reply.stepStartSeq &&
             e.type === 'user/message' &&
@@ -141,12 +159,12 @@ export function acpSessionView(
         )
       )
         return
-      const event = cut.events.findLast((e) => e.type === 'assistant/message' && e.data.message.id === reply.replyId)
+      const event = events.findLast((e) => e.type === 'assistant/message' && e.data.message.id === reply.replyId)
       if (
         event?.type !== 'assistant/message' ||
         event.data.interrupted ||
         acpCanonicalHash16(acpReplayPayloadOf(event) ?? null) !== reply.markerHash ||
-        !cut.events.some(
+        !events.some(
           (e) => e.type === 'turn/end' && e.data.turn === event.data.turn && e.data.reason.kind === 'completed',
         )
       )
@@ -170,13 +188,15 @@ export function acpSessionView(
       return () => {
         const current = session.deriveMessages()
         return (
+          !signal?.aborted &&
           ctx.get('sessions', false)?.get(session.id) === session &&
           current.includes(answer) &&
           (!original || current.includes(original))
         )
       }
     },
-    readCommittedModelRetry: (seq, signal) => readCommittedModelRetry(ctx, session, seq, signal),
+    readCommittedModelRetry: (seq, signal, noticeId) =>
+      readCommittedModelRetry(ctx, session, seq, signal, noticeId ? { id: noticeId, stage: 'request' } : undefined),
     recordUndispatchedModelInput: (ticket) => {
       const agent = ctx.get('agents', false)?.get(session.id)
       if (
@@ -330,15 +350,16 @@ export function acpSessionView(
       return undefined
     },
     publishPlan: (todos, owner) => {
-      const current = currentProjections(ctx.sessionProjections, session, owner ? ['todos', 'acpPlanDock'] : ['todos'])
+      const current = currentProjections(ctx.sessionProjections, session, ['todos', 'acpPlanDock'])
       if (current?.todos === undefined) return
-      if (owner && current.acpPlanDock?.activityId !== owner.activityId) {
+      const dock = current.acpPlanDock
+      const sameOwner = dock && ('legacy' in dock ? !owner : dock.activityId === owner?.activityId)
+      if (!sameOwner) {
         // A new checklist may occupy a vacant dock. Other plans and native writers keep their own contents.
         if (!todos.length || current.todos?.length) return
       }
-      if (owner && current.acpPlanDock?.activityId === owner.activityId && isDeepStrictEqual(todos, current.todos))
-        return
-      const snapshot = { todos: [...todos], ...(owner && todos.length && { dshAcpPlan: owner }) }
+      if (sameOwner && isDeepStrictEqual(todos, current.todos)) return
+      const snapshot = { todos: [...todos], ...(todos.length && { dshAcpPlan: owner ?? { legacy: true } }) }
       session.append('todo/write', snapshot)
     },
   }

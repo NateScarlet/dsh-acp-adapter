@@ -360,6 +360,26 @@ function validateValues(
   return out
 }
 
+const codexScopeTitles = {
+  zh: { once: '仅允许一次', session: '在本次会话中允许', always: '始终允许，不再询问' },
+  en: { once: 'Allow once', session: 'Allow for this session', always: "Always allow, don't ask again" },
+}
+
+/** A plain Codex authorization form with a recognized one-time scope, no unrelated questions. */
+export function codexOnceApproval(params: acp.CreateElicitationRequest, schema = schemaOf(params)) {
+  const scope = schema.fields[0]
+  if (
+    params._meta?.codex_approval_kind === 'mcp_tool_call' &&
+    schema.valid &&
+    schema.fields.length === 1 &&
+    scope?.name === 'persist' &&
+    scope.type === 'string' &&
+    scope.options?.some((option) => option.value === 'once') &&
+    scope.options.every((option) => Object.hasOwn(codexScopeTitles.en, option.value))
+  )
+    return validateValues(params, [{ name: 'persist', value: 'once' }])
+}
+
 /** The narrow structural face of DSH's native user-question service. */
 export interface AcpNativeUserQuestionService {
   ask(request: {
@@ -433,9 +453,7 @@ export function createAcpNativeElicitationHandler(
     const message =
       params.message.trim().length > 4_096 ? `${params.message.trim().slice(0, 4_096)}…` : params.message.trim()
     const zh = deps.locale?.toLowerCase().startsWith('zh') === true
-    const scopeTitles: Record<string, string> = zh
-      ? { once: '仅允许一次', session: '在本次会话中允许', always: '始终允许，不再询问' }
-      : { once: 'Allow once', session: 'Allow for this session', always: "Always allow, don't ask again" }
+    const scopeTitles: Record<string, string> = zh ? codexScopeTitles.zh : codexScopeTitles.en
     const claude = deps.pairedQuestion === 'claude'
     const presented = deps.pairedQuestion
       ? schema.fields.filter((field) => !field.name.endsWith('_custom'))
@@ -519,21 +537,15 @@ export function createAcpNativeElicitationHandler(
         ...(field.type === 'array' ? { multiSelect: true } : {}),
       }
     })
+    let agent: unknown
+    // A replacement can reuse the session id while a native question is still open.
+    const current = () => agent !== undefined && !signal?.aborted && deps.getAgent() === agent
     try {
-      const agent = deps.getAgent()
+      agent = deps.getAgent()
       if (agent === undefined) return { action: 'cancel' }
       const scope = schema.fields[0]
-      if (
-        deps.evaluateOnce &&
-        deps.hostToolName &&
-        params._meta?.codex_approval_kind === 'mcp_tool_call' &&
-        schema.fields.length === 1 &&
-        scope?.name === 'persist' &&
-        scope.type === 'string' &&
-        scope.options?.some((option) => option.value === 'once') &&
-        scope.options.every((option) => Object.hasOwn(scopeTitles, option.value))
-      ) {
-        const once = validateValues(params, [{ name: 'persist', value: 'once' }])
+      if (deps.evaluateOnce && deps.hostToolName) {
+        const once = codexOnceApproval(params, schema)
         if (once !== undefined) {
           let decision: AcpExternalPolicyOutcome
           try {
@@ -542,7 +554,7 @@ export function createAcpNativeElicitationHandler(
             // Only the native question service may signal a delegated presentation fallback.
             return { action: 'cancel' }
           }
-          if (signal?.aborted || deps.getAgent() !== agent) return { action: 'cancel' }
+          if (!current()) return { action: 'cancel' }
           if (decision === 'allow-once') return { action: 'accept', content: once }
           if (decision === 'deny-once') return { action: 'decline' }
           if (decision !== 'not-applicable') return { action: 'cancel' }
@@ -561,7 +573,7 @@ export function createAcpNativeElicitationHandler(
         !(scope.options.length === 1 && scope.options[0]?.value === 'once')
       const presenter = permissionScope ? (deps.permissionQuestions ?? deps.userQuestions) : deps.userQuestions
       const answer = await presenter.ask({ questions, agent, ...(signal === undefined ? {} : { signal }) })
-      if (signal?.aborted) return { action: 'cancel' }
+      if (!current()) return { action: 'cancel' }
       const values: { name: string; value: string | number | boolean | readonly string[] }[] = []
       for (const field of fields) {
         const item = answer.answers.find((candidate) => candidate.id === field.name)
@@ -589,9 +601,9 @@ export function createAcpNativeElicitationHandler(
             continue
           }
           let match = field.options.find((option) => option.label === label)
-          if (!match) {
-            // DSH QuestionComposer.submittedLabel removes an unambiguous
-            // recommendation suffix. The Agent still expects the original label.
+          if (!match && deps.hostToolName === undefined && params._meta?.codex_approval_kind === undefined) {
+            // DSH submits the shorter label for ordinary questions. Restore
+            // only a unique choice and keep tool approvals exact.
             const suffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
             const matches = field.options.filter((option) => option.label.replace(suffix, '') === label)
             if (matches.length === 1) match = matches[0]
@@ -638,8 +650,9 @@ export function createAcpNativeElicitationHandler(
           once !== undefined
         ) {
           try {
+            if (!current()) return { action: 'cancel' }
             const allowed = await deps.approveDelegatedOnce(signal)
-            return allowed && !signal?.aborted ? { action: 'accept', content: once } : { action: 'cancel' }
+            return allowed && current() ? { action: 'accept', content: once } : { action: 'cancel' }
           } catch {
             return { action: 'cancel' }
           }
