@@ -417,7 +417,7 @@ describe('ACP backend guard', () => {
     expect(acpSidecar.writeRecoveryState).not.toHaveBeenCalled()
   })
 
-  it('retains the dedicated acp-adapter switch without a compaction service', async () => {
+  it('requires a new session to switch models in the retired acp-adapter preset', async () => {
     const binding = validBinding('codex')
     const acpSidecar = sidecar(binding)
     const confirmModelSwitch = vi.fn(async () => undefined)
@@ -427,8 +427,8 @@ describe('ACP backend guard', () => {
     })
     await expect(
       listener(switchPayload(session(['request/header'])), async () => config('acp-codex', 'b')),
-    ).resolves.toEqual(config('acp-codex', 'b'))
-    expect(confirmModelSwitch).toHaveBeenCalledOnce()
+    ).rejects.toMatchObject({ code: 'ACP_MODEL_SWITCH_UNAVAILABLE' })
+    expect(confirmModelSwitch).not.toHaveBeenCalled()
   })
 
   it.each([
