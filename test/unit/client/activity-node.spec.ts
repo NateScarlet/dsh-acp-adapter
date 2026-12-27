@@ -14,6 +14,7 @@ import { createAcpActivityDefinition } from '../../../src/client/ui/activity-def
 import { AcpActivityJournalStore, activityJournalFeedback } from '../../../src/client/data/activity-journal.ts'
 import { AcpActivityJournalHub } from '../../../src/client/data/activity-journal.ts'
 import { acpReplayPayloadOf } from '../../../src/client/data/acp-replay-payload.ts'
+import { acpReplayPayloadOf as hostReplayPayloadOf } from '../../../src/domain/session/acp-replay-payload.ts'
 import type { ConversationLocation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ReactElement } from 'react'
 import { en, zh } from '../../../src/client/ui/locales.ts'
@@ -382,41 +383,29 @@ describe('ACP activity conversation node', () => {
     expect(definition.match({ type: 'assistant/message', seq: 11, time: 11, data: {} } as never)).toBeNull()
   })
 
-  it.each([
-    ['compact outer data', { replayState: payload }],
-    ['message envelope', { message: { replayState: { response: payload } } }],
-    ['outer data with an empty message', { message: {}, replayState: { response: payload } }],
-  ] as const)('keeps the rendered identity for %s replay', (_name, data) => {
-    const event = { type: 'assistant/message', seq: 12, data }
-    expect(acpReplayPayloadOf(event)).toEqual(payload)
-    expect(createAcpActivityDefinition(() => false).match(event as never)).toEqual({
-      id: 'answer:["dsh-1","codex",1,1,"acp-1",3]',
-      role: 'start',
-    })
+  it('reads the same DSH replay envelope from events and derived messages without exposing Host-only fields', () => {
+    const response = { ...payload, directTextDigest: '1234567890abcdef' }
+    const message = { source: { replayState: { response } } }
+    for (const data of [{ message }, message]) {
+      const event = { type: 'assistant/message', data }
+      expect(hostReplayPayloadOf(event)).toEqual(response)
+      expect(acpReplayPayloadOf(event)).toEqual(payload)
+    }
   })
 
-  it('keeps replay shape precedence and accepts direct replay-state payloads', () => {
-    const lowerPriority = { ...payload, profileId: 'fallback' }
-    expect(
-      acpReplayPayloadOf({
-        type: 'assistant/message',
-        data: { replayState: lowerPriority, message: { replayState: payload } },
-      }),
-    ).toEqual(payload)
-    expect(
-      acpReplayPayloadOf({
-        type: 'assistant/message',
-        data: { message: { source: { replayState: payload }, replayState: lowerPriority }, replayState: lowerPriority },
-      }),
-    ).toEqual(payload)
-    expect(
-      acpReplayPayloadOf({
-        type: 'assistant/message',
-        data: {
-          message: { source: { replayState: { response: { ...payload, kind: 'invalid' } } }, replayState: payload },
-        },
-      }),
-    ).toBeUndefined()
+  it('does not attach activities from markers outside the replay envelope', () => {
+    const definition = createAcpActivityDefinition(() => false)
+    for (const data of [
+      { replayState: payload },
+      { message: { replayState: { response: payload } } },
+      { message: {}, replayState: { response: payload } },
+      { message: { source: { replayState: payload } } },
+    ]) {
+      const event = { type: 'assistant/message', data }
+      expect(hostReplayPayloadOf(event)).toBeUndefined()
+      expect(acpReplayPayloadOf(event)).toBeUndefined()
+      expect(definition.match(event as never)).toBeNull()
+    }
   })
 
   it.each([108, null, {}, ['wrong']])(
@@ -1060,7 +1049,7 @@ describe('ACP activity conversation node', () => {
     expect(rendered).toContain('activity.copy')
   })
 
-  it('projects generic complete-file writes through the native DiffBlock primitive', () => {
+  it('preserves the input and result of an unverified write without inventing a whole-file diff', () => {
     const element = activityRowElement({
       row: {
         dshSessionId: 'dsh-1',
@@ -1085,8 +1074,8 @@ describe('ACP activity conversation node', () => {
     const rendered = JSON.stringify(element)
     expect(rendered).toContain('/workspace/generic.txt')
     expect(rendered).toContain('FILE_WRITE_OK')
-    expect(rendered).not.toContain('Wrote 16 bytes')
-    expect(rendered).not.toContain('toolKind')
+    expect(rendered).toContain('Wrote 16 bytes')
+    expect(rendered).not.toContain('"diffs"')
   })
 
   it('preserves generic numbered read output when the total file length is unknown', () => {
@@ -1171,7 +1160,7 @@ describe('ACP activity conversation node', () => {
     expect(JSON.stringify(row({ path: '/workspace/file' }, '1\tone\n3\tthree'))).toContain('rawOutput')
   })
 
-  it('maps an empty generic write but not a local replacement edit as a whole-file diff', () => {
+  it('never presents an empty generic write or local replacement input as an applied diff', () => {
     const render = (rawInput: Record<string, unknown>) =>
       JSON.stringify(
         activityRowElement({
@@ -1192,7 +1181,10 @@ describe('ACP activity conversation node', () => {
           open: true,
         }),
       )
-    expect(render({ path: '/workspace/empty.txt', content: '' })).toContain('/workspace/empty.txt')
+    const empty = render({ path: '/workspace/empty.txt', content: '' })
+    expect(empty).toContain('/workspace/empty.txt')
+    expect(empty).toContain('"content":""')
+    expect(empty).not.toContain('"diffs"')
     expect(render({ path: '/workspace/file.txt', old_string: 'old', new_string: 'new' })).toContain('old_string')
   })
 

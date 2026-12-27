@@ -10,7 +10,7 @@
 import type * as acp from '@agentclientprotocol/sdk/unstable'
 import type { observeReviewReply, ReviewReplyActivity } from './review-reply-activity.ts'
 import { isOpenCodePeer } from '../../agents/opencode.ts'
-import { codexElicitationPolicyAvailable } from '../../agents/codex.ts'
+import { codexElicitationMatchesCall, codexElicitationPolicyAvailable } from '../../agents/codex.ts'
 import { codexOnceApproval } from '../../domain/policy/elicitation.ts'
 import {
   mergeToolCallSnapshot,
@@ -39,7 +39,7 @@ import type { AcpSessionNotification, AcpTerminalHandlers } from '../../protocol
 import { waitWithin } from '../process/timeout.ts'
 import { AcpHostSettlementError } from './mcp-lease.ts'
 import type { AcpMcpLease } from './mcp-lease.ts'
-import { type AcpPermissionFeedback } from '../../domain/policy/permissions.ts'
+import type { AcpPatchTarget, AcpPermissionFeedback } from '../../domain/policy/permissions.ts'
 import type { AcpPermissionCheck } from '../../domain/policy/permission-check.ts'
 import type { LiveDiagnosticTrace } from '../../contract/live-diagnostic-trace.ts'
 import { AcpClientError } from '../../protocol/v1/errors.ts'
@@ -136,6 +136,7 @@ export interface AcpSessionRuntimeOptions {
     onPolicyDenial?: (feedback: AcpPermissionFeedback) => void,
     reviewContext?: AcpPermissionReviewContext,
     verifiedToolName?: string,
+    hints?: { readonly humanReviewOnly?: true; readonly patchTargets?: readonly AcpPatchTarget[] },
   ) => Promise<acp.RequestPermissionResponse>
   readonly onPermissionCheck?: (
     check: AcpPermissionCheck,
@@ -155,7 +156,7 @@ export interface AcpSessionRuntimeOptions {
     signal?: AbortSignal,
     hostToolName?: string,
     hostToolCall?: acp.ToolCallUpdate,
-    agentTool?: { readonly agentName: string; readonly toolCall: acp.ToolCallUpdate },
+    agentTool?: { readonly agentName: string; readonly toolCall?: acp.ToolCallUpdate },
     humanQuestionAllowed?: () => boolean,
   ) => Promise<acp.CreateElicitationResponse>
   /** One-shot diagnostic for optional private capability degradation. */
@@ -236,6 +237,8 @@ export interface AcpPermissionReviewContext {
   readonly agent: acp.Implementation | null | undefined
   readonly task: () => string | undefined
   readonly toolCall: acp.ToolCallUpdate
+  /** A Claude operation verified against its original request and preceding tool update. */
+  readonly claudeOperation?: acp.ToolCallUpdate
   /** Available only when this business connection passed its source check before spawn. */
   readonly verifiedActorCwd?: string | undefined
   readonly sessionModel?: string | undefined
@@ -1109,11 +1112,7 @@ export class AcpSessionRuntime {
             { cwd: this.options.cwd, mcpServers, ...(historyForkPoint === undefined ? {} : { historyForkPoint }) },
             signal === undefined ? {} : { signal },
           ),
-        (response) => {
-          if (typeof response.sessionId !== 'string' || !response.sessionId || response.sessionId === parentSessionId)
-            throw new Error('ACP_FORK_INVALID_RESPONSE')
-          return response.sessionId
-        },
+        (response) => response.sessionId,
         signal,
       )
       if (historyForkPoint?.kind === 'codex-message') {
@@ -1256,7 +1255,7 @@ export class AcpSessionRuntime {
                 // here so a rejected local admission leaves them for the real next prompt.
                 if (
                   setupSignal.aborted ||
-                  connection.isClosed ||
+                  !connection.isTransportAvailable ||
                   this.connection !== connection ||
                   this.sessionId !== sessionId
                 )
@@ -1382,14 +1381,14 @@ export class AcpSessionRuntime {
     configId: string,
     value: string | boolean,
     signal?: AbortSignal,
-    beforeDispatchSignal?: AbortSignal,
+    beforeDispatch?: () => void,
   ): Promise<void> {
     if (this.isBusy) throw new Error('ACP_CONFIG_CHANGE_DURING_PROMPT')
     const connection = this.connection
     const sessionId = this.sessionId
     if (connection === undefined || sessionId === undefined) throw new Error('ACP session is not started')
     const run = this.configWrite.then(async () => {
-      beforeDispatchSignal?.throwIfAborted()
+      beforeDispatch?.()
       signal?.throwIfAborted()
       if (connection !== this.connection || sessionId !== this.sessionId)
         throw new Error('ACP configuration connection changed')
@@ -1408,13 +1407,13 @@ export class AcpSessionRuntime {
   }
 
   /** Set a legacy ACP mode for this runtime's session. */
-  async setMode(modeId: string, signal?: AbortSignal, beforeDispatchSignal?: AbortSignal): Promise<void> {
+  async setMode(modeId: string, signal?: AbortSignal, beforeDispatch?: () => void): Promise<void> {
     if (this.isBusy) throw new Error('ACP_CONFIG_CHANGE_DURING_PROMPT')
     const connection = this.connection
     const sessionId = this.sessionId
     if (connection === undefined || sessionId === undefined) throw new Error('ACP session is not started')
     const run = this.configWrite.then(async () => {
-      beforeDispatchSignal?.throwIfAborted()
+      beforeDispatch?.()
       signal?.throwIfAborted()
       if (connection !== this.connection || sessionId !== this.sessionId)
         throw new Error('ACP configuration connection changed')
@@ -1778,10 +1777,15 @@ export class AcpSessionRuntime {
                 if (targetSignal !== undefined)
                   signal = AbortSignal.any(signal === undefined ? [targetSignal] : [signal, targetSignal])
                 const hostToolName = lease?.elicitationToolName?.(params, toolCall)
+                // A conflicting target is unsafe to present as well as to approve
+                // automatically. The lease also captures forms with extra wording.
+                const captured = targetSignal !== undefined || hostToolName !== undefined
+                if (captured && (!toolCall || !codexElicitationMatchesCall(params, toolCall)))
+                  return { action: 'cancel' }
                 const decisionCurrent = () =>
                   !isAborted(signal) &&
                   lease === this.mcpLease &&
-                  (hostToolName === undefined ||
+                  (!captured ||
                     (toolCall !== undefined && this.promptToolSnapshots?.get(toolCall.toolCallId) === toolCall)) &&
                   lease?.signal.aborted !== true &&
                   lease?.validateElicitationDecision?.(params, toolCall) !== false
@@ -1816,8 +1820,9 @@ export class AcpSessionRuntime {
                     signal,
                     hostToolName,
                     hostToolName === undefined ? undefined : toolCall,
-                    connection.agentInfo != null && toolCall !== undefined
-                      ? { agentName: connection.agentInfo.name, toolCall }
+                    // Async user input belongs to the session even without a tool call.
+                    connection.agentInfo != null && this.sessionId !== undefined && scope.sessionId === this.sessionId
+                      ? { agentName: connection.agentInfo.name, ...(toolCall && { toolCall }) }
                       : undefined,
                     policyForm ? () => !this.declineUnattendedQuestion(hostToolName) : undefined,
                   ),

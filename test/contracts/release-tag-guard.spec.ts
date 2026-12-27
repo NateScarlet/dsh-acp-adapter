@@ -4,7 +4,7 @@ import { checkReleaseTag } from '../../scripts/check-release-tag.ts'
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }))
 
-const tag = 'v1.2.3-rc.1'
+const tag = 'v0.4.0-alpha.1.1'
 const sha = 'a'.repeat(40)
 const ref = `refs/tags/${tag}`
 const object = { sha: 'b'.repeat(40) }
@@ -23,7 +23,28 @@ function fixture() {
     rules: [{ type: 'update' }, { type: 'deletion' }],
     bypass_actors: [] as (typeof actor)[],
   }
-  const run = { head_branch: '0.3.0-alpha', event: 'push', head_sha: sha, status: 'completed', conclusion: 'success' }
+  const run = {
+    id: 11,
+    head_branch: '0.4.0-alpha',
+    event: 'push',
+    head_sha: sha,
+    status: 'completed',
+    conclusion: 'success',
+  }
+  const jobs = [
+    ...['ubuntu-24.04', 'macos-15', 'windows-2022'].map((os) => ({
+      name: `DSH npm compatibility (${os})`,
+      labels: [os],
+    })),
+    ...[
+      'Install the verified CI tarball (Linux)',
+      'Native UI (1)',
+      'Native UI (2)',
+      'Native UI (3)',
+      'Native UI (4)',
+      'Native UI parity (exact source scaffold)',
+    ].map((name) => ({ name, labels: ['ubuntu-24.04'] })),
+  ].map((job) => ({ ...job, head_sha: sha, conclusion: 'success' }))
   const evaluate = (type: string, id: number, result = 'pass') => ({
     enforcement: 'active',
     rule_type: type,
@@ -42,9 +63,13 @@ function fixture() {
   const data: Record<string, unknown> = {
     '': { owner: { type: 'User', id: 7 } },
     [`contents/package.json?ref=${sha}`]: {
-      content: Buffer.from(JSON.stringify({ name: '@zaimokuza/dsh-acp-adapter', version: tag.slice(1) })).toString(
-        'base64',
-      ),
+      content: Buffer.from(
+        JSON.stringify({
+          name: '@zaimokuza/dsh-acp-adapter',
+          version: tag.slice(1),
+          engines: { dsh: '0.4.0-alpha.1' },
+        }),
+      ).toString('base64'),
     },
     'rulesets?targets=tag&per_page=100': [creation, lock],
     'rulesets/1': creation,
@@ -53,13 +78,14 @@ function fixture() {
     [`commits/${ref}`]: { sha },
     [`rulesets/rule-suites?ref=${encodeURIComponent(ref)}&evaluate_status=active&per_page=100`]: [suite],
     'rulesets/rule-suites/3': suite,
-    [`actions/workflows/ci.yml/runs?branch=0.3.0-alpha&event=push&head_sha=${sha}&per_page=1`]: {
+    [`actions/workflows/ci.yml/runs?branch=0.4.0-alpha&event=push&head_sha=${sha}&per_page=1`]: {
       workflow_runs: [run],
     },
-    'git/ref/heads/0.3.0-alpha': { object: { sha } },
+    'git/ref/heads/0.4.0-alpha': { object: { sha } },
+    'actions/runs/11/jobs?filter=latest&per_page=100': { jobs },
   }
   const check = (mode: string) => checkReleaseTag([mode, tag, sha], <T>(path: string) => data[path] as T)
-  return { actor, creation, lock, run, suite, data, check }
+  return { actor, creation, lock, run, jobs, suite, data, check }
 }
 
 it('projects the tag commit to its SHA in gh before a large patch can overflow the Node buffer', () => {
@@ -89,16 +115,41 @@ it('requires an unused version on the verified development branch tip', () => {
     { head_sha: object.sha },
     { conclusion: 'failure' },
     { head_branch: 'main' },
+    { head_branch: '0.3.0-alpha' },
   ]) {
     const original = { ...run }
     Object.assign(run, change)
     expect(verify).toThrow('push CI')
     Object.assign(run, original)
   }
-  data['git/ref/heads/0.3.0-alpha'] = { object }
+  data['git/ref/heads/0.4.0-alpha'] = { object }
   expect(verify).toThrow('branch moved')
+  for (const dsh of ['0.3.0-rc.5', '^0.4.0', undefined]) {
+    const body = { name: '@zaimokuza/dsh-acp-adapter', version: tag.slice(1), engines: { dsh } }
+    data[`contents/package.json?ref=${sha}`] = { content: Buffer.from(JSON.stringify(body)).toString('base64') }
+    expect(verify).toThrow('exact DSH target')
+  }
   data[`contents/package.json?ref=${sha}`] = { content: Buffer.from('{}').toString('base64') }
   expect(verify).toThrow('version mismatch')
+})
+
+it('rejects green documentation runs, Intel substitution and missing or unrelated release checks', () => {
+  const { data, jobs, check } = fixture()
+  data[`git/matching-refs/tags/${tag}`] = []
+  const verify = () => check('preflight')
+  for (const job of jobs) {
+    job.conclusion = 'skipped'
+    expect(verify).toThrow('Missing push CI')
+    job.conclusion = 'success'
+  }
+  const mac = jobs.find((job) => job.labels.includes('macos-15'))!
+  mac.labels = ['macos-15-intel']
+  expect(verify).toThrow('macos-15')
+  mac.labels = ['macos-15']
+  mac.head_sha = object.sha
+  expect(verify).toThrow('macos-15')
+  data['actions/runs/11/jobs?filter=latest&per_page=100'] = { jobs: [{ ...jobs[0], name: 'Native UI (docs)' }] }
+  expect(verify).toThrow('Missing push CI')
 })
 
 it('rejects missing or broadened protections and silent exemptions', () => {

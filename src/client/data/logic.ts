@@ -13,7 +13,10 @@ import {
   type DelegationInteraction,
   type NativeFileToolName,
 } from '../../contract/delegation.ts'
+import { isReviewModelId, isNativeReviewCatalog } from '../../contract/review-source.ts'
 import type { ApprovalReviewSelection, ReviewHighRiskAction } from '../../contract/approval-review.ts'
+import { isReasoningModelId, isReasoningPreferenceId } from '../../contract/config-options.ts'
+import { supportsCustomAccountRefresh } from '../../contract/account-usage.ts'
 import { antigravityCliLoginHint, catalogEntryOf } from './catalog.ts'
 import { DEFAULT_DEVIN_REVIEW_MODEL, isDevinReviewModel } from '../../contract/devin-review.ts'
 import { isOpenCodeReviewModel } from '../../contract/opencode-review.ts'
@@ -27,20 +30,29 @@ import {
 
 import {
   ACP_AGENT_ID_PATTERN,
+  ACP_SETTINGS_NS,
   effectiveRuntimeOf,
   catalogIdOf,
   validExecutableCommand,
 } from '../../contract/agent-config.ts'
-import type { AcpAgentConfig, AcpConfiguredRuntime } from '../../contract/agent-config.ts'
+import type { AcpAgentConfig as AgentConfig, AcpConfiguredRuntime } from '../../contract/agent-config.ts'
+import type { SettingsNamespaceView } from '@deepseek-ai/dsh-settings/types'
 import { ACP_AGENT_CONFIG_STATES } from '../../contract/remote.ts'
-import type { AcpAgentConfigState } from '../../contract/remote.ts'
+import type { AcpAgentConfigState, AcpReasoningGroup } from '../../contract/remote.ts'
 export { ACP_AGENT_ID_PATTERN, ACP_SETTINGS_NS, effectiveRuntimeOf } from '../../contract/agent-config.ts'
-export type { AcpAgentConfig } from '../../contract/agent-config.ts'
 export type { AcpAgentConfigState } from '../../contract/remote.ts'
+
+/** The native form never includes stored values. The revision also covers
+ * same-key rotations that cannot be detected by comparing the visible fields. */
+export interface AcpAgentConfig extends AgentConfig {
+  readonly savedEnv?: { readonly keys: readonly string[]; readonly revision: string }
+  readonly accountPolicy?: { readonly query: boolean; readonly refresh: boolean; readonly sites: readonly string[] }
+}
 
 /** Resolved `dsh-acp-adapter` settings section. */
 export interface AcpSettings {
   agents: Record<string, AcpAgentConfig>
+  accountPolicies?: Record<string, NonNullable<AcpAgentConfig['accountPolicy']> & { readonly envRevision: string }>
   aiApproval?: boolean
   delegationInteraction?: DelegationInteraction
   followParentMode?: boolean
@@ -55,14 +67,6 @@ export interface AcpSettings {
 /** Env var name: POSIX shell identifier. */
 export const ACP_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-/**
- * Mask likely secret env values in the editor. Existing values travel through
- * `maskedEnv` and are preserved on save unless explicitly replaced or removed.
- * This display rule does not control the Host subprocess environment.
- */
-// The Codex wrapper also accepts credentials and custom authorization headers inside these JSON values.
-const ACP_SECRET_ENV_KEY_PATTERN = /KEY|PASSWORD|SECRET|TOKEN|^(?:DEFAULT_AUTH_REQUEST|CODEX_CONFIG)$/i
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   // Isolated clients receive RPC records from the parent document's JavaScript realm.
   return hasPlainPrototype(value) && !Array.isArray(value)
@@ -72,6 +76,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /** The agent editor's staged text: what is on screen is exactly what a save parses. */
 export interface AgentDraft {
+  autoRefreshAccount?: boolean
+  defaultReasoningEffort?: string
+  reasoningOverrides?: { model: string; effort: string }[]
   openCodeProjectTools?: OpenCodeProjectTool[]
   delegatedMode?: string
   nativeFileTools?: NativeFileToolName[]
@@ -81,17 +88,13 @@ export interface AgentDraft {
   command: string
   /** One argument per line. */
   argsText: string
-  /** One `KEY=VALUE` per line（疑似 secret 的键不进文本框——见 `maskedEnv`）。 */
+  /** Only new assignments, one KEY=VALUE per line. */
   envText: string
   loginHint: string
-  /**
-   * 疑似 secret（键名命中 {@link ACP_SECRET_ENV_KEY_PATTERN}）的存量 env 值
-   * **不回显**——文本框只放非疑似键，疑似键由 UI 以「键名 + 已配置」
-   * 行展示；原值在此携带过站，保存时与用户显式重填的同名行合并（显式行优先，
-   * 即同名重填 = 轮换值；UI 移除行 = 删除该键）。仅「编辑存量 agent」路径会
-   * 带上本字段。
-   */
-  maskedEnv?: Record<string, string>
+  /** Retain by default. Only a Remove action authorizes deleting a saved key. */
+  savedEnvKeys?: readonly string[]
+  removedEnvKeys?: readonly string[]
+  savedEnvRevision?: string
   /**
    * 存量 agent 的 runtime 绑定（边界）原样过站：编辑器不暴露本
    * 字段，但保存时必须挂回——否则面板保存会静默解除 runtime 绑定。
@@ -141,20 +144,22 @@ export function draftFromCatalogEntry(entryId: string): AgentDraft | undefined {
 
 /** Seed the editor from a stored agent (the row's 编辑 button)。 */
 export function draftFromAgent(id: string, config: AcpAgentConfig): AgentDraft {
-  // 疑似 secret 的 env 键不进文本框（不回显值），原值进 maskedEnv 过站
-  const visibleEnv: Record<string, string> = {}
-  const maskedEnv: Record<string, string> = {}
-  for (const [key, value] of Object.entries(config.env)) {
-    if (ACP_SECRET_ENV_KEY_PATTERN.test(key)) maskedEnv[key] = value
-    else visibleEnv[key] = value
-  }
+  const keys = config.savedEnv?.keys ?? Object.keys(config.env)
   return {
     id,
     name: config.name,
+    ...(config.autoRefreshAccount === true && supportsCustomAccountRefresh(id, config) && { autoRefreshAccount: true }),
     ...(config.catalogId === undefined &&
     (effectiveRuntimeOf(id, config) !== undefined || catalogEntryOf(id) === undefined)
       ? {}
       : { catalogId: catalogIdOf(id, config) }),
+    ...(config.defaultReasoningEffort && { defaultReasoningEffort: config.defaultReasoningEffort }),
+    ...(config.modelDefaultReasoningEfforts && {
+      reasoningOverrides: Object.entries(config.modelDefaultReasoningEfforts).map(([model, effort]) => ({
+        model,
+        effort,
+      })),
+    }),
     ...(config.delegatedMode && { delegatedMode: config.delegatedMode }),
     ...(config.nativeFileTools?.length && { nativeFileTools: [...config.nativeFileTools] }),
     ...(config.openCodeProjectTools?.length && {
@@ -163,25 +168,38 @@ export function draftFromAgent(id: string, config: AcpAgentConfig): AgentDraft {
     ...(config.nativeFileWorkspaces?.length && { nativeFileWorkspacesText: config.nativeFileWorkspaces.join('\n') }),
     command: config.command,
     argsText: formatArgsText(config.args),
-    envText: formatEnvText(visibleEnv),
+    envText: '',
     loginHint: config.loginHint ?? '',
-    ...(Object.keys(maskedEnv).length === 0 ? {} : { maskedEnv }),
+    ...(keys.length && { savedEnvKeys: keys }),
+    ...(config.savedEnv && { savedEnvRevision: config.savedEnv.revision }),
     // 边界：runtime 绑定不暴露编辑，原样过站（保存时挂回，见 validateAgentDraft）
     ...(config.runtime === undefined ? {} : { runtime: config.runtime }),
   }
 }
 
-/**
- * 移除草稿里一条掩码 env 键（UI 的「移除」按钮）。返回新草稿对象；
- * 移除最后一个键时 `maskedEnv` 字段整体缺席（保持「无掩码 = 字段不在」的
- * 单一形态，validate/序列化两侧都不用特判空对象）。
- */
+/** A different launch needs fresh consent, even if the editor subsequently restores the original fields. */
+export function editAgentDraft(draft: AgentDraft, patch: Partial<AgentDraft>): AgentDraft {
+  const next = { ...draft, ...patch }
+  if (
+    draft.autoRefreshAccount &&
+    (next.id !== draft.id ||
+      next.runtime !== draft.runtime ||
+      next.command !== draft.command ||
+      next.argsText !== draft.argsText ||
+      next.envText !== draft.envText ||
+      next.savedEnvKeys !== draft.savedEnvKeys)
+  )
+    delete next.autoRefreshAccount
+  return next
+}
+
+/** A removed key remains an explicit edit even after the last saved row disappears. */
 export function dropMaskedEnvKey(draft: AgentDraft, key: string): AgentDraft {
-  if (draft.maskedEnv === undefined || !(key in draft.maskedEnv)) return draft
-  const next = { ...draft.maskedEnv }
-  delete next[key]
-  const { maskedEnv: _dropped, ...rest } = draft
-  return Object.keys(next).length === 0 ? rest : { ...rest, maskedEnv: next }
+  if (!draft.savedEnvKeys?.includes(key)) return draft
+  return editAgentDraft(draft, {
+    savedEnvKeys: draft.savedEnvKeys.filter((name) => name !== key),
+    removedEnvKeys: [...(draft.removedEnvKeys ?? []), key],
+  })
 }
 
 /**
@@ -220,10 +238,12 @@ export function parseEnvText(
     const line = (lines[index] as string).trim()
     if (line === '') continue
     const eq = line.indexOf('=')
-    const key = (eq < 0 ? line : line.slice(0, eq)).trim()
-    if (!ACP_ENV_KEY_PATTERN.test(key)) return { ok: false, failure: { line: index + 1, reason: 'key' } }
+    if (eq < 0) return { ok: false, failure: { line: index + 1, reason: 'key' } }
+    const key = line.slice(0, eq).trim()
+    if (!ACP_ENV_KEY_PATTERN.test(key) || key === '__proto__' || key === '__jsExpr')
+      return { ok: false, failure: { line: index + 1, reason: 'key' } }
     if (Object.hasOwn(env, key)) return { ok: false, failure: { line: index + 1, reason: 'duplicate' } }
-    env[key] = eq < 0 ? '' : line.slice(eq + 1)
+    env[key] = line.slice(eq + 1)
   }
   return { ok: true, env }
 }
@@ -245,6 +265,9 @@ export type DraftErrorKey =
   | 'errorCommandFormat'
   | 'errorEnvKey'
   | 'errorEnvDuplicate'
+  | 'errorReasoningEffort'
+  | 'errorReasoningModel'
+  | 'errorDuplicateReasoningModel'
   | 'errorNativeFileWorkspace'
   | 'errorOpenCodeProjectDirectory'
   | 'errorOpenCodeProjectTool'
@@ -259,6 +282,8 @@ export interface DraftError {
 
 /** Per-field validation outcome; `config` is present exactly when nothing failed. */
 export interface DraftValidation {
+  readonly defaultReasoningEffort?: DraftError
+  readonly reasoningOverrides?: DraftError
   readonly openCodeProjectTools?: DraftError
   readonly id?: DraftError
   readonly name?: DraftError
@@ -271,8 +296,8 @@ export interface DraftValidation {
    */
   readonly nativeFileWorkspaces?: DraftError
   readonly runtime?: DraftError
-  /** The parsed, storage-ready config; undefined while any error stands. */
-  readonly config?: AcpAgentConfig
+  /** Only explicitly entered variables are present. Saved entries remain Host-side. */
+  readonly config?: AgentConfig
 }
 
 /**
@@ -297,6 +322,8 @@ export function validateAgentDraft(
   const args = parseArgsText(draft.argsText)
   const loginHint = draft.loginHint.trim()
   const validation: {
+    defaultReasoningEffort?: DraftError
+    reasoningOverrides?: DraftError
     id?: DraftError
     name?: DraftError
     command?: DraftError
@@ -318,6 +345,26 @@ export function validateAgentDraft(
     .filter(Boolean)
   if (!nativeFileWorkspaces.every(isNativeFileWorkspace))
     validation.nativeFileWorkspaces = { key: 'errorNativeFileWorkspace' }
+  const defaultReasoningEffort = draft.defaultReasoningEffort?.trim()
+  if (defaultReasoningEffort && !isReasoningPreferenceId(defaultReasoningEffort))
+    validation.defaultReasoningEffort = { key: 'errorReasoningEffort' }
+  const defaults = new Map<string, string>()
+  for (const [index, row] of (draft.reasoningOverrides ?? []).entries()) {
+    const model = row.model.trim()
+    const effort = row.effort.trim()
+    const key = !isReasoningModelId(model)
+      ? 'errorReasoningModel'
+      : defaults.has(model)
+        ? 'errorDuplicateReasoningModel'
+        : !isReasoningPreferenceId(effort)
+          ? 'errorReasoningEffort'
+          : undefined
+    if (key) {
+      validation.reasoningOverrides = { key, params: { row: index + 1 } }
+      break
+    }
+    defaults.set(model, effort)
+  }
   const projectTools = draft.openCodeProjectTools ?? []
   if (projectTools.length && !supportsOpenCodeProjectTools(id, { ...draft, command, args })) {
     validation.openCodeProjectTools = { key: 'errorOpenCodeProjectLauncher' }
@@ -358,29 +405,37 @@ export function validateAgentDraft(
     validation.command !== undefined ||
     validation.env !== undefined ||
     validation.runtime !== undefined ||
+    validation.defaultReasoningEffort !== undefined ||
+    validation.reasoningOverrides !== undefined ||
     validation.nativeFileWorkspaces !== undefined ||
     validation.openCodeProjectTools !== undefined ||
     !parsedEnv.ok
   ) {
     return validation
   }
+  const launch = {
+    command,
+    args,
+    env: parsedEnv.env,
+    ...(draft.runtime === undefined ? {} : { runtime: draft.runtime }),
+  }
   return {
     ...validation,
     config: {
       name,
-      command,
-      args,
+      ...launch,
+      ...(draft.autoRefreshAccount === true &&
+        (!draft.savedEnvKeys?.length || (editingId && agents[editingId]?.accountPolicy?.refresh)) &&
+        supportsCustomAccountRefresh(id, launch) && { autoRefreshAccount: true }),
       ...(projectTools.length && {
         openCodeProjectTools: projectTools.map(({ directory, tool }) => ({ directory, tool })),
       }),
+      ...(defaultReasoningEffort && { defaultReasoningEffort }),
+      ...(defaults.size && { modelDefaultReasoningEfforts: Object.fromEntries(defaults) }),
       ...(draft.delegatedMode?.trim() && { delegatedMode: draft.delegatedMode.trim() }),
       ...(draft.nativeFileTools?.length && { nativeFileTools: [...draft.nativeFileTools] }),
       ...(nativeFileWorkspaces.length && { nativeFileWorkspaces: [...new Set(nativeFileWorkspaces)] }),
-      // 掩码键原样合回（用户同名重填的显式行优先 = 轮换值）
-      env: { ...draft.maskedEnv, ...parsedEnv.env },
       ...(loginHint === '' ? {} : { loginHint }),
-      // 边界：存量 agent 的 runtime 绑定原样挂回（编辑器不暴露，保存不得静默解除）
-      ...(draft.runtime === undefined ? {} : { runtime: draft.runtime }),
       ...(draft.catalogId === undefined ? {} : { catalogId: draft.catalogId }),
     },
   }
@@ -401,6 +456,39 @@ export interface AcpScopeSnapshot {
   value: AcpSettings | undefined
   revision: number | undefined
   writable: boolean
+}
+
+/** The typed form omits secret paths. Join only its own revision of the native
+ * describe mirror, never a previous or another namespace's list of keys. */
+export function withSavedEnvironment(
+  snapshot: AcpScopeSnapshot,
+  view: Pick<SettingsNamespaceView, 'ns' | 'revision' | 'secrets'> | undefined,
+): AcpScopeSnapshot {
+  if (snapshot.status !== 'ready' || !snapshot.value) return snapshot
+  const invalid: AcpScopeSnapshot = { ...snapshot, status: 'loading', writable: false, value: undefined }
+  if (view?.ns !== ACP_SETTINGS_NS || view.revision !== snapshot.revision) return invalid
+  const keys = new Map<string, string[]>()
+  for (const { path, set } of view.secrets) {
+    const [section, id, field, key] = path
+    if (!set || section !== 'agents' || field !== 'env' || id === undefined || key === undefined || path.length !== 4)
+      continue
+    const names = keys.get(id) ?? []
+    names.push(key)
+    keys.set(id, names)
+  }
+  const agents = { ...snapshot.value.agents }
+  for (const [id, config] of Object.entries(agents)) {
+    const names = keys.get(id)
+    const policies = snapshot.value.accountPolicies
+    const metadata = policies && Object.hasOwn(policies, id) ? policies[id] : undefined
+    if (Object.keys(config.env).length || !!names !== !!metadata) return invalid
+    if (names && metadata) {
+      const { envRevision, ...accountPolicy } = metadata
+      if (!envRevision) return invalid
+      agents[id] = { ...config, accountPolicy, savedEnv: { keys: names, revision: envRevision } }
+    }
+  }
+  return { ...snapshot, value: { ...snapshot.value, agents } }
 }
 
 /** The panel's view of its settings scope. */
@@ -509,7 +597,9 @@ export type AcpProbePhase = 'initialize' | 'session'
 
 /** One provider row of the dshAcp Remote `health` view (src/contract/remote.ts). */
 export interface AcpProviderHealth {
+  reasoningGroups?: readonly AcpReasoningGroup[]
   reviewIdentity?: string
+  reviewModels?: readonly { id: string; name: string }[]
   openCodeReviewModels?: readonly { id: string; name: string }[]
   devinReviewModels?: readonly { id: string; name: string }[]
   id: string
@@ -562,6 +652,8 @@ export function decodeHostVersionMismatch(body: unknown): { required: string; ru
 
 export function decodeHealthResponse(body: unknown): readonly AcpProviderHealth[] | undefined {
   if (!isPlainObject(body)) return undefined
+  const catalogs = body['nativeReviewCatalogs']
+  if (catalogs !== undefined && (!Array.isArray(catalogs) || !catalogs.every(isNativeReviewCatalog))) return undefined
   const providers = body['providers']
   if (!Array.isArray(providers)) return undefined
   const rows: AcpProviderHealth[] = []
@@ -598,9 +690,23 @@ function decodeHealthRow(raw: unknown): AcpProviderHealth | undefined {
     choices === undefined ||
     (Array.isArray(choices) &&
       choices.every((choice) => isPlainObject(choice) && valid(choice['id']) && typeof choice['name'] === 'string'))
+  const groups = raw['reasoningGroups']
+  const validGroups = (value: unknown): value is AcpReasoningGroup[] =>
+    Array.isArray(value) &&
+    value.every(
+      (group) =>
+        isPlainObject(group) &&
+        Array.isArray(group.models) &&
+        Array.isArray(group.efforts) &&
+        validChoices(group.models, isReasoningModelId) &&
+        validChoices(group.efforts, isReasoningPreferenceId),
+    )
+  if (groups !== undefined && (probeRow.status !== 'ok' || !validGroups(groups))) return undefined
   const reviewIdentity = raw['reviewIdentity']
   if (reviewIdentity !== undefined && (typeof reviewIdentity !== 'string' || !/^[a-f0-9]{16}$/.test(reviewIdentity)))
     return undefined
+  const reviewModels = raw['reviewModels']
+  if (!validChoices(reviewModels, isReviewModelId)) return undefined
   const choices = raw['devinReviewModels']
   const openCodeChoices = raw['openCodeReviewModels']
   if (!validChoices(choices, isDevinReviewModel) || !validChoices(openCodeChoices, isOpenCodeReviewModel))
@@ -616,7 +722,9 @@ function decodeHealthRow(raw: unknown): AcpProviderHealth | undefined {
     state: state as AcpAgentConfigState,
     ...(checking && { checking }),
     probe: probeRow,
+    ...(groups && { reasoningGroups: groups }),
     ...(reviewIdentity && { reviewIdentity }),
+    ...(reviewModels && { reviewModels }),
     ...(choices === undefined ? {} : { devinReviewModels: choices }),
     ...(openCodeChoices === undefined ? {} : { openCodeReviewModels: openCodeChoices }),
     ...(unavailableReason === undefined ? {} : { unavailableReason }),

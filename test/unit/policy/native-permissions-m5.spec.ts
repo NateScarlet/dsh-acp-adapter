@@ -56,6 +56,100 @@ function bridge(
 }
 
 describe('native ACP permission bridge', () => {
+  it.each([
+    ['read', 'file_path', 'a.txt', 'path', 'Read file'],
+    ['glob', 'pattern', '*.json', 'query', 'Find files'],
+    ['grep', 'pattern', 'invoice', 'regex', 'Search contents'],
+  ] as const)(
+    'shows only unambiguous verified %s targets from an other-kind request',
+    async (name, field, value, alias, label) => {
+      const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async ({ questions: [question] }) => ({
+        answers: [{ id: question!.id, selected: ['Reject'] }],
+      }))
+      const request = params([
+        option('once', 'Allow', 'allow_once'),
+        option('standing', 'Always', 'allow_always'),
+        option('no', 'Reject', 'reject_once'),
+      ])
+      const show = async (verified: boolean, extra: Record<string, unknown> = {}) => {
+        const handler = createAcpNativePermissionHandler({
+          userQuestions: { ask },
+          getAgent: () => livePermissionAgent,
+          ...(verified && { verifiedToolName: name }),
+        })
+        const toolCall = {
+          toolCallId: 'lookup',
+          title: name,
+          name,
+          kind: 'other' as const,
+          rawInput: { [field]: value, extraScope: 'must remain visible', ...extra },
+        }
+        await expect(handler({ ...request, toolCall })).resolves.toEqual({
+          outcome: { outcome: 'selected', optionId: 'no' },
+        })
+        return ask.mock.calls.at(-1)![0].questions[0]!.question
+      }
+      const clean = await show(true)
+      expect(clean).toContain(label + ': ' + value)
+      expect(clean).toContain('must remain visible')
+      expect(await show(false)).not.toContain(label + ': ')
+      for (const conflict of [{ [alias]: 'conflicting-value' }, { command: 'conflicting-value' }]) {
+        const raw = await show(true, conflict)
+        expect(raw).not.toContain(label + ': ')
+        expect(raw).toContain(value)
+        expect(raw).toContain('conflicting-value')
+        expect(raw).toContain('must remain visible')
+      }
+    },
+  )
+
+  it.each([
+    ['read', 'file_path', '订单 甲.json', 'Read file'],
+    ['glob', 'pattern', '**/*.test.mjs', 'Find files'],
+    ['grep', 'pattern', 'refund.*', 'Search contents'],
+    ['bash', 'command', 'node --test summary.test.mjs', 'Command'],
+  ])(
+    'shows verified %s targets without interpreting an unverified wrapper or changing its authority',
+    async (tool, key, value, label) => {
+      const options = [
+        option('persistent', 'Always Allow', 'allow_always'),
+        option('once', 'Allow', 'allow_once'),
+        option('no', 'Reject', 'reject_once'),
+      ]
+      const rawInput = {
+        server: 'dshteam_0867544f17003968',
+        tool,
+        arguments: { [key]: value, extraScope: 'remain visible' },
+      }
+      const request = {
+        ...params(options),
+        toolCall: { ...params(options).toolCall, title: tool, name: tool, rawInput, _meta: { is_mcp_tool_call: true } },
+      }
+      const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async ({ questions: [q] }) => ({
+        answers: [{ id: q!.id, selected: [q!.options![1]!.label] }],
+      }))
+      const handler = createAcpNativePermissionHandler({
+        userQuestions: { ask },
+        getAgent: () => livePermissionAgent,
+        verifiedToolName: tool,
+      })
+      await expect(handler(request)).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } })
+      const question = ask.mock.calls[0]![0].questions[0]!
+      expect(question.question).toContain(label + ': ' + value)
+      expect(question.question).not.toContain('Command details')
+      expect(question.question).toContain('remain visible')
+      expect(question.detail).toContain(rawInput.server)
+      expect(question.acpScopes).toEqual(['allow_always', 'allow_once', 'reject_once'])
+      expect(request.options[0]?.optionId).toBe('persistent')
+      const untrusted = bridge('Reject')
+      await untrusted.handler(request)
+      expect(untrusted.ask.mock.calls[0]![0].questions[0].question).toContain('Command details')
+      await handler({ ...request, toolCall: { ...request.toolCall, rawInput: { ...rawInput, otherScope: true } } })
+      expect(ask.mock.calls[1]![0].questions[0]!.question).toContain('otherScope')
+      expect(ask.mock.calls[1]![0].questions[0]!.question).toContain('Command details')
+    },
+  )
+
   it('withdraws an ordinary native approval when the requesting Agent retires during the decision write', async () => {
     const writing = Promise.withResolvers<void>()
     const durable = Promise.withResolvers<void>()
@@ -109,6 +203,46 @@ describe('native ACP permission bridge', () => {
       )
     },
   )
+
+  it('distinguishes verified DSH search from handoff access without trusting an Agent tool name', async () => {
+    const approval = { request: vi.fn<AcpNativeApprovalService['request']>(async () => 'rejected') }
+    const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async () => ({ answers: [] }))
+    const options = [option('a', 'Allow', 'allow_once'), option('r', 'Reject', 'reject_once')]
+    const deps = { approval, userQuestions: { ask }, getAgent: () => livePermissionAgent }
+    const toolCall = { toolCallId: 'lookup', name: 'session_search', rawInput: { query: 'timeline' } }
+    await createAcpNativePermissionHandler(deps)({ ...params(options), toolCall })
+    expect(approval.request.mock.lastCall![0].reason).not.toContain('handoff')
+    await createAcpNativePermissionHandler({ ...deps, verifiedToolName: toolCall.name })({
+      ...params(options),
+      toolCall,
+    })
+    const result = approval.request.mock.lastCall![0]
+    expect(result.displayReason?.en).toContain('same directory')
+    expect(result.displayReason?.zh).toContain('交接历史')
+    expect(result.reason).toContain('Search for "timeline"')
+    expect(result.toolArgs).toEqual(toolCall.rawInput)
+    const extended = { ...toolCall, rawInput: { query: 'timeline', limit: 2, include: ['tools'] } }
+    await createAcpNativePermissionHandler({ ...deps, verifiedToolName: 'session_search' })({
+      ...params([
+        option('a', 'Allow just this lookup', 'allow_once'),
+        option('r', 'Reject this operation', 'reject_once'),
+      ]),
+      toolCall: extended,
+    })
+    const extra = approval.request.mock.lastCall![0]
+    expect(extra.reason).toContain('Allow just this lookup')
+    expect(extra.reason).toContain('"limit": 2')
+    expect(extra.reason).toContain('"tools"')
+
+    await createAcpNativePermissionHandler({ ...deps, verifiedToolName: 'read_handoff_history', locale: 'zh' })({
+      ...params([...options, option('all', 'Always allow', 'allow_always')]),
+      toolCall: { ...toolCall, name: 'read_handoff_history' },
+    })
+    const question = ask.mock.lastCall![0].questions[0]!.question
+    expect(question).toContain('交接前')
+    expect(question).not.toContain('会话搜索')
+    expect(question).toContain('timeline')
+  })
 
   it('shows sidebar access only for verified DSH terminal requests and preserves all approval facts', async () => {
     const approval = { request: vi.fn<AcpNativeApprovalService['request']>(async () => 'rejected') }
@@ -943,3 +1077,70 @@ it.each([
   expect(approvalRequest).toHaveBeenCalledTimes(rejectKind === 'reject_once' ? 1 : 0)
   expect(records.at(-1)?.data).not.toMatchObject({ selectedOptionKind: 'reject_always' })
 })
+
+it.each(['devin', 'opencode', 'claude', 'codebuddy', 'codex', 'antigravity'])(
+  'keeps a withheld %s grant out of manual choices when no single allow option is safe',
+  async (permissionProfile) => {
+    const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async ({ questions }) => ({
+      answers: [{ id: questions[0]!.id, selected: [questions[0]!.options!.at(-1)!.label] }],
+    }))
+    const evaluate = vi.fn<NonNullable<AcpNativeApprovalService['evaluateExternal']>>(async () => ({
+      decision: 'allow-once',
+      reason: 'Allowed by policy rule',
+    }))
+    const request = vi.fn<AcpNativeApprovalService['request']>(async () => 'allowed-once')
+    const handler = createAcpNativePermissionHandler({
+      permissionProfile,
+      verifiedToolName: 'pwsh',
+      approval: { evaluateExternal: evaluate, evaluateBinary: evaluate, request },
+      permissionQuestions: { ask },
+      getAgent: () => livePermissionAgent,
+      locale: 'en',
+    })
+    const choices = [
+      [option('a', 'Allow here', 'allow_once'), option('b', 'Allow there', 'allow_once')],
+      [option('always', 'Always allow', 'allow_always')],
+    ]
+    if (permissionProfile === 'devin') choices.push([option('plan_bypass', 'Switch mode', 'allow_once')])
+    for (const options of choices) {
+      const answer = await handler(params([...options, option('r', 'Deny', 'reject_once')]))
+      expect(answer.outcome).toEqual({ outcome: 'selected', optionId: 'r' })
+      expect(ask.mock.calls.at(-1)![0].questions[0]!.question).not.toContain('Allowed by policy rule')
+    }
+    expect(evaluate).toHaveBeenCalledTimes(choices.length)
+    expect(request).not.toHaveBeenCalled()
+  },
+)
+
+it.each([true, 'review-unavailable', 'review-model-unavailable'] as const)(
+  'withholds external allow-once without stamping its rationale when humanReviewOnly is %s',
+  async (humanReviewOnly) => {
+    const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async ({ questions }) => ({
+      answers: [{ id: questions[0]!.id, selected: [questions[0]!.options![1]!.label] }],
+    }))
+    const request = vi.fn<AcpNativeApprovalService['request']>(async () => 'allowed-once')
+    const handler = createAcpNativePermissionHandler({
+      permissionProfile: 'antigravity',
+      nativeQuestionProfile: 'antigravity',
+      humanReviewOnly,
+      approval: {
+        evaluateBinary: async () => ({ decision: 'allow-once', reason: 'Allowed by policy rule' }),
+        request,
+      },
+      permissionQuestions: { ask },
+      getAgent: () => livePermissionAgent,
+      locale: 'en',
+    })
+    await expect(
+      handler(params([option('a', 'Allow', 'allow_once'), option('r', 'Deny', 'reject_once')])),
+    ).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'r' } })
+    expect(request).not.toHaveBeenCalled()
+    expect(ask).toHaveBeenCalledOnce()
+    const questionText = ask.mock.calls[0]?.[0].questions[0]?.question ?? ''
+    expect(questionText).not.toContain('Allowed by policy rule')
+    expect(questionText).not.toContain('Approval rule:')
+    if (humanReviewOnly === 'review-unavailable') expect(questionText).toContain('AI review could not assess')
+    if (humanReviewOnly === 'review-model-unavailable')
+      expect(questionText).toContain('review model could not be confirmed')
+  },
+)

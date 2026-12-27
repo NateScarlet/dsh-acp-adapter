@@ -12,6 +12,7 @@ import type { AcpAgentConfig } from '../../../src/contract/agent-config.ts'
 import { AccountUsageService } from '../../../src/remote/account/service.ts'
 
 beforeEach(() => {
+  vi.stubEnv('PATH', tmpdir())
   for (const key of ['DEFAULT_AUTH_REQUEST', 'MODEL_PROVIDER', 'CODEX_CONFIG']) vi.stubEnv(key, undefined)
 })
 afterEach(() => {
@@ -27,6 +28,7 @@ async function account() {
   await writeFile(login, 'fixture-empty-auth')
   const state = {
     generation: 'first',
+    codexHome: home as string | undefined,
     store: 'file',
     account: { type: 'chatgpt', planType: 'enterprise', email: 'private@example.test' } as object | null,
     usage: {
@@ -51,7 +53,7 @@ async function account() {
             ? state.usage
             : method === 'config/read'
               ? { config: { cli_auth_credentials_store: state.store, private: 'private-config' } }
-              : {}
+              : { codexHome: state.codexHome }
       stdout.write(JSON.stringify({ id, result }) + '\n')
     })
     return {
@@ -69,7 +71,7 @@ async function account() {
     ['personal', profile],
   ])
   const service = new AccountUsageService(
-    { ok: true, seam: { spawn, localExecution: true, resolveExecutable: vi.fn() } },
+    { ok: true, seam: { spawn, localExecution: true, resolveExecutable: async (name) => join(tmpdir(), name) } },
     () => profiles,
     process.platform,
     () => ({ 'acp-work': state.generation }),
@@ -94,6 +96,143 @@ async function account() {
 }
 
 const absent = { status: 'available', checkedAt: null, provider: 'codex', plan: null, credits: null, windows: [] }
+
+const manualMetadata = { ...absent, manualCheckId: expect.any(String) }
+
+it('uses the configured Codex launcher for automatic checks and invalidates previews on replacement', async () => {
+  const f = await account()
+  const command = process.platform === 'win32' ? 'team-agent.exe' : 'team-agent'
+  f.profiles.set('work', { ...f.profile, runtime: 'codex', command, autoRefreshAccount: true })
+  const result = await f.automatic()
+  expect(result).toMatchObject({ status: 'ready', provider: 'codex', plan: 'enterprise' })
+  expect(result.manualCheckId).toBeUndefined()
+  expect(f.spawn.mock.calls).toMatchObject([[{ argv: [join(tmpdir(), command), 'cli', 'app-server'] }]])
+  expect(await f.peek()).toEqual(result)
+  expect(await f.automatic()).toEqual(result)
+  expect(f.spawn).toHaveBeenCalledOnce()
+  f.profiles.set('work', f.profile)
+  expect(await f.peek()).toEqual(absent)
+})
+
+it('refuses both automatic and explicit checks when an absolute wrapper can resolve a different CLI in the temporary directory', async () => {
+  const f = await account()
+  const command = join(tmpdir(), process.platform === 'win32' ? 'team.exe' : 'team')
+  f.profiles.set('work', { ...f.profile, runtime: 'codex', command, autoRefreshAccount: true })
+  vi.stubEnv('PATH', '.')
+  expect(await f.automatic()).toMatchObject({ status: 'unsupported' })
+  expect(await f.refresh()).toMatchObject({ status: 'unsupported' })
+  expect(f.spawn).not.toHaveBeenCalled()
+})
+
+it('requires opt-in for automatic wrapper launches and discards values as soon as it is revoked', async () => {
+  const f = await account()
+  const custom = { ...f.profile, runtime: 'codex' as const, command: 'team-agent' }
+  f.profiles.set('work', custom)
+  expect(await f.automatic()).toEqual(absent)
+  expect(f.spawn).not.toHaveBeenCalled()
+  expect(await f.refresh()).toMatchObject({ plan: 'enterprise' })
+  expect(await f.peek()).toEqual(absent)
+  f.profiles.set('work', { ...custom, autoRefreshAccount: true })
+  expect(await f.automatic()).toMatchObject({ plan: 'enterprise' })
+  expect((await f.peek()).windows).toHaveLength(2)
+  f.profiles.set('work', custom)
+  expect(await f.peek()).toEqual(absent)
+  expect(await f.automatic()).toEqual(absent)
+  expect(f.spawn).toHaveBeenCalledTimes(2)
+})
+
+it.each([true, false])(
+  'supersedes a slow wrapper read after a switch inside the launcher (auto %s)',
+  async (autoRefreshAccount) => {
+    const f = await account()
+    f.profiles.set('work', { ...f.profile, runtime: 'codex', command: 'team-agent', autoRefreshAccount })
+    const hold = f.suspend()
+    const previous = f.refresh()
+    await hold.started
+    try {
+      f.state.account = { type: 'apiKey' }
+      expect(await f.refresh()).toMatchObject({ reason: 'codex-api-key', plan: null, windows: [] })
+      expect(f.spawn).toHaveBeenCalledTimes(2)
+    } finally {
+      hold.resume()
+    }
+    expect(await previous).toEqual({ ...absent, status: 'unavailable' })
+    expect((await f.peek()).windows).toEqual([])
+  },
+)
+
+it('discards an in-flight automatic result after the user withdraws launcher consent', async () => {
+  const f = await account()
+  const custom = { ...f.profile, runtime: 'codex' as const, command: 'team-agent' }
+  f.profiles.set('work', { ...custom, autoRefreshAccount: true })
+  const hold = f.suspend()
+  const pending = f.automatic()
+  await hold.started
+  f.profiles.set('work', custom)
+  hold.resume()
+  expect(await pending).toMatchObject({ status: 'unsupported', windows: [] })
+  expect(await f.peek()).toEqual(absent)
+  expect(await f.automatic()).toEqual(absent)
+  expect(f.spawn).toHaveBeenCalledOnce()
+})
+
+it.each(['other', 'missing'])('keeps a launcher with a %s Codex home manual and private', async (mode) => {
+  const f = await account()
+  f.profiles.set('work', { ...f.profile, runtime: 'codex', command: 'team-agent', autoRefreshAccount: true })
+  f.state.codexHome = mode === 'other' ? join(tmpdir(), 'another-home') : undefined
+  expect(await f.automatic()).toEqual(absent)
+  expect(f.methods).toEqual(['initialize', 'initialized'])
+  expect(await f.refresh()).toMatchObject({ plan: 'enterprise', manualCheckId: expect.any(String) })
+  expect(await f.peek()).toEqual(manualMetadata)
+})
+
+it('discards a late launcher response after a profile switch', async () => {
+  const f = await account()
+  f.profiles.set('work', { ...f.profile, runtime: 'codex', command: 'team-agent' })
+  const hold = f.suspend()
+  const previous = f.refresh()
+  await hold.started
+  f.profiles.set('work', f.profile)
+  hold.resume()
+  expect(await previous).toMatchObject({ status: 'unsupported' })
+  expect(await f.peek()).toEqual(absent)
+})
+
+it('keeps a keyring check private when a sibling composer reaches its five-minute tick', async () => {
+  const f = await account()
+  f.state.store = 'keyring'
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const first = await f.refresh()
+  clock.mockReturnValue(now + ACCOUNT_AUTO_REFRESH_MS)
+  expect(await f.automatic()).toEqual(absent)
+  expect(await f.peek()).toEqual({ ...absent, manualCheckId: first.manualCheckId })
+  expect(f.spawn).toHaveBeenCalledOnce()
+  clock.mockReturnValue(now + ACCOUNT_PREVIEW_TTL_MS)
+  expect(await f.automatic()).toEqual(absent)
+  expect(await f.peek()).toEqual(absent)
+  expect(f.spawn).toHaveBeenCalledTimes(2)
+})
+
+it('invalidates manual checks on another lookup, sign-in changes, profile replacement and expiry', async () => {
+  const f = await account()
+  f.state.store = 'keyring'
+  const first = await f.refresh()
+  expect(first.manualCheckId).toEqual(expect.any(String))
+  expect(await f.peek()).toEqual({ ...absent, manualCheckId: first.manualCheckId })
+  const second = await f.refresh()
+  expect(second.manualCheckId).not.toBe(first.manualCheckId)
+  expect(await f.peek()).toEqual({ ...absent, manualCheckId: second.manualCheckId })
+  await writeFile(f.config, 'new-source')
+  expect(await f.peek()).toEqual(absent)
+  await f.refresh()
+  f.state.generation = 'different'
+  expect(await f.peek()).toEqual(absent)
+  const view = await f.refresh()
+  vi.spyOn(Date, 'now').mockReturnValue(accountPreviewExpiresAt(view))
+  expect(await f.peek()).toEqual(absent)
+  expect(f.spawn).toHaveBeenCalledTimes(4)
+})
 
 it('previews a verified account without waiting for a refresh or starting another CLI', async () => {
   const f = await account()
@@ -153,7 +292,7 @@ it.each(['keyring', 'auto', 'ephemeral', 'unrecognized'])(
     const f = await account()
     f.state.store = store
     expect((await f.refresh()).windows).toHaveLength(2)
-    expect(await f.peek()).toEqual(absent)
+    expect(await f.peek()).toEqual(manualMetadata)
   },
 )
 
@@ -205,7 +344,7 @@ it.each(['signed-out', 'api-key', 'missing', 'failed'])(
     if (change === 'missing') f.state.usage = { rateLimits: {} }
     if (change === 'failed') f.state.usage = null
     expect((await f.refresh()).windows).toEqual([])
-    expect(await f.peek()).toEqual(absent)
+    expect(await f.peek()).toEqual(change === 'missing' || change === 'failed' ? manualMetadata : absent)
   },
 )
 
@@ -214,7 +353,7 @@ it('does not reuse files for an explicitly injected credential', async () => {
   f.profiles.set('work', { ...f.profile, env: { ...f.profile.env, OPENAI_API_KEY: 'fixture' } })
   await f.refresh()
   expect(f.methods).not.toContain('config/read')
-  expect(await f.peek()).toEqual(absent)
+  expect(await f.peek()).toEqual(manualMetadata)
 })
 
 it('keeps a valid weekly and personal limit when a freshly read short period has already reset', async () => {
@@ -237,7 +376,7 @@ it('keeps a valid weekly and personal limit when a freshly read short period has
       { scope: 'seat', remainingPercent: 0 },
     ],
   })
-  expect(await f.peek()).toEqual(absent)
+  expect(await f.peek()).toEqual(manualMetadata)
 })
 
 it('shares a cold automatic lookup, verifies the store first and lets a click bypass the five-minute cache', async () => {

@@ -4,21 +4,29 @@ import {
   IconChevronDownOutlineMedium,
   IconChevronUpOutlineMedium,
   IconRightUpOutlineMedium,
+  StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { accountUsageLinks, AcpAccountProvider, AcpAccountUsageView } from '../../contract/account-usage.ts'
+import {
+  supportsAccountPreview,
+  type accountUsageLinks,
+  type AcpAccountProvider,
+  type AcpAccountUsageView,
+} from '../../contract/account-usage.ts'
 import type { AcpSectionWire, AcpTranslate } from './agent-settings-types.ts'
 import { useAccountQuery, type AccountQuery } from './use-account-query.ts'
+import type { AccountTarget } from './account-query.ts'
 import styles from './AccountPlanControl.module.css'
 import css from './AcpSection.module.css'
 
 type UsageWindow = AcpAccountUsageView['windows'][number]
 
-function localTime(epoch: number, locale: string): string {
+function localTime(epoch: number, locale: string, showZone = false): string {
   return new Intl.DateTimeFormat(locale, {
     month: 'numeric',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    ...(showZone && { timeZoneName: 'shortOffset' }),
   }).format(epoch)
 }
 
@@ -84,13 +92,34 @@ export function accountUsageSummary(view: AcpAccountUsageView, t: AcpTranslate, 
       label: quotaLabel(window, view.provider, t),
       value: window.remainingPercent,
       remaining: t('accountRemaining', { amount: quotaAmount(window, locale) }),
-      reset: window.resetsAt === null ? null : t('accountResets', { time: localTime(window.resetsAt, locale) }),
+      reset: window.resetsAt === null ? null : t('accountResets', { time: localTime(window.resetsAt, locale, true) }),
     })),
   }
 }
 
-/** Choose a reported primary period, never an unrelated named add-on.
- * A model family must be identifiable before selecting an Antigravity bucket. */
+/** Include only the selected model's scope and the provider's general limits. */
+function applicableWindows(view: AcpAccountUsageView, model = ''): UsageWindow[] {
+  if (view.provider === 'antigravity') {
+    const family = /^(?:[^/]+\/)?gemini[-.]/i.test(model)
+      ? 'gemini'
+      : /^(?:[^/]+\/)?(?:claude|gpt|llama)[-.]/i.test(model)
+        ? '3p'
+        : null
+    if (!family) return []
+    // The interactive CLI reports just the bucket ID. Use the same periods as the detail labels.
+    return view.windows
+      .filter((item) => item.key === family + '-5h' || item.key === family + '-weekly')
+      .map((item) => ({ ...item, minutes: item.minutes ?? (item.key.endsWith('-5h') ? 300 : 10080) }))
+  }
+  // Claude aliases such as "opusplan" may switch families during a turn.
+  const family = /^(?:claude-(?:\d+[.-])*)?(opus|sonnet)(?:[.-]\d+)*(?:\[1m\])?$/i.exec(model)?.[1]?.toLowerCase()
+  return view.windows.filter((item) => {
+    if (view.provider === 'claude' && family && item.key.startsWith('secondary:'))
+      return item.bucketName?.toLowerCase() === family
+    return (item.scope === 'seat' && !item.key.includes(':')) || ['primary', 'secondary', 'monthly'].includes(item.key)
+  })
+}
+
 export function accountIndicator(
   view: AcpAccountUsageView | undefined,
   model: string | undefined,
@@ -98,46 +127,39 @@ export function accountIndicator(
   locale: string,
 ) {
   if (!view || (view.status !== 'ready' && view.status !== 'partial')) return
-  const family = /^(?:[^/]+\/)?gemini[-.]/i.test(model ?? '')
-    ? 'gemini'
-    : /^(?:[^/]+\/)?(?:claude|gpt|llama)[-.]/i.test(model ?? '')
-      ? '3p'
-      : null
-  const eligible = view.windows.filter((item) => {
-    if (view.provider === 'antigravity')
-      return family && (item.key === family + '-5h' || item.key === family + '-weekly')
-    return (item.scope === 'seat' && !item.key.includes(':')) || ['primary', 'secondary', 'monthly'].includes(item.key)
-  })
-  // A depleted personal seat takes precedence over a positive account allowance.
-  const exhaustedSeat = eligible.find((item) => item.scope === 'seat' && item.remainingPercent === 0)
-  const shortest =
-    exhaustedSeat ??
+  const eligible = applicableWindows(view, model)
+  // A short window with capacity must not hide an exhausted weekly allowance.
+  const exhausted = eligible.filter((item) =>
+    item.remainingPercent === null ? item.remainingCount === 0 : item.remainingPercent === 0,
+  )
+  const selected =
+    exhausted.find((item) => item.scope === 'seat') ??
+    exhausted.sort((a, b) => (b.resetsAt ?? 0) - (a.resetsAt ?? 0))[0] ??
     eligible.sort(
       (a, b) =>
         (a.minutes ?? Infinity) - (b.minutes ?? Infinity) || (a.resetsAt ?? Infinity) - (b.resetsAt ?? Infinity),
     )[0]
-  if (!shortest) return
-  const item = accountUsageSummary({ ...view, windows: [shortest] }, t, locale).windows[0]!
-  const minutes = shortest.minutes
+  if (!selected) return
+  const item = accountUsageSummary({ ...view, windows: [selected] }, t, locale).windows[0]!
+  const minutes = selected.minutes
   const period =
-    shortest.scope === 'seat'
+    selected.scope === 'seat'
       ? t('accountSeatShort')
       : minutes && minutes < 1440
         ? minutes % 60 === 0
           ? t('accountShortHours', { hours: minutes / 60 })
           : t('accountShortMinutes', { minutes })
-        : periodLabel(shortest, true, t)
-  const amount = quotaAmount(shortest, locale)
+        : periodLabel(selected, selected.key === 'primary', t)
+  const amount = quotaAmount(selected, locale)
   const details = [
     item.label,
     item.remaining,
     item.reset,
     view.checkedAt && t('accountAsOf', { time: localTime(view.checkedAt, locale) }),
-    view.stale && t('accountStale'),
   ]
     .filter(Boolean)
     .join(' · ')
-  return { amount, period: shortest.key === 'monthly' ? t('accountMonthly') : period, value: item.value, details }
+  return { amount, period: selected.key === 'monthly' ? t('accountMonthly') : period, value: item.value, details }
 }
 
 /** Both entry points label what can be checked before any local process runs. */
@@ -193,6 +215,18 @@ export function accountNotice(view: AcpAccountUsageView, t: AcpTranslate): strin
   return null
 }
 
+/** Keep the compact trigger and both detail views on the same refresh state. */
+export function accountQueryNotice({ phase, view }: Pick<AccountQuery, 'phase' | 'view'>, t: AcpTranslate) {
+  if (phase === 'reading') {
+    const previous = view && (view.windows.length || view.plan !== null || view.credits !== null)
+    return t(previous ? 'accountUpdating' : 'accountReading')
+  }
+  if (phase === 'expired') return t('accountExpired')
+  if (phase === 'unverified') return t('accountUnverified')
+  if (phase === 'idle' || view?.status === 'available') return null
+  return view ? accountNotice(view, t) : t('accountUnavailable')
+}
+
 function hasDevinQuota(view: AcpAccountUsageView | null) {
   return view?.provider === 'devin' && (view.windows.length > 0 || view.credits !== null)
 }
@@ -213,10 +247,9 @@ function accountWebsite(view: AcpAccountUsageView | null, t: AcpTranslate) {
   return null
 }
 
-function refreshLabel(view: AcpAccountUsageView | null, expanded: boolean, t: AcpTranslate) {
+function refreshLabel(view: AcpAccountUsageView | null, t: AcpTranslate) {
   if (view?.status === 'unsupported') return null
   if (view?.status !== 'ready') return t('accountRetry')
-  if (expanded) return null
   return t('accountRefresh')
 }
 
@@ -229,7 +262,7 @@ const guideLabels = {
 } as const
 
 interface AccountUsageProps {
-  id: string
+  launcher: AccountTarget
   provider: AcpAccountProvider | undefined
   read?: AcpSectionWire['accountUsage'] | undefined
   links?: ReturnType<typeof accountUsageLinks>
@@ -239,28 +272,43 @@ interface AccountUsageProps {
 
 function AccountDetails({
   query,
-  expanded = false,
+  launcher,
   locale = 'en',
   focusDetails,
   t,
-}: Pick<AccountUsageProps, 'locale' | 't'> & { query: AccountQuery; expanded?: boolean; focusDetails(): void }) {
+}: Pick<AccountUsageProps, 'locale' | 't' | 'launcher'> & {
+  query: AccountQuery
+  focusDetails(): void
+}) {
   const { view = null, phase } = query
+  const request = () => {
+    // The query replaces this button. Keep keyboard focus inside the open surface.
+    focusDetails()
+    query.refresh()
+  }
+  if (launcher.prompt && phase === 'idle')
+    return h(
+      'div',
+      { className: styles.prompt },
+      h('span', null, t('accountLauncher', { command: launcher.prompt })),
+      h(Button, { variant: 'outline', size: 'sm', onClick: request }, t('accountQuery')),
+    )
   const updating = phase === 'reading'
   const usage = view ? accountUsageSummary(view, t, locale) : null
-  const notice = updating
-    ? t(view ? 'accountUpdating' : 'accountReading')
-    : phase === 'expired'
-      ? t('accountExpired')
-      : phase === 'unverified'
-        ? t('accountUnverified')
-        : view
-          ? accountNotice(view, t)
-          : t('accountUnavailable')
-  const refresh = updating ? null : refreshLabel(view, expanded, t)
+  const notice = accountQueryNotice(query, t)
+  const manual = launcher.manual || !!view?.manualCheckId || !supportsAccountPreview(view?.provider ?? undefined)
+  const refresh = updating ? null : refreshLabel(view, t)
   const checkedAt = view?.checkedAt
   return h(
     Fragment,
     null,
+    notice &&
+      h(
+        'span',
+        { role: 'status', className: styles.notice, 'data-updating': updating || undefined },
+        updating && h(StateDot, { state: 'ongoing', size: 12 }),
+        notice,
+      ),
     usage && (usage.plan || usage.credits)
       ? h(
           'dl',
@@ -300,7 +348,6 @@ function AccountDetails({
           ? h('span', { className: css.hint }, t('accountSharedHint'))
           : null
       : null,
-    notice && h('span', { role: 'status', className: styles.notice, 'data-updating': updating || undefined }, notice),
     accountWebsite(view, t),
     (checkedAt != null || refresh) &&
       h(
@@ -326,28 +373,19 @@ function AccountDetails({
               }),
             ),
           ),
-        refresh &&
-          h(
-            Button,
-            {
-              variant: 'ghost',
-              size: 'sm',
-              onClick: () => {
-                // The query replaces this button. Keep keyboard focus inside the open surface.
-                focusDetails()
-                query.refresh()
-              },
-            },
-            refresh,
-          ),
+        view && manual && (view.status === 'ready' || view.status === 'partial')
+          ? h('span', { className: css.hint }, t('accountManual'))
+          : null,
+        refresh && h(Button, { variant: 'ghost', size: 'sm', onClick: request }, refresh),
       ),
   )
 }
 
 export function AccountUsageRow(props: AccountUsageProps) {
-  const { id, provider, read, t } = props
+  const { launcher, provider, read, t } = props
+  const { id } = launcher
   const [open, setOpen] = useState(false)
-  const query = useAccountQuery(id, id, provider, read, open)
+  const query = useAccountQuery(id, launcher, provider, read, open)
   const detailsId = useId()
   const labels = accountLabels(provider, t)
   const chevron = open ? IconChevronUpOutlineMedium : IconChevronDownOutlineMedium
@@ -373,7 +411,7 @@ export function AccountUsageRow(props: AccountUsageProps) {
 }
 
 export function AccountUsageContent(props: AccountUsageProps & { query: AccountQuery; detailsId?: string }) {
-  const { id, provider, read, links, t, query, detailsId } = props
+  const { launcher, provider, read, links, t, query, detailsId } = props
   const details = useRef<HTMLDivElement>(null)
   return h(
     'div',
@@ -384,14 +422,14 @@ export function AccountUsageContent(props: AccountUsageProps & { query: AccountQ
       tabIndex: -1,
       'aria-label': accountLabels(provider, t).title,
       className: css.accountRow,
-      'data-dsh-acp-account-details': id,
+      'data-dsh-acp-account-details': launcher.id,
     },
     read &&
       h(AccountDetails, {
+        launcher,
         t,
         locale: props.locale,
         query,
-        expanded: !detailsId,
         focusDetails: () => details.current?.focus({ preventScroll: true }),
       }),
     !read && h('span', { className: styles.notice }, t('accountGuideOnly')),

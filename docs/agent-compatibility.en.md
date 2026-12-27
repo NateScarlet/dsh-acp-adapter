@@ -1,59 +1,75 @@
-# ACP Agent differences and contribution boundaries
+# ACP Agent compatibility and setup
 
-[中文](agent-compatibility.md)
+[中文](agent-compatibility.md) · [Sessions and tools](native-reuse.en.md) · [Permissions](permission-policy.en.md)
 
-Start with the generic ACP path. This guide is for contributors adding an Agent-specific difference. Add its command and arguments manually in settings to use the shared ACP handshake, capability discovery, session lifecycle, tool approval, and activity projection. Catalog metadata provides installation and display information only; a new catalog entry must not automatically gain proprietary behavior.
+Choose a verified entry in **Add Agent** when available. For other Agents, enter the command and arguments manually and test the ACP connection. The active connection determines which models, reasoning options and session recovery features are available.
 
-## Minimum steps for adding a difference
+## Launch and sign in
 
-1. Reproduce the behavior through the generic path first. Record the actual `initialize.agentInfo`, advertised capabilities, and requests or notifications that cause the difference. Confirm that the standard protocol cannot express the behavior.
-2. Add a narrow function or immutable parameters in `src/agents/<agent>.ts`. Use one file when that is sufficient; introduce a directory when there is an independent protocol parser to organize. Adding an Agent does not require copying connection, session, or approval implementations, or declaring an empty module.
-3. Compose shared discovery and connection options in `src/agents/compatibility.ts`. The tool bridge reads identities from each Agent’s parser, such as the target of a CodeBuddy `DeferExecuteTool` call. The bridge checks the current session and catalog before it permits execution.
-4. Add a positive case, a negative case with a mismatched identity, and a regression on the real consuming path. Tests of the template rules do not replace connection or lifecycle tests.
+Install the CLI and any required ACP adapter. Sign in from a terminal. The plugin runs the ACP command for you, so you can close the terminal after signing in.
 
-CodeBuddy’s handshake name is `codebuddy-code`. Some versions omit `agentInfo`. For those versions the adapter recognizes a direct `codebuddy --acp` or `codebuddy-code --acp` launch. It also recognizes the Registry’s `npx` launch of `@tencent-ai/codebuddy-code` when the profile declares `runtime: codebuddy`. This lets the adapter discover each model’s reasoning levels.
+| Agent                                                      | ACP command        | Authentication                |
+| ---------------------------------------------------------- | ------------------ | ----------------------------- |
+| Devin                                                      | `devin acp`        | `devin auth login`            |
+| CodeBuddy CLI (WorkBuddy Code CLI)                         | `codebuddy --acp`  | `codebuddy`                   |
+| OpenCode                                                   | `opencode acp`     | Configure your model provider |
+| [Antigravity CLI](https://antigravity.google/docs/cli/acp) | `agy acp`          | `agy acp --login`             |
+| Claude Agent                                               | `claude-agent-acp` | `claude`                      |
+| Codex                                                      | `codex-acp`        | `codex login`                 |
 
-After Stop, a peer identifying itself as `codebuddy-code` reloads the original session, including when launched through a company wrapper. Anonymous connections retain the configured CodeBuddy runtime or recognized launch fallback. Other named peers keep their own cancellation behavior. See the [protocol regression](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/test/unit/runtime/session-runtime-restore.spec.ts).
+WorkBuddy Code CLI shares the CodeBuddy CLI entry. Tencent provides separate interfaces for the WorkBuddy desktop runtime and cloud task API. [Tencent ACP documentation](https://www.codebuddy.cn/docs/cli/acp)
 
-Session controls, Teams and model discovery share the [model, reasoning and mode classifiers](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/src/contract/config-options.ts). Normalize for classification and send the Agent’s original option ID on the wire.
+## Differences that affect your workflow
 
-The model menu lists the models advertised by the Agent. When there are more than four choices, use the DSH search box to filter by name or ID. Filtering does not permanently hide models.
+| Agent        | What to check                                                                                                                                   |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Devin        | DSH provides tools via session `mcpServers`. Devin may save a long catalog to a temporary file and search it. Avoid installing a second bridge. |
+| Codex        | Forking an earlier turn requires a verifiable message position and history replay. Keep the original chat if verification fails.                |
+| Claude Agent | The adapter handles delegation and questions from live notifications. Third-party services may lack first-party subscription data.              |
+| CodeBuddy    | Reasoning options depend on the model. The adapter can reconnect to the original session after you stop a turn.                                 |
+| OpenCode     | Main sessions can switch models after identity and restore checks. Project tool grants use separate checks.                                     |
+| Antigravity  | Use local `agy acp`. The version and arguments for the independent Registry ACP server do not apply to this command.                            |
 
-For other examples in `src/agents/`, see Devin and Codex for probe parameters, Claude for notifications, and Antigravity for executable overrides.
+Other entries use standard protocol capabilities. The bundled catalog may show a different version from your installed CLI. Check the command, login and executable path on the machine running DSH.
 
-## Keep the four identities separate
+### How Antigravity discovers tools
 
-| Fact                                    | Purpose                                                                 | Must not imply                                           |
-| --------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------- |
-| profile id / `acp-<id>`                 | User configuration, routing, and session binding                        | CLI brand or permissions                                 |
-| Explicit runtime                        | Supported compatibility behavior that must be known before launch       | Catalog wording or a command string                      |
-| Handshake Agent identity + capabilities | Protocol differences and available operations on the current connection | Authentication, continued availability, or authorization |
-| catalog id                              | Catalog display and creation presets                                    | The runtime of a saved configuration                     |
+The adapter requests [eager loading](https://antigravity.google/docs/mcp/#tool-loading-lazy-vs-eager) only for Antigravity. When the enabled tool definitions exceed 32 KiB, it still sends the full catalog and lets the client decide when to load it. This adapter threshold limits how much schema text the adapter asks to include each turn. Client versions may handle the hint differently. With diagnostics enabled, the `mcp/tools/list` event reports the filtered UTF-8 size before hints (`schemaBytes`) and the number of tools carrying the hint (`eagerHintCount`). The final `catalogBytes` includes hints, so use `schemaBytes` to check the threshold.
 
-Only the previously supported Devin/Codex/Claude profile IDs retain the historical runtime fallback; new Agents should explicitly bind any behavior they need. Agents that use only standard capabilities remain generic. Identity matches must be exact: command substrings and display titles must not grant permissions.
+Approval cards show the actual operation, such as fetching a page, searching memory or running a command. Antigravity can label all three as command execution when loading tools on demand. The adapter verifies the request before showing the underlying tool and arguments. You can expand a file change to see the full patch. Requests for wider sandbox access still require your approval.
 
-## Shared session and approval responsibilities
+Direct calls must match the current session's server and full tool name. Without MCP metadata, the corresponding `Run` title must also match. For lazy `call_mcp_tool` requests, the adapter checks `ServerName`, `ToolName` and the `MCP Tool <tool>` title together. Optional `Arguments` must be an object. The `_meta.antigravity.autoReview` field cannot authorize an action. Conflicting identities or extra fields keep the original request available for manual review. Disabling a tool invalidates pending approvals.
 
-Optional AI approval backends live in `src/host/approval-review/`. Devin owns its process pool and OpenCode owns its isolated text-generation process. Both use the same decision and isolation contracts. After recording the assessment, the shared permission handler can return the original one-time allow or decline option.
+## Legacy profiles and migration
 
-The runtime, Host and persistence modules manage processes, timeouts and cancellation, session continuity, forks and recovery, pending tool results, tool catalog versions, approval targets and writes to storage. Agent modules report the protocol differences for the current connection. The shared modules act on them.
+<details>
+<summary>A new task fails after an upgrade or an old profile will not start</summary>
 
-The domain layer parses delegations from Devin and Claude. Move event producers and consumers together and keep tests for cancellation, disablement, late notifications and cross-session activity.
+- **`Unknown agent preset: acp-adapter`**. Under **Settings → Agent presets → Standard mode**, choose **Set as new task default**. Select the Agent in the model menu. DSH keeps the history of chats created with the standalone ACP preset. To continue one of those chats on an older release, check the [rollback requirements](storage-maintenance.md#english) and restore a pre-upgrade backup in a separate environment. Older DSH versions may be unable to open migrated workspaces or chats.
+- **Qwen Code**. Check the connection using generic ACP in the unverified catalog. If the old Windows `.cmd` launcher fails, specify the executable and arguments.
+- **Kimi**. Profiles with `runtime: kimi`, or ID `kimi` with no runtime, stay disabled. Settings and history are retained. The adapter will neither probe nor launch these profiles or switch them to generic ACP. You can remove them manually.
+- **Devin**. Each session supplies its own bridge. The adapter leaves existing user MCP configuration and launchers in place.
 
-## Existing Qwen Code profiles
+</details>
 
-Starting with `0.3.0-rc.1.1`, Qwen Code remains in the unverified catalog for generic ACP connections. Upgrades preserve settings and history. Support for its custom questions, background jobs, scheduled notifications and Windows npm launcher has ended. Check the connection again. If the old `.cmd` launcher fails, specify an executable and its arguments.
+## Contributor guide
 
-## Removed Kimi support
+### Which identity controls behavior
 
-The catalog no longer displays Kimi. Old `runtime: kimi` configurations and old `id: kimi` configurations without a runtime are read only as disabled markers: their configuration and history are retained, their routes are neither registered nor probed nor launched, and they do not automatically fall back to generic. Settings explains that support has been removed. Other Agent configurations remain usable, and users can explicitly delete the old configuration.
+| Identifier                              | Purpose                                                                                                                                  |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Profile ID and `acp-<id>`               | Choose the local profile, route and session binding.                                                                                     |
+| Explicit `runtime`                      | Select compatibility behavior needed before launch. Only the legacy profile IDs `devin`, `codex` and `claude` have an implicit fallback. |
+| `initialize.agentInfo` and capabilities | Identify protocol differences on this connection. Verify login, availability and authorization separately.                               |
+| `catalogId`                             | Identify a catalog entry and icon. A new profile may get a runtime from the catalog. Never infer one from a saved catalog ID.            |
 
-The official Registry snapshot is retained unchanged; catalog composition filters out retired entries. The persisted launch fingerprint retains the original `KIMI_CODE_HOME` serialization position and ordering to avoid changing the identity hash of every existing Agent. It grants neither access nor a launch environment override. Historical compatibility is read-only: it neither relaxes binding comparisons nor rewrites user history.
+Display names, icons and command substrings cannot prove tool ownership or grant permissions. An unverifiable profile uses a generic terminal icon.
 
-## Devin tool bridge and tested version
+### Adding Agent-specific behavior
 
-CI checks the session tool bridge with a [pinned Devin CLI release](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/scripts/devin-ci-release.ts). At runtime, the adapter uses the CLI’s advertised transport capabilities to supply the bridge through standard ACP session `mcpServers`. The CLI version helps identify the build when reporting an issue. Before opening a session, the client also checks the negotiated ACP protocol version. It currently implements ACP v1. HTTP loopback routing preserves existing proxy exclusions and adds only `127.0.0.1`.
+1. Reproduce the issue with a generic profile. Record the redacted handshake, advertised capabilities and triggering request or notification. Check whether standard ACP can express the difference.
+2. Add a focused function or constant under `src/agents/`. Compose probe and connection options in `compatibility.ts`. Classify options in [config-options.ts](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/src/contract/config-options.ts) and write the original IDs supplied by the Agent.
+3. Reuse session, cancellation, persistence and approval handling. Tool parsers supply identity evidence. The bridge checks it against the current session and definitions. Review backends live in `src/host/approval-review/`.
+4. Test matching and mismatched identities in the consuming code. For delegation and reconnection, also cover cancellation, late events, disablement and cross-session isolation.
 
-Existing user MCP configuration and launchers are not automatically deleted. Each new session supplies its own bridge; generic stdio transport remains available for Agents without HTTP support. Devin requests use manual approval by default. The supported local CLI can use [AI approval](permission-policy.en.md#ai-approval) in plugin details.
-
-For a large tool catalog, Devin saves the full output to a temporary file and uses its own read or search tools to inspect the needed definitions. This is normal discovery; DSH task operations still use the current session's MCP tools, with native permission policies unchanged.
+**CodeBuddy example.** A named peer must report `codebuddy-code`. When `agentInfo` is missing, the adapter recognizes direct `codebuddy --acp` or `codebuddy-code --acp` launches and the catalog-style `npx @tencent-ai/codebuddy-code --acp` with explicit `runtime: codebuddy`. For anonymous legacy wrappers, the runtime alone can enable restoration after cancellation. That exception does not establish model switching or tool identity. See the [restoration tests](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/main/test/unit/runtime/session-runtime-restore.spec.ts).

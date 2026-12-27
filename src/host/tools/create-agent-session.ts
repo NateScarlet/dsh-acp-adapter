@@ -1,3 +1,4 @@
+import type {} from '@deepseek-ai/dsh-llm/types'
 import { watchSessionTool } from './optional-session-tool.ts'
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -14,13 +15,13 @@ import {
   isAcpModelRouteWithinBounds,
 } from '../../contract/model-selection.ts'
 import type { IndependentSessionRequests } from '../../persistence/independent-session.ts'
-import { createHandoffDestination, transferLocation } from '../handoff/destination.ts'
-import { hasLocalToolHost, transferHostError } from '../handoff/execution-host.ts'
+import { createHandoffDestination, matchesTransferSource, transferLocation } from '../handoff/destination.ts'
+import { hasLocalToolHost, observeColdSources, transferHostError } from '../handoff/execution-host.ts'
 import { sameTransferLocation, type AcpTransferLocation } from '../../contract/handoff.ts'
 
 const taskSource = 'dsh-acp-adapter/agent-task'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'dsh-acp-adapter/agent-task': {
       kind: typeof taskSource
@@ -37,6 +38,7 @@ declare module '@deepseek-ai/dsh-llm' {
 interface OwnerTurn {
   readonly turn: number
   ownerInput?: string
+  placement?: AcpTransferLocation | undefined
   committed: boolean
   shared: boolean
 }
@@ -49,6 +51,8 @@ function mainSession(session: Session): boolean {
 export class CreateSessionAuthority {
   private readonly turns = new WeakMap<Session, OwnerTurn>()
 
+  constructor(private readonly placementOf?: (session: Session) => AcpTransferLocation | undefined) {}
+
   claimed(session: Session, turn: number, message: UserMessage): void {
     let state = this.turns.get(session)
     if (state?.turn !== turn) {
@@ -57,7 +61,12 @@ export class CreateSessionAuthority {
     }
     const source = message.source
     if ('principal' in source && source.principal !== undefined) state.shared = true
-    if (source.kind === 'user' && 'rpcId' in source && !state.ownerInput) state.ownerInput = message.id
+    if (source.kind === 'user' && 'rpcId' in source && !state.ownerInput) {
+      state.ownerInput = message.id
+      // A running turn retains the directories it started with. A later tool
+      // call must not create a new chat in a silently expanded environment.
+      state.placement = this.placementOf?.(session)
+    }
   }
 
   committed(session: Session, message: UserMessage): void {
@@ -70,6 +79,10 @@ export class CreateSessionAuthority {
 
   end(session: Session): void {
     this.turns.delete(session)
+  }
+
+  placement(session: Session): AcpTransferLocation | undefined {
+    return this.turns.get(session)?.placement
   }
 
   owner(session: Session): string | undefined {
@@ -181,7 +194,7 @@ export function installCreateAgentSession(
       'workspaceRegistry',
     ],
     (scope) => {
-      const authority = new CreateSessionAuthority()
+      const authority = new CreateSessionAuthority((session) => transferLocation(scope, session, 'placement'))
       scope.on('agent/inbox/claimed', ({ agent, message, turn }) => authority.claimed(agent.session, turn, message), {
         global: true,
       })
@@ -199,22 +212,29 @@ export function installCreateAgentSession(
         agent.status === 'running'
       scope.on(
         'agent/pre-step',
-        async ({ agent, modelSelection }, next) => {
+        async ({ agent, modelSelection, signal }, next) => {
           const decision = await next()
           if (decision.kind !== 'enter') return decision
-          for (const { source } of decision.messages) {
-            if (source.kind === taskSource && !hasLocalToolHost(scope, agent.session)) throw transferHostError(scope)
+          const tasks = decision.messages.flatMap(({ source }) => (source.kind === taskSource ? [source] : []))
+          if (!tasks.length) return decision
+          using hosts = await observeColdSources(
+            scope,
+            tasks.map((task) => task.sourceSessionId),
+            signal,
+          )
+          for (const source of tasks) {
+            hosts.check(source.sourceSessionId, agent.session)
             if (
-              source.kind === taskSource &&
-              (closing ||
-                (source.launchScope !== undefined &&
-                  !sameTransferLocation(transferLocation(scope, agent.session, 'execution'), source.launchScope)) ||
-                modelSelection.provider !== acpRouteId(source.agent) ||
-                modelSelection.model !== source.model ||
-                targetProfile(source.agent) !== source.profileIdentity)
+              closing ||
+              (source.launchScope !== undefined &&
+                (!sameTransferLocation(transferLocation(scope, agent.session, 'execution'), source.launchScope) ||
+                  !matchesTransferSource(scope, source.sourceSessionId, source.launchScope))) ||
+              modelSelection.provider !== acpRouteId(source.agent) ||
+              modelSelection.model !== source.model ||
+              targetProfile(source.agent) !== source.profileIdentity
             )
               throw new Error(
-                'ACP_SESSION_TARGET_CHANGED: The intended Agent or model changed before the task was admitted.',
+                'ACP_SESSION_TARGET_CHANGED: The workspace, Agent or model changed before the task was admitted.',
               )
           }
           return decision
@@ -315,7 +335,7 @@ export function installCreateAgentSession(
               throw new Error(
                 'ACP_SESSION_OWNER_REQUIRED: Ask the workspace owner to create a session from their desktop.',
               )
-            const placement = transferLocation(scope, source.session, 'placement')
+            const placement = authority.placement(source.session)
             if (!placement) throw new Error('ACP_SESSION_TARGET_CHANGED: The owning workspace is unavailable.')
             const work = createIndependentSession(deps, source.id, owner, args, () => {
               requireEnabled()

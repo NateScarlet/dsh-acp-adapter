@@ -16,6 +16,8 @@
 export type AcpAccountProvider = 'codex' | 'devin' | 'antigravity' | 'claude' | 'opencode'
 
 export type { AcpStorageView } from './storage.ts'
+/** Write-only rename input. Its env contains newly entered assignments only. */
+export type { AcpAgentConfig } from './agent-config.ts'
 export type { AcpReviewHistoryEntry, AcpReviewHistoryResponse } from './review-history.ts'
 export type { AcpCreatedAgentSession } from './created-agent-session.ts'
 export type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from './handoff.ts'
@@ -34,6 +36,8 @@ export type AcpAccountWindow = {
 )
 
 export interface AcpAccountUsageView {
+  /** Opaque ID for one manual read. A matching metadata check carries no account fields. */
+  readonly manualCheckId?: string
   /** The previous verified snapshot survived a temporary transport failure. checkedAt is still the original time. */
   readonly stale?: true
   /** Unless stale is set, partial reads retain only fields reported by this query. */
@@ -95,9 +99,9 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 
 /** initialize 握手广告能力的展示事实（未握手/未广告归 null/false，绝不编造）。 */
 export interface AcpCapabilityFacts {
-  /** `session/load`（重启后恢复 ACP 上下文的前提）。 */
+  /** `session/load`（可按已绑定的 ID 加载会话，恢复也可使用 `session/resume`）。 */
   readonly loadSession: boolean
-  /** `session/list`（恢复前查重/列会话）。 */
+  /** `session/list`（仅记录 Agent 声明，恢复流程不列举会话）。 */
   readonly sessionList: boolean
   /** `session/close`（probe/会话清理的「释放资源」步）。 */
   readonly sessionClose: boolean
@@ -202,17 +206,25 @@ export type AcpConfigOption =
 /** probe 失败阶段（四层分层判据；镜像 src/protocol/v1/types.ts `AcpProbePhase`）。 */
 export type AcpProbePhaseView = 'initialize' | 'session'
 
+/** Labels and identifiers only. The editor never needs the original configuration payload. */
+export interface AcpReasoningGroup {
+  readonly models: readonly { readonly id: string; readonly name: string }[]
+  readonly efforts: readonly { readonly id: string; readonly name: string }[]
+}
+
 /**
- * `health()` 的一行 provider 健康事实。`probe.error.failureKind` 线上是
- * `AcpErrorKind`（src/protocol/v1/types.ts）的字面量成员，wire 面按 string 收窄
- * （client 只当字符串展示与比对 `auth_required`）。
+ * Probe failures carry a transport kind or a confirmed provider rejection
+ * code. Older clients can fall back to the generic diagnostic for new strings.
  * **密钥边界** 只回显 command/args/loginHint，env 永不在响应里（钉版）。
  */
 export interface AcpProviderHealth {
+  /** Choices from this launch's last successful probe. Settings managers only. */
+  readonly reasoningGroups?: readonly AcpReasoningGroup[]
   /** @deprecated Older Hosts may report a version-specific restriction. */
   readonly reviewVersionUnsupported?: true
   /** Verified launch configuration for an explicit review selection. Settings managers only. */
   readonly reviewIdentity?: string
+  readonly reviewModels?: readonly { readonly id: string; readonly name: string }[]
   /** Available review models from a verified local peer. */
   readonly openCodeReviewModels?: readonly { readonly id: string; readonly name: string }[]
   readonly devinReviewModels?: readonly { readonly id: string; readonly name: string }[]
@@ -281,6 +293,7 @@ export interface AcpProviderHealth {
 
 /** `health()` 的整包视图。 */
 export interface AcpHealthView {
+  readonly nativeReviewCatalogs?: readonly import('./review-source.ts').NativeReviewCatalog[]
   readonly providers: readonly AcpProviderHealth[]
   /** 活体 ACP 会话的连续性清单（未接线/无活体会话归 null 或空数组，如实区分）。 */
   readonly liveSessions: readonly AcpLiveSessionContinuity[] | null
@@ -303,6 +316,8 @@ export interface AcpOwnedRoutesView {
   readonly switchableProviders?: readonly string[]
   /** Opaque registration lifetimes. An existing user choice cannot authorize a replacement Agent. */
   readonly generations?: Readonly<Record<string, string>>
+  /** Live names reused after deletion. Check the session binding before continuing a prior conversation. */
+  readonly reinstalledProviders?: readonly string[]
   /** Routes referenced by stored bindings. Only a session-specific record proves historical ownership. */
   readonly historicalProviders: readonly string[]
 }
@@ -324,6 +339,7 @@ export type AcpAuditSummaryCode =
   | 'permission.ai-decided'
   | 'permission.decision-withdrawn'
   | 'permission.opencode-ai-decided'
+  | 'permission.review-decided'
   | 'permission.card-decided'
   | 'reconciliation.required'
   | 'replay.matched'
@@ -384,7 +400,7 @@ export interface AcpAuditTimelinePage {
   readonly scannedThrough: number
   /** Physical rows examined by a snapshot scan; unavailable on ordinary live pages. */
   readonly scannedRecords: number | null
-  /** Malformed stored rows skipped during this page; only known for snapshot scans. */
+  /** Malformed stored rows skipped while advancing this page. */
   readonly unreadableRecords: number
   readonly nextCursor: number | null
   readonly hasMore: boolean
@@ -403,6 +419,9 @@ export interface AcpActivityView {
   readonly detailOperation?: 'write' | 'edit'
   /** Complete, normalized display fields. Independent from bounded raw diagnostics. */
   readonly display?: {
+    /** Prompt-local ordinal. Never a provider thread id or an approval decision. */
+    readonly codexReviewLimit?: { readonly group: number; readonly retryAt?: string | undefined } | undefined
+    readonly hostFileTool?: 'write' | 'edit' | undefined
     readonly diffs?:
       readonly { readonly path: string; readonly oldText: string | null; readonly newText: string }[] | undefined
     readonly plan?:
@@ -544,7 +563,12 @@ export interface AcpHealthRequest {
 export type AcpBackendState =
   | { readonly state: 'blank' }
   | { readonly state: 'draft'; readonly provider: string; readonly model?: string }
-  | { readonly state: 'established'; readonly provider: string; readonly acpBinding?: true }
+  | {
+      readonly state: 'established'
+      readonly provider: string
+      readonly acpBinding?: true
+      readonly replacedAgent?: true
+    }
 
 export type AcpRecoveryKind =
   | 'healthy'
@@ -622,7 +646,7 @@ export interface AcpSessionControlsTarget {
 /** Current eligibility and activity for this connection, independent of past audit events. */
 type ReviewAvailability =
   | { readonly state: 'ready' | 'reviewing'; readonly model: string }
-  | { readonly state: 'manual'; readonly reason: 'agent' | 'environment' | 'reconnect' }
+  | { readonly state: 'manual'; readonly reason: 'agent' | 'environment' | 'reconnect' | 'claude-opt-in' }
   /** @deprecated Earlier Hosts reported fixed-version restrictions here. */
   | { readonly state: 'manual'; readonly reason: 'version'; readonly version: string }
   | { readonly state: 'model-unavailable' }

@@ -47,6 +47,8 @@ it('keeps native search and reasoning usable while model changes offer an indepe
       agents: {
         codex: {
           name: 'Fixture codex',
+          defaultReasoningEffort: 'high',
+          modelDefaultReasoningEfforts: { 'mock-model-b': 'low' },
           command: process.execPath,
           args: [join(root, 'test/mock-agent/mock-agent.ts')],
           env: {
@@ -56,7 +58,7 @@ it('keeps native search and reasoning usable while model changes offer an indepe
             MOCK_LOG: agentLog,
             MOCK_MODEL_THOUGHT_LEVELS: JSON.stringify({
               'mock-model-a': ['low', 'high'],
-              'mock-model-b': ['low', 'high'],
+              'mock-model-b': ['high', 'low'],
             }),
           },
         },
@@ -83,6 +85,11 @@ it('keeps native search and reasoning usable while model changes offer an indepe
     }
     const sessionId = await send('E2E_MESSAGE')
     await page.getByText('E2E_DONE mock-model-a', { exact: true }).waitFor()
+    expect(readFileSync(agentLog, 'utf8')).toContain('model=mock-model-a thought_level=high')
+    // A belongs to the current chat, B requires a new one. Neither is the
+    // separately selected default for future chats.
+    const preferred = { provider: 'native-search-fixture', model: 'three' }
+    await host.ctx.agentDefaultModel.saveSelection(preferred)
     const draft = 'E2E_MESSAGE_AFTER_NATIVE_SELECTION'
     await writeComposerDraft(page, page.locator('[data-composer-input]').first(), draft)
     const trigger = page.getByRole('button', { name: /^Select model/ })
@@ -90,10 +97,14 @@ it('keeps native search and reasoning usable while model changes offer an indepe
     await page.getByRole('menuitem', { name: /^Model/ }).click()
     const search = page.getByRole('searchbox', { name: 'Search models…', exact: true })
     await search.waitFor()
+    const icon = '[data-acp-agent-icon="codex-acp"]'
+    await trigger.locator(icon).waitFor()
+    await page.getByRole('menuitemradio', { name: 'Mock Model B', exact: true }).locator(icon).waitFor()
     await capture(page, 'native-search-pane.png')
     await search.fill('中文')
     const chineseModel = page.getByRole('menuitemradio', { name: '中文实验模型', exact: true })
     await chineseModel.waitFor()
+    expect(await chineseModel.locator('[data-acp-agent-icon]').count()).toBe(0)
     await capture(page, 'native-search-results.png')
     await search.evaluate((input) => {
       input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '中' }))
@@ -134,6 +145,7 @@ it('keeps native search and reasoning usable while model changes offer an indepe
     await host.ctx.settings.replace('ui-theme', { preference: 'light' })
     await dialog.getByRole('button', { name: 'Keep the current model', exact: true }).last().click()
     await dialog.waitFor({ state: 'hidden' })
+    await expect.poll(() => host.ctx.agentDefaultModel.currentSelection()).toEqual(preferred)
     expect(await page.locator('[data-composer-input]').first().innerText()).toBe(draft)
     expect(readFileSync(agentLog, 'utf8').split('regression prompt=').length - 1).toBe(1)
     await trigger.click()
@@ -144,9 +156,12 @@ it('keeps native search and reasoning usable while model changes offer an indepe
     await dialog.waitFor({ state: 'hidden' })
     const selected = page.getByRole('button', { name: /^Select model, current Mock Model B/ })
     await selected.waitFor()
+    await expect.poll(() => host.ctx.agentDefaultModel.currentSelection()).toEqual(preferred)
     await expect.poll(() => selected.getAttribute('aria-expanded')).toBe('false')
     await selected.click()
     await page.getByRole('menuitem', { name: /^Effort/ }).click()
+    // The model preference wins over the Agent default. A user selection still wins over both.
+    await page.getByRole('menuitemradio', { name: 'Low', exact: true, checked: true }).waitFor()
     await capture(page, 'native-reasoning-levels.png')
     await page.getByRole('menuitemradio', { name: 'High', exact: true }).click()
     const independent = await send(draft)

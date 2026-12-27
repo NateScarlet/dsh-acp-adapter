@@ -34,8 +34,10 @@ export interface AcpProbeCacheLike {
 }
 
 export interface AcpHealthRegistryLike {
-  agents(): ReadonlyMap<string, AcpAgentConfig>
+  readonly nativeReviewCatalogs?: () => Promise<readonly import('../contract/review-source.ts').NativeReviewCatalog[]>
+  agents(registered?: boolean): ReadonlyMap<string, AcpAgentConfig>
   readonly registeredProviders?: () => readonly string[]
+  readonly reinstalledProviders?: () => readonly string[]
   readonly switchableProviders?: () => readonly string[]
   readonly registeredProviderGenerations?: () => Readonly<Record<string, string>>
   /** Resolve the registered profile adapter that owns this route's probe cache. */
@@ -49,6 +51,9 @@ export interface AcpRecoveryAdapterLike {
   rebindBlank(sessionId: string): Promise<void>
 }
 
+/** Managed model and reasoning choices also need the Host's model-selection grant. */
+export type CanWriteSessionOption = (kind: 'option' | 'model') => boolean
+
 export interface AcpAgentSessionControlLike {
   subscribeDiscoveryChanges?(listener: () => void): () => void
   firstTurnControls?(sessionId: string): AcpAgentSessionSnapshotView | undefined
@@ -58,12 +63,12 @@ export interface AcpAgentSessionControlLike {
     authorized: () => boolean,
     expectedRevision: number | undefined,
   ): AcpAgentSessionSnapshotView
-  setTeamMemberMode?(sessionId: string, modeId: string): Promise<AcpAgentSessionSnapshotView>
+  setTeamMemberMode?(sessionId: string, modeId: string, authorize?: () => void): Promise<AcpAgentSessionSnapshotView>
   agentSessionSnapshot(sessionId: string): Promise<AcpAgentSessionSnapshotView>
   setAgentSessionOption(
     sessionId: string,
     request: AcpAgentSessionOptionWrite,
-    canSelectModel?: () => boolean,
+    canWrite?: CanWriteSessionOption,
     signal?: AbortSignal,
   ): Promise<AcpAgentSessionSnapshotView>
 }
@@ -131,7 +136,7 @@ export interface AcpRemoteServiceDeps {
   /** 可执行存在性检查；缺省 `seam.resolveExecutable`（seam 缺席时恒 false）。 */
   checkExecutable?: (command: string, searchEnv: Record<string, string>, signal: AbortSignal) => Promise<boolean>
   /** 版本查询；缺省经 seam 的 `<command> --version` 尽力而为（seam 缺席时恒 null）。 */
-  queryVersion?: (command: string, searchEnv: Record<string, string>, signal: AbortSignal) => Promise<string | null>
+  queryVersion?: (cmd: string | string[], env: Record<string, string>, signal: AbortSignal) => Promise<string | null>
   /**
    * 加载期解析的 subprocess seam（host composition 注入）。
    * 仅驱动两个缺省实现：ok 时 checkExecutable=resolveExecutable 预检、
@@ -159,6 +164,8 @@ export interface AcpRemoteServiceDeps {
    */
   backendFacts?: {
     readonly readBindingProvider: (sessionId: string) => Promise<string | undefined>
+    /** An authorized read may also report that the original installation was removed. */
+    readonly readBindingOwner?: (sessionId: string) => Promise<{ provider: string; replacedAgent?: true } | undefined>
     readonly peekHeaderProvider: (sessionId: string) => Promise<string | undefined>
     readonly hasLiveAgent: (sessionId: string) => boolean
   }
@@ -188,13 +195,6 @@ export interface AcpRemoteServiceDeps {
   /** Host-projected, bounded sidecar rows. Raw persistence payloads stay host-side. */
   auditTimeline?: {
     readonly recentStart?: (sessionId: string, head: number) => number
-    readonly list: (
-      sessionId: string,
-      afterSeq: number,
-      limit: number,
-      throughSeq?: number,
-    ) => Promise<readonly AcpAuditTimelineEntry[]>
-    readonly hasMore: (sessionId: string, seq: number, throughSeq?: number) => Promise<boolean>
     readonly head: (sessionId: string) => Promise<number>
     readonly scanPage: (
       sessionId: string,
@@ -261,6 +261,10 @@ export interface AcpRemoteServiceDeps {
   /** Authorizes a client-facing activity read against the current DSH session.
    * Missing authorization is fail-closed; it is never inferred from a string id. */
   activityAccess?: (sessionId: string) => boolean | Promise<boolean>
+  sessionDeletion?: {
+    isDeleted(id: string): boolean
+    observe(id: string): { signal: AbortSignal; [Symbol.dispose](): void }
+  }
   /** Shared strict gate for audit and activity reads; production uses durable ownership only. */
   ownedSessionReadGate?: (sessionId: string) => boolean | Promise<boolean>
   /** Strict decision for the live activity stream, including its initial binding race. */
@@ -315,6 +319,7 @@ export function resolveRemoteDependencies(deps: AcpRemoteServiceDeps) {
     agentSessionChanges: deps.agentSessionChanges ?? null,
     auditTimeline: deps.auditTimeline ?? null,
     activityTimeline: deps.activityTimeline ?? null,
+    sessionDeletion: deps.sessionDeletion,
     ownedSessionReadGate: deps.ownedSessionReadGate ?? deps.activityAccess ?? null,
     activityReadStatus: deps.activityReadStatus ?? null,
     projectedSubagentIds: deps.projectedSubagentIds ?? null,

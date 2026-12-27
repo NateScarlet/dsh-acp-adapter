@@ -1,8 +1,12 @@
+import { transferWorkspaces, type TransferWorkspace } from '../../support/transfer-workspaces.ts'
+import { sameTransferLocation } from '../../../src/contract/handoff.ts'
+import { matchesTransferSource, transferLocation } from '../../../src/host/handoff/destination.ts'
 import { AcpSessionFacts } from '../../../src/host/composition/session-facts.ts'
 import { hasLocalToolHost } from '../../../src/host/handoff/execution-host.ts'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { createDetachedSession, createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -102,6 +106,65 @@ describe('independent Agent sessions', () => {
       await ctx.fiber.dispose()
     }
   })
+  it('rechecks the originating host before an independent task can enter the first step', async () => {
+    const ctx = new Context()
+    try {
+      const session = { id: SessionId('target'), header: { cwd: '/project' } } as Session
+      const origin = { id: SessionId('owner'), header: { cwd: '/project' } } as Session
+      const agent = { id: session.id, session } as Agent
+      const include = vi.fn()
+      ctx.provide('tools', { include })
+      ctx.provide('agents', { list: () => [] })
+      ctx.provide('sessions', { get: (id: string) => (id === origin.id ? origin : session) })
+      ctx.provide('workspaceRegistry', transferWorkspaces([]) as never)
+      for (const name of ['llm', 'sessionQuery', 'sessionController', 'sessionPersistence']) ctx.provide(name, {})
+      let withdrawn = false
+      ctx.provide('execHostPolicy', {
+        currentHost: () => ({ kind: 'local' }),
+        allowedHosts: (subject: Session) => (withdrawn && subject === origin ? [] : [{ kind: 'local' }]),
+      } as never)
+      const shutdown = installCreateAgentSession(
+        ctx,
+        setup().requests,
+        () => ['devin'],
+        () => 'verified',
+        () => true,
+      )
+      await expect.poll(() => include.mock.calls.length).toBeGreaterThan(0)
+      const message = createUserMessage({
+        source: {
+          kind: 'dsh-acp-adapter/agent-task',
+          sourceSessionId: origin.id,
+          requestKey: 'request',
+          agent: 'devin',
+          model: selected.model,
+          profileIdentity: 'verified',
+          launchScope: { workspaceId: null, cwd: '/project' },
+        },
+        content: [],
+      })
+      const admit = () =>
+        ctx.waterfall(
+          scopeTarget(agent, undefined),
+          'agent/pre-step',
+          {
+            agent,
+            messages: [message],
+            turn: 1,
+            step: 1,
+            signal: new AbortController().signal,
+            modelSelection: { provider: 'acp-devin', model: selected.model },
+          },
+          async () => ({ kind: 'enter' as const, messages: [message] }),
+        )
+      expect(await admit()).toMatchObject({ kind: 'enter' })
+      withdrawn = true
+      await expect(admit()).rejects.toMatchObject({ code: 'ACP_SESSION_EXECUTION_HOST' })
+      await shutdown()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
   it('creates one independent destination per owner input and task even when the bridge changes its call id', async () => {
     const { deps, requests } = setup()
     const create = (owner: string, args: typeof selected & { task?: string }) =>
@@ -125,6 +188,11 @@ describe('independent Agent sessions', () => {
     expect(deps.submit).toHaveBeenCalledTimes(1)
     expect(requests.list('source').map((row) => row.sessionId)).toEqual([second.sessionId, first.sessionId])
     expect(requests.list('unrelated')).toEqual([])
+    const verified = requests.list('source', deps.targetProfile)
+    expect(verified.map((row) => row.profileMatches)).toEqual([true, true])
+    expect(JSON.stringify(verified)).not.toContain('profile-generation-1')
+    expect(requests.list('source', () => 'replacement')).toEqual(requests.list('source'))
+    expect(requests.list('source')[0]).toEqual({ ...selected, sessionId: second.sessionId })
     expect((await create('next-owner-input', selected)).sessionId).not.toEqual(first.sessionId)
   })
   it('allows a blank chat, refuses an automatic remote task and retries a changed destination exactly once', async () => {
@@ -233,6 +301,46 @@ it('binds authority to an admitted foreground owner input in a main Session, inc
   auth.claimed(child, 1, owner)
   auth.committed(child, owner)
   expect(auth.owner(child)).toBeUndefined()
+})
+
+it('binds owner requests to the original project and directories even when the Session follows a different environment', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AcpSessionFacts)
+    const session = await createLiveSession(ctx, { id: SessionId('owner'), meta: { cwd: '/project' } })
+    const row: TransferWorkspace = { id: 'home', directories: ['/project', '/docs'], sessionIds: [session.id] }
+    const workspaces = [row]
+    ctx.provide('workspaceRegistry', transferWorkspaces(workspaces) as never)
+    const placement = (source: Session) => transferLocation(ctx, source, 'placement')
+    const auth = new CreateSessionAuthority(placement)
+    const owner = createUserMessage({
+      content: [],
+      source: { kind: 'user', rpcId: 'request' } as UserMessage['source'],
+    })
+    auth.claimed(session, 1, owner)
+    auth.committed(session, owner)
+    session.append('environment/change', { id: 'env-home' })
+    const original = auth.placement(session)!
+    expect(original).toMatchObject({ workspaceId: 'home', cwd: '/project', environmentKey: expect.any(String) })
+    expect(sameTransferLocation(placement(session), original)).toBe(true)
+    expect(matchesTransferSource(ctx, session.id, original)).toBe(true)
+    row.directories.push('/extra')
+    expect(sameTransferLocation(placement(session), original)).toBe(false)
+    row.directories.pop()
+    row.sessionIds = []
+    expect(matchesTransferSource(ctx, session.id, original)).toBe(false)
+    expect(placement(session)).toBeUndefined()
+    workspaces.push({ id: 'other', directories: ['/project'], sessionIds: [session.id] })
+    expect(placement(session)).toBeUndefined()
+    // DSH keeps the log entry even when deletion removes the old environment.
+    workspaces.length = 0
+    expect(placement(session)).toEqual({ workspaceId: null, cwd: '/project' })
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
 
 it('reads the same official execution-host selection from attached and cold session data without opening an Agent', async () => {

@@ -5,12 +5,14 @@ import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
 import { installExternalChildCatalog } from '../../../src/host/subagent/catalog-publication.ts'
 
 function fixture() {
+  const deleted = new Set<string>()
   const rows: { id: string }[] = []
   const events: unknown[] = []
   let loaded = false,
     available = false
+  let onDeleted!: (event: { sessionIds: string[] }) => void
   let created!: (session: Session) => void, injected!: () => void, dispose!: () => void
-  const parent = {
+  let parent = {
     id: 'parent',
     append(type: string, data: { childId: string }) {
       events.push({ type, data })
@@ -22,8 +24,9 @@ function fixture() {
     effect: (setup: () => () => void) => {
       dispose = setup()
     },
-    on: (_event: string, fn: typeof created) => {
-      created = fn
+    on: (event: string, fn: typeof created | typeof onDeleted) => {
+      if (event === 'session/created') created = fn as typeof created
+      if (event === 'workspace/session-deleted') onDeleted = fn as typeof onDeleted
     },
     inject: (_keys: string[], fn: typeof injected) => {
       injected = fn
@@ -33,10 +36,16 @@ function fixture() {
       getProjections: () => liveProjectionSnapshot({ subagentCatalog: available ? rows : undefined }),
     },
   } as unknown as Context
-  const publish = installExternalChildCatalog(ctx, { get: () => (loaded ? parent : undefined), flush })
+  const publish = installExternalChildCatalog(
+    ctx,
+    { get: () => (loaded ? parent : undefined), flush },
+    { isSessionDeleted: (id) => deleted.has(id) },
+  )
   const header = (id: string) => ({ id, parentSession: 'parent', createdAt: 123 }) as SessionHeader
   return {
     events,
+    deleted,
+    announce: (...sessionIds: string[]) => onDeleted({ sessionIds }),
     rows,
     flush,
     publish,
@@ -45,6 +54,12 @@ function fixture() {
     load() {
       loaded = true
       created(parent)
+    },
+    replace() {
+      rows.length = 0
+      parent = { ...parent }
+      created(parent)
+      return parent
     },
     enable() {
       available = true
@@ -87,6 +102,27 @@ it('serializes concurrent publications and retries a failed flush without duplic
   f.dispose()
 })
 
+it('keeps queued discovery for the replacement parent when the old flush finishes late', async () => {
+  const f = fixture()
+  f.load()
+  f.enable()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<boolean>()
+  f.flush.mockImplementationOnce(async () => {
+    entered.resolve()
+    return await release.promise
+  })
+  const publishing = f.publish(f.header('first'), 'First')
+  await entered.promise
+  const replacement = f.replace()
+  const next = f.publish(f.header('second'), 'Second')
+  release.resolve(true)
+  await Promise.all([publishing, next])
+  expect(f.rows).toEqual([{ id: 'first' }, { id: 'second' }])
+  expect(f.flush).toHaveBeenLastCalledWith(replacement)
+  f.dispose()
+})
+
 it('awaits an accepted catalog flush before disposing its publication owner', async () => {
   const f = fixture()
   f.load()
@@ -112,4 +148,20 @@ it('awaits an accepted catalog flush before disposing its publication owner', as
   await publishing
   await closing
   expect(f.events).toHaveLength(1)
+})
+
+it('drops queued discovery on confirmed deletion and rechecks tombstones written by another Host', async () => {
+  const f = fixture()
+  await f.publish(f.header('announced'), 'Worker')
+  await f.publish(f.header('external'), 'Worker')
+  await f.publish(f.header('live'), 'Worker')
+  f.announce('announced')
+  f.deleted.add('external')
+  f.enable()
+  f.load()
+  await vi.waitFor(() => expect(f.flush).toHaveBeenCalledOnce())
+  f.deleted.add('parent')
+  await f.publish(f.header('late'), 'Worker')
+  expect(f.rows).toEqual([{ id: 'live' }])
+  await f.dispose()
 })

@@ -1,6 +1,7 @@
+import type {} from '@deepseek-ai/dsh-llm/types'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'acp-handoff': {
       kind: 'acp-handoff'
@@ -25,10 +26,19 @@ export interface AcpHandoffTarget {
 export interface AcpTransferLocation {
   readonly workspaceId: string | null
   readonly cwd: string
+  /** Only present for a worktree outside the placement directory. */
+  readonly mainDirectory?: string
+  /** Omitted for a single directory, including grants from before DSH 0.4. */
+  readonly environmentKey?: string
 }
 
 export function sameTransferLocation(actual: AcpTransferLocation | undefined, expected: AcpTransferLocation) {
-  return actual?.workspaceId === expected.workspaceId && actual.cwd === expected.cwd
+  return (
+    actual?.workspaceId === expected.workspaceId &&
+    actual.cwd === expected.cwd &&
+    actual.mainDirectory === expected.mainDirectory &&
+    actual.environmentKey === expected.environmentKey
+  )
 }
 
 export type AcpHandoffCommand =

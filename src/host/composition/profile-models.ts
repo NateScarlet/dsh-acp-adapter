@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from 'node:util'
 import type * as acp from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import type { AcpStubAgentConfig } from '../../domain/session/agent-config.ts'
 import type { AcpLogFields } from '../../domain/observability/logging.ts'
 import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
-import { acpLaunchEnvironment } from '../../domain/session/launch-fingerprint.ts'
+import { acpLaunchEnvironment, profileLauncher } from '../../domain/session/launch-fingerprint.ts'
 import { windowsAgentCommand } from '../../runtime/process/windows-npm-launch.ts'
 import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
 import {
@@ -25,14 +26,51 @@ import { acpSelectValues } from './session-controls.ts'
 import type { AcpProfileRuntime } from './profile-adapter.ts'
 
 export function snapshotProfile(profile: AcpStubAgentConfig | undefined): AcpStubAgentConfig | undefined {
-  return profile === undefined ? undefined : { ...profile, args: [...profile.args], env: { ...profile.env } }
+  if (profile === undefined) return undefined
+  return {
+    ...profile,
+    args: [...profile.args],
+    env: { ...profile.env },
+    ...(profile.modelDefaultReasoningEfforts && {
+      modelDefaultReasoningEfforts: { ...profile.modelDefaultReasoningEfforts },
+    }),
+  }
+}
+
+/** Changes to picker defaults refresh DSH metadata without replacing a probe or a live runtime. */
+export function sameReasoningDefaults(a: AcpStubAgentConfig, b: AcpStubAgentConfig): boolean {
+  return (
+    a.defaultReasoningEffort === b.defaultReasoningEffort &&
+    isDeepStrictEqual(a.modelDefaultReasoningEfforts, b.modelDefaultReasoningEfforts)
+  )
+}
+
+function reasoningDefaults(
+  config: AcpStubAgentConfig,
+  listedModel: string | undefined,
+  reasoning: LlmResolvedModelInfo['reasoning'],
+): LlmResolvedModelInfo['reasoning'] {
+  if (!reasoning || listedModel === undefined) return reasoning
+  const selection = acpModelSelection(listedModel)
+  if (selection.kind !== 'declared-model') return reasoning
+  const overrides = config.modelDefaultReasoningEfforts
+  const modelDefault = overrides && Object.hasOwn(overrides, selection.value) ? overrides[selection.value] : undefined
+  for (const preferred of [modelDefault, config.defaultReasoningEffort]) {
+    if (preferred === undefined) continue
+    const match = reasoning.efforts.find((effort) => effort.id === preferred)
+    if (match) return { ...reasoning, defaultEffort: match.id }
+  }
+  return reasoning
 }
 
 export interface ProfileGeneration {
   readonly id: string
   readonly config: AcpStubAgentConfig
   readonly probe: {
-    listModels(provider: string): Promise<readonly LlmModelInfo[]>
+    listModels(provider: string, onProgress?: () => void): Promise<readonly LlmModelInfo[]>
+    preferModel?(provider: string, model: string): void
+    waitForModel?(provider: string, model: string, preparing: boolean, signal?: AbortSignal): Promise<void>
+    close?(): Promise<void>
     probeSnapshot?(provider: string): AcpProbeCacheEntry | undefined
     probeInFlight?(provider: string, key: string): boolean
     invalidateProbe?(provider: string): void
@@ -65,7 +103,8 @@ export function createNativeProfileProbe(
         }),
     prepareProbe: async ({ config: probeConfig, argv }) => {
       const env = await acpLaunchEnvironment({ config: probeConfig })
-      const prefix = await windowsAgentCommand(probeConfig.command, env, subprocess.ok ? subprocess.seam : undefined)
+      const launcher = profileLauncher(profileId, probeConfig)
+      const prefix = await windowsAgentCommand(launcher, env, subprocess.ok ? subprocess.seam : undefined)
       const plan = buildAcpSpawnPlan({
         mode: 'danger-full-access',
         argv: [...prefix, ...argv.slice(1)],
@@ -91,6 +130,8 @@ const ACP_DEFAULT_CONTEXT_WINDOW = 1_048_576
 
 export class ProfileModelCatalog {
   private probeGeneration: ProfileGeneration | undefined
+  private readonly retiringProbes = new Set<Promise<void>>()
+  private closed = false
   private readonly discoveryListeners = new Set<() => void>()
   constructor(
     private readonly profileId: string,
@@ -103,6 +144,7 @@ export class ProfileModelCatalog {
       generation: ProfileGeneration,
     ) => LlmResolvedModelInfo['inputModalities'],
     private readonly launchIdentity: (profile: AcpStubAgentConfig) => string,
+    private readonly onModelsChanged: (provider: string) => void,
   ) {
     this.probeGeneration = this.generationOfSnapshot(snapshotProfile(readConfig()))
   }
@@ -132,9 +174,13 @@ export class ProfileModelCatalog {
   private async readModelCatalog(generation: ProfileGeneration, provider: string): Promise<readonly LlmModelInfo[]> {
     const before = generation.probe.probeSnapshot?.(provider)
     try {
-      return await generation.probe.listModels(provider)
+      return await generation.probe.listModels(provider, () => {
+        if (this.probeGeneration?.probe !== generation.probe) return
+        for (const listener of this.discoveryListeners) listener()
+        this.onModelsChanged(provider)
+      })
     } finally {
-      if (this.probeGeneration === generation && generation.probe.probeSnapshot?.(provider) !== before)
+      if (this.probeGeneration?.probe === generation.probe && generation.probe.probeSnapshot?.(provider) !== before)
         for (const listener of this.discoveryListeners) listener()
     }
   }
@@ -154,6 +200,39 @@ export class ProfileModelCatalog {
     for (const listener of this.discoveryListeners) listener()
   }
 
+  /** A replacement can start immediately. The adapter still owns the old
+   * process until its pending discovery RPCs and session cleanup settle. */
+  private retire(probe: ProfileGeneration['probe']): void {
+    const dispose = async () => {
+      if (probe.close) await probe.close()
+      else probe.invalidateProbe?.(`acp-${this.profileId}`)
+    }
+    const pending = dispose()
+    this.retiringProbes.add(pending)
+    void pending.then(
+      () => this.retiringProbes.delete(pending),
+      () => {
+        // Keep the rejection for close() to report after all siblings settle.
+      },
+    )
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    const generation = this.probeGeneration
+    this.probeGeneration = undefined
+    this.discoveryListeners.clear()
+    if (generation) this.retire(generation.probe)
+    const settled = await Promise.allSettled(this.retiringProbes)
+    this.retiringProbes.clear()
+    const failures = settled.filter((result) => result.status === 'rejected')
+    if (failures.length)
+      throw new AggregateError(
+        failures.map((result) => result.reason),
+        'ACP probe cleanup failed',
+      )
+  }
+
   async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const generation = this.currentProbeGeneration()
     if (generation === undefined)
@@ -161,18 +240,25 @@ export class ProfileModelCatalog {
         message: `ACP profile "${this.profileId}" is no longer configured`,
         code: 'ACP_UNKNOWN_PROFILE',
       })
-    return this.resolveModelForGeneration(provider, model, generation, signal)
+    return this.resolveModelForGeneration(provider, model, generation, signal, false)
   }
 
   generationOf(profile: AcpStubAgentConfig | undefined): ProfileGeneration | undefined {
-    if (profile === undefined) return undefined
+    if (this.closed || profile === undefined) return undefined
     // The runtime key is deliberately secret-free.  Keep the immutable launch
     // config in the generation value, but only expose a canonical fingerprint
     // hash in maps/errors so credentials can never become an index or log.
     const id = this.launchIdentity(profile)
-    if (this.probeGeneration?.id === id) return this.probeGeneration
+    if (this.probeGeneration?.id === id) {
+      // Keep an already prepared call's snapshot intact, including during discovery.
+      if (!sameReasoningDefaults(this.probeGeneration.config, profile))
+        this.probeGeneration = { ...this.probeGeneration, config: profile }
+      return this.probeGeneration
+    }
     const generation = this.generationOfSnapshot(profile)
+    const previous = this.probeGeneration
     this.probeGeneration = generation
+    if (previous && previous.probe !== generation?.probe) this.retire(previous.probe)
     return generation
   }
 
@@ -197,19 +283,23 @@ export class ProfileModelCatalog {
     model: string,
     generation: ProfileGeneration,
     signal?: AbortSignal,
+    preparing = true,
   ): Promise<LlmResolvedModelInfo> {
     const models = await this.readModelCatalog(generation, provider)
     if (signal?.aborted) signal.throwIfAborted()
     const found = models.find((entry) => entry.id === model)
+    if (found) await generation.probe.waitForModel?.(provider, model, preparing, signal)
+    signal?.throwIfAborted()
     // Reasoning on a managed route belongs to the selected model's live
     // session controls. A provider-wide probe describes a different session.
-    const reasoning = isAcpAgentManagedModel(model)
+    const advertised = isAcpAgentManagedModel(model)
       ? undefined
       : reasoningInfoFromConfigOptions(
           generation.probe.configOptionsForModel === undefined
             ? generation.probe.configOptions?.(provider)
             : generation.probe.configOptionsForModel(provider, model),
         )
+    const reasoning = reasoningDefaults(generation.config, found?.id, advertised)
     const { inputModalities: _probeModalities, ...identity } = found ?? { provider, id: model, name: model }
     const inputModalities = this.currentInputModalities(provider, model, generation)
     return {
@@ -229,6 +319,7 @@ export class ProfileModelCatalog {
 export async function convergeConfig(
   runtime: AcpProfileRuntime,
   options: Pick<GenerateOptions, 'model' | 'reasoningEffort' | 'signal'>,
+  beforeDispatch?: () => void,
 ): Promise<void> {
   // Legacy embedding fakes without the new runtime property are not an ACP
   // session implementation. Keep their existing contract; the real runtime
@@ -272,8 +363,9 @@ export async function convergeConfig(
         code: 'ACP_CONFIG_UNSUPPORTED',
       })
     try {
-      await runtime.setConfigOption(option.id, value, options.signal)
+      await runtime.setConfigOption(option.id, value, options.signal, beforeDispatch)
     } catch (error) {
+      if (error instanceof LlmError && error.code === 'ACP_MODEL_SWITCH_UNAVAILABLE') throw error
       throw LlmError.fromFailure(
         {
           ...(error instanceof LlmError ? error.failure : {}),

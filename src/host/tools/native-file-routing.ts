@@ -3,9 +3,11 @@ import type { EffectMeta, Events, Fiber } from '@deepseek-ai/cordis'
 import { createRequire } from 'node:module'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { AcpPatchTarget } from '../../domain/policy/permissions.ts'
 import { nativeFileToolNames, type NativeFileToolName } from '../../contract/delegation.ts'
 import type { StepToolAdmission } from './step-tool-admissions.ts'
 import { plainToolRecord } from '../../agents/mcp-tool.ts'
+import { hasLocalToolHost } from '../handoff/execution-host.ts'
 import { currentTool } from './current-tool.ts'
 import {
   moduleOf,
@@ -60,7 +62,7 @@ function localFilesystem(ctx: Context): 'bare' | 'sandbox' | undefined {
   return undefined
 }
 
-function registersFileTool(fiber: Fiber, name: NativeFileToolName): boolean {
+export function registersFileTool(fiber: Fiber, name: NativeFileToolName): boolean {
   const config = fiber.effectiveConfig
   if (typeof config !== 'object' || config === null) return false
   return name === 'apply_patch'
@@ -68,51 +70,83 @@ function registersFileTool(fiber: Fiber, name: NativeFileToolName): boolean {
     : Reflect.get(config, name) === true
 }
 
+function declaresSandboxRequest(definition: ToolDefinition, args: Record<string, unknown>): boolean {
+  const mode = args.sandbox_permissions
+  const fields = plainToolRecord(definition.parameters.properties)
+  const access = plainToolRecord(fields?.sandbox_permissions)
+  return (
+    (mode === 'workspace-write' || mode === 'danger-full-access') &&
+    typeof args.justification === 'string' &&
+    !!args.justification.trim() &&
+    access?.type === 'string' &&
+    Array.isArray(access.enum) &&
+    access.enum.includes(mode) &&
+    plainToolRecord(fields?.justification)?.type === 'string'
+  )
+}
+
 /** Parse only an unambiguous wire argument with the executing suite's own parser.
  * An Agent tool, scoped override or unknown provider may speak another patch dialect. */
-export function dshPatchSyntaxError(
+export function inspectDshPatch(
   ctx: Context,
   agent: Agent,
   definition: ToolDefinition | undefined,
   rawInput: unknown,
-): string | undefined {
+):
+  { ambiguous: true } | { error: string } | { targets: readonly AcpPatchTarget[]; humanReviewOnly?: true } | undefined {
   const args = plainToolRecord(rawInput)
   const input = args?.input
-  // Bound synchronous parsing of untrusted input. Larger patches keep normal approval.
+  // Missing bodies and unknown approval fields stay on the original human request.
   if (
     !args ||
     !Object.hasOwn(args, 'input') ||
-    Object.keys(args).length !== 1 ||
+    Object.keys(args).some(
+      (key) =>
+        key !== 'input' &&
+        key !== 'sandbox_permissions' &&
+        key !== 'justification' &&
+        !(key === 'toolSummary' && typeof args.toolSummary === 'string'),
+    ) ||
     typeof input !== 'string' ||
-    input.length > 262_144 ||
     !input.trim()
   )
-    return
-  if (definition?.name !== 'apply_patch') return
+    return { ambiguous: true }
+  // Sandbox requests must retain human review even if parsing or provenance checks fail.
+  const sandbox = Object.hasOwn(args, 'sandbox_permissions') || Object.hasOwn(args, 'justification')
+  const fallback = sandbox ? { ambiguous: true as const } : undefined
+  if (input.length > 262_144 || definition?.name !== 'apply_patch') return fallback
   const fileTools = nativeToolProvider(ctx, agent, definition, '@deepseek-ai/dsh-tool-fs', (owner) =>
     registersFileTool(owner, 'apply_patch'),
   )
-  if (!fileTools) return
+  if (!fileTools || (sandbox && !declaresSandboxRequest(definition, args))) return fallback
   try {
     const { parsePatch, PatchParseError } = createRequire(fileTools)('@deepseek-ai/dsh-fs-patch') as {
-      parsePatch(input: string): unknown
+      parsePatch(input: string): readonly AcpPatchTarget[]
       PatchParseError: new (...args: never[]) => Error & { lineNumber: number; reason: string }
     }
     try {
-      parsePatch(input)
+      // Keep operation order and both ends of a move, never hunk contents.
+      const targets = parsePatch(input).map(({ kind, path, moveTo }) => ({
+        kind,
+        path,
+        ...(moveTo !== undefined && { moveTo }),
+      }))
+      if (targets.length) return sandbox ? { targets, humanReviewOnly: true } : { targets }
     } catch (error) {
-      if (!(error instanceof PatchParseError)) return
+      // Preserve preflight's original authority. Extra fields permit a
+      // presentation hint, never a new automatic syntax denial.
+      if (Object.keys(args).length !== 1 || !(error instanceof PatchParseError)) return fallback
       // Some parser explanations interpolate a path. Only copy fixed header diagnostics.
       const detail =
         error.reason === "Expected '*** Begin Patch'" || error.reason === "Expected '*** End Patch'"
           ? ': ' + error.reason
           : ''
-      return 'Invalid patch at line ' + error.lineNumber + detail
+      return { error: 'Invalid patch at line ' + error.lineNumber + detail }
     }
   } catch {
     // An optional peer or its precise registration could not be verified.
-    return
   }
+  return fallback
 }
 
 /** DSH does not enumerate scoped ToolGuard callbacks. Its public Cordis
@@ -164,7 +198,8 @@ export function nativeFileRoutes(
     admission.agent !== agent ||
     admission.toolStep.agent !== agent ||
     !agent.ctx ||
-    !selected.some((name) => definitions.has(name))
+    !selected.some((name) => definitions.has(name)) ||
+    !hasLocalToolHost(ctx, agent.session)
   )
     return routed
 

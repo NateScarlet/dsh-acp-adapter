@@ -1,8 +1,18 @@
-import { createElement as h, useState, type ReactNode } from 'react'
-import { IconChevronDownOutlineMedium, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { createElement as h, useMemo, useState, type ReactNode } from 'react'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
+import {
+  IconChevronDownOutlineMedium,
+  IconLayersOutlineMedium,
+  Menu,
+  Switch,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { AcpSectionWire, AcpTranslate } from './AcpSection.ts'
 import type { AcpPanelSnapshot } from '../data/stores/panel-store.ts'
+import { approvalActor } from '../../contract/approval-review.ts'
 import type { ApprovalReviewSelection } from '../../contract/approval-review.ts'
+import { CODEBUDDY_REVIEW_VERSIONS } from '../../contract/codebuddy-review.ts'
+import { nativeReviewProvider } from '../../contract/review-source.ts'
+import { profileIcon } from './AgentIcon.ts'
 import css from './AcpSection.module.css'
 
 function reviewOptions({ settings, health }: AcpPanelSnapshot) {
@@ -10,12 +20,20 @@ function reviewOptions({ settings, health }: AcpPanelSnapshot) {
     const identity = row.reviewIdentity
     const profile = settings.agents[row.id]
     if (!identity || !profile) return []
-    return (row.devinReviewModels ?? row.openCodeReviewModels ?? []).map((model) => ({
+    return (row.reviewModels ?? row.devinReviewModels ?? row.openCodeReviewModels ?? []).map((model) => ({
       selection: { profileId: row.id, model: model.id, identity } satisfies ApprovalReviewSelection,
       id: JSON.stringify([row.id, model.id]),
       label: `${profile.name} · ${model.name}`,
     }))
   })
+  for (const { profileId, identity, name, models } of health.nativeReviewCatalogs ?? []) {
+    for (const model of models)
+      candidates.push({
+        selection: { profileId, identity, model: model.id },
+        id: JSON.stringify([profileId, model.id]),
+        label: `DSH · ${name} · ${model.name}`,
+      })
+  }
   const counts = new Map<string, number>()
   for (const item of candidates) counts.set(item.label, (counts.get(item.label) ?? 0) + 1)
   const choices = candidates.map((item) =>
@@ -59,17 +77,46 @@ export function ApprovalReviewPreference({
 }): ReactNode {
   const { settings, health } = snapshot
   const [menu, setMenu] = useState<'choose' | 'enable' | undefined>(undefined)
+  const [query, setQuery] = useState('')
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(false)
-  const { saved, choices, current } = reviewOptions(snapshot)
+  const { saved, choices, current } = useMemo(() => reviewOptions(snapshot), [snapshot])
+  const index = useMemo(
+    () =>
+      new TextSearchIndex(choices, ({ label, selection }) => ({
+        fuzzy: [label, selection.profileId, selection.model],
+      })),
+    [choices],
+  )
   const single = choices.length === 1 && !saved ? choices[0] : undefined
   const selection = current ?? single
+  const selectedId = current?.selection.profileId ?? (!settings.aiApproval ? single?.selection.profileId : undefined)
+  const icon = (id: string) =>
+    nativeReviewProvider(id) ? h(IconLayersOutlineMedium, { size: 16 }) : profileIcon(id, settings.agents[id])
+  const search =
+    choices.length > 7
+      ? {
+          value: query,
+          onChange: setQuery,
+          label: t('reviewSearch'),
+          clearLabel: t('catalogClear'),
+          emptyMessage: t('reviewSearchEmpty'),
+          skipAutoFocusOnTouch: true,
+        }
+      : undefined
+  const visible =
+    search && query.trim()
+      ? index.search(query)
+      : search && current
+        ? [current, ...choices.filter((item) => item !== current)]
+        : choices
   const askBeforeDecline =
     settings.highRiskAction === 'ask' || (settings.highRiskAction === undefined && settings.aiApproval)
   const disabled = readOnly || saving
   const unavailable = health.status === 'ready' && !choices.length
   const save = async (write: () => Promise<string | undefined>) => {
     setMenu(undefined)
+    setQuery('')
     setFailed(false)
     setSaving(true)
     try {
@@ -81,8 +128,11 @@ export function ApprovalReviewPreference({
     }
   }
   const catalogReported = health.rows.some(
-    (row) => row.devinReviewModels !== undefined || row.openCodeReviewModels !== undefined,
+    (row) =>
+      row.reviewModels !== undefined || row.devinReviewModels !== undefined || row.openCodeReviewModels !== undefined,
   )
+  const missing = settings.aiApproval && saved && !current && health.status === 'ready'
+  const openModels = !readOnly && !health.localReviewUnavailable && (unavailable || missing) && panel.openModelSettings
   let unavailableHint: string | undefined
   if (health.localReviewUnavailable) unavailableHint = t('aiApprovalUnavailable')
   else if (unavailable && (!saved || !settings.aiApproval)) {
@@ -136,12 +186,18 @@ export function ApprovalReviewPreference({
           dense: true,
           autoFocus: true,
           minWidthFromAnchor: true,
-          listClassName: css.reviewModelMenu,
+          className: css.addMenu ?? '',
+          listClassName: css.catalogMenu,
           selectedId: current?.id ?? (!settings.aiApproval ? single?.id : undefined),
-          items: choices.map(({ id, label }) => ({ id, label })),
-          onClose: () => setMenu(undefined),
+          search,
+          maxVisibleRows: 7,
+          items: visible.map(({ id, label, selection }) => ({ id, label, icon: icon(selection.profileId) })),
+          onClose: () => {
+            setMenu(undefined)
+            setQuery('')
+          },
           onSelect: (id: string) => {
-            const item = choices.find((c) => c.id === id)
+            const item = visible.find((c) => c.id === id)
             if (item) void save(() => panel.selectReviewModel(item.selection, menu === 'enable'))
           },
           anchor: h(
@@ -154,14 +210,18 @@ export function ApprovalReviewPreference({
               'aria-describedby': 'dsh-acp-review-model-value',
               'aria-haspopup': 'menu',
               'aria-expanded': menu !== undefined,
-              onClick: () => setMenu(menu === undefined ? 'choose' : undefined),
+              onClick: () => {
+                setQuery('')
+                setMenu(menu === undefined ? 'choose' : undefined)
+              },
             },
             h(
               'span',
               { id: 'dsh-acp-review-model-value', className: css.reviewModelValue },
+              selectedId && icon(selectedId),
               current?.label ??
                 (saved
-                  ? `${settings.agents[saved.profileId]?.name ?? saved.profileId} · ${saved.model}`
+                  ? `${saved.profileId} · ${saved.model}`
                   : settings.aiApproval
                     ? t('reviewLegacy')
                     : (single?.label ?? t('reviewChoose'))),
@@ -170,8 +230,32 @@ export function ApprovalReviewPreference({
           ),
         }),
       ),
-    settings.aiApproval && saved && !current && health.status === 'ready'
-      ? h('p', { className: css.notice }, t('reviewModelMissing'))
+    missing ? h('p', { className: css.notice }, t('reviewModelMissing')) : null,
+    openModels &&
+      h('button', { type: 'button', className: css.modelSettingsLink, onClick: openModels }, t('openModelSettings')),
+    settings.aiApproval &&
+      current &&
+      (saved?.includeClaude ||
+        Object.entries(settings.agents).some(([id, profile]) => approvalActor(id, profile) === 'claude'))
+      ? h(
+          'div',
+          { className: css.preferenceRow },
+          h(
+            'div',
+            null,
+            h('span', { className: css.fieldLabel }, t('reviewClaude')),
+            h('p', { className: css.hint }, t('reviewClaudeHelp')),
+          ),
+          h(Switch, {
+            label: t('reviewClaude'),
+            checked: saved?.includeClaude === true,
+            disabled,
+            onChange: (includeClaude: boolean) =>
+              void save(() =>
+                panel.selectReviewModel({ ...current.selection, ...(includeClaude && { includeClaude }) }, false),
+              ),
+          }),
+        )
       : null,
     settings.aiApproval
       ? h(
@@ -186,6 +270,24 @@ export function ApprovalReviewPreference({
           }),
         )
       : null,
+    !health.localReviewUnavailable &&
+      !readOnly &&
+      h(
+        'details',
+        { className: css.preferenceDetails },
+        h(
+          'summary',
+          null,
+          t('reviewSourceHelp'),
+          h(IconChevronDownOutlineMedium, { className: css.chevron, size: 14 }),
+        ),
+        h(
+          'div',
+          { className: css.advancedFields },
+          h('p', { className: css.hint }, t('reviewSourceSetup')),
+          h('p', { className: css.hint }, t('reviewSourceLimits', { version: CODEBUDDY_REVIEW_VERSIONS.join(' / ') })),
+        ),
+      ),
     failed ? h('p', { className: css.error, role: 'alert' }, t('reviewSaveFailed')) : null,
   )
 }

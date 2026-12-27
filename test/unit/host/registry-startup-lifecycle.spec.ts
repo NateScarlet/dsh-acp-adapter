@@ -46,6 +46,36 @@ async function fixture() {
 }
 
 describe('ACP registry startup ownership', () => {
+  it('disposes even when JSONL startup directory enumeration ignores cancellation', async () => {
+    const { ctx, home, install, sidecar } = await fixture()
+    const storage = new JsonlSessionPersistence(ctx, { root: home, compression: 'none' })
+    ctx.provide('sessionProjectionCache', {} as never)
+    ctx.provide('sessionController', {} as never)
+    ctx.provide('workspaceRegistry', { archivedSessionIds: [] } as never)
+    ctx.provide('sessions', { get: () => undefined } as never)
+    const store = Sidecar.createAcpSidecar({ root: join(home, 'dsh-acp'), warn: vi.fn() })
+    sidecar.mockReturnValueOnce(store)
+    vi.spyOn(store, 'listBindings').mockResolvedValue([{ dshSessionId: 'older', binding: {} as never }])
+    const entered = Promise.withResolvers<AbortSignal>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(storage, 'list').mockImplementationOnce(async (options) => {
+      entered.resolve(options!.signal!)
+      await release.promise
+      throw new Error('late failure')
+    })
+    const stat = vi.spyOn(storage, 'stat')
+    const mounted = await install()
+    const signal = await entered.promise
+    try {
+      await mounted.dispose()
+      expect(signal.aborted).toBe(true)
+    } finally {
+      release.resolve()
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(stat).not.toHaveBeenCalled()
+  })
+
   it('keeps startup nonblocking and finishes releasing the history repair writer before remount', async () => {
     const { ctx, home, install } = await fixture()
     const storage = new JsonlSessionPersistence(ctx, { root: home, compression: 'none' })
@@ -103,14 +133,15 @@ describe('ACP registry startup ownership', () => {
     await next.dispose()
   })
 
-  it('does not acquire Sidecar when fork projection registration fails', async () => {
+  it('does not acquire Sidecar when session facts projection registration fails', async () => {
     const { ctx, install, sidecar } = await fixture()
     await ctx.sessionProjections.register({
-      key: 'acpForkDelegation',
+      key: 'acpPlanDock',
       stateVersion: 99,
-      stateSchema: z.object({ completed: z.boolean(), active: z.boolean() }),
-      init: () => ({ completed: false, active: false }),
+      stateSchema: z.null(),
+      init: () => null,
       apply: (state) => state,
+      wire: { viewSchema: z.null(), view: (state) => state, summary: false },
     })
     const loading = install()
     await expect(loading.await()).rejects.toThrow('already registered at stateVersion 99')
@@ -118,7 +149,7 @@ describe('ACP registry startup ownership', () => {
     await loading.dispose()
   })
 
-  it('does not acquire Sidecar after disposal during fork projection readiness', async () => {
+  it('does not acquire Sidecar after disposal during session facts projection readiness', async () => {
     const { install, sidecar } = await fixture()
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -127,7 +158,7 @@ describe('ACP registry startup ownership', () => {
       new Proxy(register, {
         async apply(target, receiver, args) {
           const handle = await Reflect.apply(target, receiver, args)
-          if (args[0].key === 'acpForkDelegation') {
+          if (args[0].key === 'acpPlanDock') {
             entered.resolve()
             await release.promise
           }

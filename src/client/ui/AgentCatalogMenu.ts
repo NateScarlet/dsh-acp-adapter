@@ -1,9 +1,11 @@
-import { createElement as h, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { IconPlusOutlineMedium, Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import { draftFromCatalogEntry, emptyDraft, type AgentDraft } from '../data/logic.ts'
 import { catalogEntries, type AcpCatalogEntry } from '../data/catalog.ts'
 import type { AcpTranslate } from './agent-settings-types.ts'
 import { adapterPackage } from './portal-scope.ts'
+import { AgentIcon } from './AgentIcon.ts'
 import css from './AcpSection.module.css'
 
 export function AgentCatalogMenu({
@@ -59,12 +61,17 @@ export function AgentCatalogMenu({
     }
   }, [addMenuOpen, addTrigger])
   const customAgentItemId = 'custom'
-  const needle = query.trim().toLowerCase()
-  const entries = addMenuOpen
-    ? catalogEntries().filter((entry) =>
-        [entry.name, entry.id, entry.command].some((field) => field.toLowerCase().includes(needle)),
-      )
-    : []
+  const catalog = useMemo(
+    () =>
+      addMenuOpen
+        ? new TextSearchIndex(catalogEntries(), (entry) => ({
+            fuzzy: [entry.name, entry.id],
+            substring: [entry.command],
+          }))
+        : undefined,
+    [addMenuOpen],
+  )
+  const entries = catalog?.search(query) ?? []
   const verified = entries.filter((entry) => entry.verification === 'adapter-tested')
   const unverified = entries.filter((entry) => entry.verification === 'unverified')
   const catalogItem = (entry: AcpCatalogEntry) => ({
@@ -72,8 +79,9 @@ export function AgentCatalogMenu({
     label: h(
       'span',
       { className: css.catalogEntry, title: entry.name },
-      h('span', { className: css.catalogName }, entry.name),
-      entry.version === undefined ? null : h('span', { className: css.catalogVersion }, ` · ${entry.version}`),
+      h(AgentIcon, { id: entry.id, size: 17 }),
+      h('span', { className: css.catalogName, 'data-acp-catalog-name': '' }, entry.name),
+      entry.version === undefined ? null : h('span', { className: css.catalogVersion }, entry.version),
     ),
   })
   return h(Menu, {
@@ -118,7 +126,15 @@ export function AgentCatalogMenu({
       ...unverified.map(catalogItem),
     ],
     footer: [
-      { id: customAgentItemId, label: h('span', { className: css.catalogEntry, ref: addFooter }, t('addCustom')) },
+      {
+        id: customAgentItemId,
+        label: h(
+          'span',
+          { className: css.catalogEntry, ref: addFooter },
+          h(IconPlusOutlineMedium, { size: 16 }),
+          t('addCustom'),
+        ),
+      },
     ],
     onClose: () => {
       setAddMenuOpen(false)

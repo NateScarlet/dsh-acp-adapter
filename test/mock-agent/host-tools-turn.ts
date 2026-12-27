@@ -47,6 +47,11 @@ export async function hostToolsTurn(
     if (!tool) throw new Error('Native DSH tool was not discovered automatically')
     const codex = process.env.MOCK_PROFILE === 'codex'
     const shellArgs = { command: 'printf E2E_DSH_BASH_OK', description: 'Verify native command approval' }
+    const files = [
+      { path: 'delivery.txt', description: 'ACP delivery through native DSH' },
+      ...(codex && present ? [{ path: 'sales.xlsx', description: 'Sales report' }] : []),
+    ]
+    const args = shell ? shellArgs : present ? { files } : {}
     const toolCall = {
       toolCallId: 'host-plugin',
       name: `mcp__${server.name}__${tool.name}`,
@@ -54,9 +59,10 @@ export async function hostToolsTurn(
       kind: 'other',
       status: 'pending',
       rawInput: {},
-      ...(shell ? { name: null, title: `Calling ${tool.name} from ${server.name}`, rawInput: shellArgs } : {}),
+      ...(shell ? { title: `Calling ${tool.name} from ${server.name}`, rawInput: shellArgs } : {}),
+      ...(prompt.includes('E2E_HOST_BASH_TITLE_ONLY') ? { name: null } : {}),
       ...(codex
-        ? { _meta: { is_mcp_tool_call: true }, rawInput: { server: server.name, tool: tool.name, arguments: {} } }
+        ? { _meta: { is_mcp_tool_call: true }, rawInput: { server: server.name, tool: tool.name, arguments: args } }
         : {}),
     }
     sendUpdate(session.id, { sessionUpdate: 'tool_call', ...toolCall })
@@ -96,26 +102,17 @@ export async function hostToolsTurn(
       })
       if (answer.outcome?.optionId !== 'allow') throw new Error('Fixture permission rejected')
     }
-    const result = CallToolResultSchema.parse(
-      await client.callTool({
-        name: tool.name,
-        ...(shell
-          ? { arguments: shellArgs }
-          : present
-            ? { arguments: { files: [{ path: 'delivery.txt', description: 'ACP delivery through native DSH' }] } }
-            : {}),
-      }),
-    )
+    const result = CallToolResultSchema.parse(await client.callTool({ name: tool.name, arguments: args }))
     if (result.isError) throw new Error(`Native tool failed: ${JSON.stringify(result)}`)
     if (present) {
-      // Alpha.2 present reports the canonical absolute path; the bridge exposes rendered MCP content.
+      // The native tool reports one canonical path per delivery.
       const expectedPath = realpathSync(resolve(session.cwd, 'delivery.txt'))
       const presented = result.content
         .flatMap((block) => (block.type === 'text' ? block.text.split('\n') : []))
         .filter((line) => line.startsWith('Presented '))
       if (
-        presented.length !== 1 ||
-        presented[0] !== `Presented ${expectedPath}` ||
+        presented.length !== files.length ||
+        files.some(({ path }, i) => presented[i] !== `Presented ${realpathSync(resolve(session.cwd, path))}`) ||
         readFileSync(expectedPath, 'utf8') !== 'NATIVE_ACP_DELIVERY_CONTENT\n'
       )
         throw new Error(`Unexpected native delivery result: ${JSON.stringify(result)}`)

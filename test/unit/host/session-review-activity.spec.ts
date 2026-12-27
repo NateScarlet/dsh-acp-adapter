@@ -2,8 +2,13 @@ import { expect, it, vi } from 'vitest'
 import { SessionReviewActivity } from '../../../src/host/approval-review/session-activity.ts'
 
 import { approvalReviewAgent } from '../../../src/contract/approval-review.ts'
+import { cliReviewer } from '../../../src/contract/review-cli.ts'
 
 const connected = { peer: { name: 'OpenCode', version: 'custom-build' }, originVerified: true }
+
+it('does not offer Antigravity ACP as an isolated review source', () => {
+  expect(cliReviewer('antigravity', { name: 'Antigravity', command: 'agy', args: ['acp'], env: {} })).toBeUndefined()
+})
 
 it('separates a manual-only actor and an unavailable reviewer from a ready connection', () => {
   const activity = new SessionReviewActivity(vi.fn())
@@ -34,6 +39,26 @@ it('separates a manual-only actor and an unavailable reviewer from a ready conne
     state: 'manual',
     reason: 'agent',
   })
+})
+
+it('distinguishes an eligible Claude actor awaiting consent from an unsupported version', () => {
+  const activity = new SessionReviewActivity(vi.fn())
+  const view = (enabled: boolean, version = '0.119.2') =>
+    activity.snapshot(
+      's',
+      {
+        ...connected,
+        peer: { name: '@agentclientprotocol/claude-agent-acp', title: 'Claude Agent', version },
+      },
+      'claude',
+      true,
+      'sonnet',
+      false,
+      enabled,
+    )
+  expect(view(false)).toEqual({ state: 'manual', reason: 'claude-opt-in' })
+  expect(view(true)).toEqual({ state: 'ready', model: 'sonnet' })
+  expect(view(true, '0.99.0')).toEqual({ state: 'manual', reason: 'agent' })
 })
 
 it('shows only active attempts in their session and discards a late result after abort, replacement or reset', () => {

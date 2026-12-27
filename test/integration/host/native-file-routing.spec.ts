@@ -1,11 +1,19 @@
 import type * as acp from '@agentclientprotocol/sdk'
-import type { AcpPermissionFeedback } from '../../../src/domain/policy/permissions.ts'
+import type { AcpNativeApprovalService, AcpPermissionFeedback } from '../../../src/domain/policy/permissions.ts'
+import type { AcpPermissionQuestionService } from '../../../src/domain/policy/elicitation.ts'
+import { questionTextIn } from '../../../src/contract/permission-question.ts'
+import { profilePermissionHandlers } from '../../../src/host/composition/profile-permissions.ts'
+import { SessionReviewActivity } from '../../../src/host/approval-review/session-activity.ts'
 import { resolvePromptPermission } from '../../../src/runtime/session/prompt-permission.ts'
-import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createDetachedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import { createRequire } from 'node:module'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { rename } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -21,15 +29,22 @@ import * as SearchTools from '@deepseek-ai/dsh-tool-fs-search'
 import * as TodoTool from '@deepseek-ai/dsh-tool-todo'
 import * as NativeRoot from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { ToolExecutionPipeline, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import type { NativeFileToolName } from '../../../src/contract/delegation.ts'
 import { nativeFileToolNames } from '../../../src/contract/delegation.ts'
 import { createDshToolBridge, createDshToolBridgeKey } from '../../../src/host/tools/bridge.ts'
+import { createAcpFileSystemFactory } from '../../../src/runtime/client-capabilities/filesystem.ts'
+import {
+  beginFileSession,
+  localFileObservations,
+  withFileObservations,
+} from '../../../src/host/tools/file-observations.ts'
 import { AcpSessionFacts } from '../../../src/host/composition/session-facts.ts'
 import { installSessionQueryGuard } from '../../../src/host/tools/session-query-guard.ts'
+import { hasLocalToolHost } from '../../../src/host/handoff/execution-host.ts'
 import { registerNonFileGuard } from '../../../src/host/tools/native-file-routing.ts'
 
 const cleanup: Array<() => Promise<unknown>> = []
@@ -126,16 +141,316 @@ async function localHost(Filesystem = OfficialLocalFileSystem, Subprocess = Loca
 
 type LocalHost = Awaited<ReturnType<typeof localHost>>
 
-async function mountExecHost(f: LocalHost, config: { allowHostSwitch?: boolean; style?: string } = {}) {
+const offline = { kind: 'exec-host', id: 'offline-build', cwd: '/build' } as const
+
+it('pairs each program child with its own read window and keeps the guard for later programs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-program-'))
+  cleanup.push(async () => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const file_path = join(dir, 'program.txt')
+  const original = 'first\nold'
+  const edited = 'first\nUSER'
+  writeFileSync(file_path, original)
+  const { ctx, agent } = await localHost()
+  const pipeline = new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) })
+  const program = async (root: string, work: () => Promise<void>) => {
+    await withFileObservations(ctx, agent.session, root, 'run_code', {}, async () => {
+      await work()
+      return { results: [], additionalContexts: [], concluded: false }
+    })
+  }
+  let n = 0
+  const child = async (root: string, name: string, args: Record<string, unknown>) => {
+    const prepared = await pipeline.prepare({
+      agent,
+      callId: (root + ':ptc:' + String(n++)) as never,
+      rootCallId: root as never,
+      name,
+      arguments: { file_path, ...args },
+      signal: new AbortController().signal,
+    })
+    const result = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
+    return pipeline.complete(prepared.exec, result)
+  }
+  await program('first', async () => {
+    expect((await child('first', 'read', {})).isError).not.toBe(true)
+  })
+  writeFileSync(file_path, edited)
+  await program('second', async () => {
+    expect((await child('second', 'read', { limit: 1 })).isError).not.toBe(true)
+    expect((await child('second', 'write', { content: original })).isError).toBe(true)
+    expect(readFileSync(file_path, 'utf8')).toBe(edited)
+    expect((await child('second', 'read', {})).isError).not.toBe(true)
+    expect((await child('second', 'write', { content: edited + ' merged' })).isError).not.toBe(true)
+  })
+  expect(readFileSync(file_path, 'utf8')).toBe(edited + ' merged')
+})
+
+// A = ACP, M = DSH MCP, R = restored Agent memory with no live Host observations.
+it.each(['AA', 'MM', 'AM', 'MA', 'RA', 'RM'])(
+  'guards user edits through %s across connections and partial rereads',
+  async (mode) => {
+    const dir = mkdtempSync(join(tmpdir(), 'acp-mixed-'))
+    cleanup.push(async () => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const file_path = join(dir, '订单 甲.txt')
+    const original = 'row\n'.repeat(10) + 'old\n'
+    const user = original.replace('old', 'USER-11')
+    writeFileSync(file_path, original)
+    const f = await localHost()
+    const factory = createAcpFileSystemFactory({
+      profileId: 'test',
+      observations: localFileObservations(f.agent.session),
+    })
+    const params = { sessionId: 'file-session', path: file_path }
+    beginFileSession(f.agent.session, mode[0] === 'R')
+    const first = factory()
+    if (mode[0] === 'A') expect((await first.readTextFile(params)).content).toBe(original)
+    else if (mode[0] === 'M')
+      expect((await (await f.open()).client.callTool({ name: 'read', arguments: { file_path } })).isError).not.toBe(
+        true,
+      )
+    first.dispose()
+    writeFileSync(file_path, user)
+    beginFileSession(f.agent.session, true)
+    const acp = factory()
+    cleanup.push(async () => acp.dispose())
+    const { client } = await f.open()
+    const read = async (limit?: number) => {
+      if (mode[1] === 'A') return (await acp.readTextFile({ ...params, limit: limit ?? null })).content
+      const result = await client.callTool({ name: 'read', arguments: { file_path, limit } })
+      expect(result.isError).not.toBe(true)
+      return JSON.stringify(result.content)
+    }
+    const write = async (content: string) => {
+      if (mode[1] === 'A') return acp.writeTextFile({ ...params, content })
+      const result = await client.callTool({ name: 'write', arguments: { file_path, content } })
+      if (result.isError) throw new Error(JSON.stringify(result.content))
+    }
+    await expect(write(original)).rejects.toThrow(/change|read/i)
+    expect(await read(10)).not.toContain('USER-11')
+    await expect(write(original)).rejects.toThrow(/change|read/i)
+    expect(readFileSync(file_path, 'utf8')).toBe(user)
+    expect(await read()).toContain('USER-11')
+    await write(user + 'merged')
+    expect(readFileSync(file_path, 'utf8')).toBe(user + 'merged')
+    // A confirmed absence authorizes creation, never replacement.
+    const missing = async () => {
+      if (mode[0] === 'A') await expect(acp.readTextFile(params)).rejects.toThrow(/ENOENT/)
+      else expect((await client.callTool({ name: 'read', arguments: { file_path } })).isError).toBe(true)
+    }
+    rmSync(file_path)
+    await missing()
+    await write('recreated')
+    rmSync(file_path)
+    await missing()
+    writeFileSync(file_path, user)
+    await expect(write(original)).rejects.toThrow()
+    expect(readFileSync(file_path, 'utf8')).toBe(user)
+  },
+)
+
+it('accepts a complete paged reread after restart only for the same file version and interface', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-pages-'))
+  cleanup.push(async () => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const file_path = join(dir, 'ledger.txt')
+  const host = await localHost()
+  beginFileSession(host.agent.session, true)
+  const acp = createAcpFileSystemFactory({
+    profileId: 'test',
+    observations: localFileObservations(host.agent.session),
+  })()
+  cleanup.push(async () => acp.dispose())
+  const { client } = await host.open()
+  const read = async (offset: number, limit?: number) => {
+    const result = await client.callTool({ name: 'read', arguments: { file_path, offset, limit } })
+    expect(result.isError).not.toBe(true)
+    return JSON.stringify(result.content)
+  }
+  const write = (content: string) => client.callTool({ name: 'write', arguments: { file_path, content } })
+  const params = { sessionId: 'pages', path: file_path }
+  const clipped = 'start\n' + 'x'.repeat(2100) + 'USER'
+  writeFileSync(file_path, clipped)
+  await read(1, 1)
+  expect(await read(2)).toContain('line truncated')
+  expect((await write('missing hidden text')).isError).toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(clipped)
+  const latest = 'row\n'.repeat(2000) + 'USER'
+  writeFileSync(file_path, latest.replace('USER', 'old'))
+  await read(1)
+  writeFileSync(file_path, latest)
+  expect(await read(2001)).toContain('USER')
+  expect((await write('stale version')).isError).toBe(true)
+  await read(1, 1999)
+  await read(2001)
+  expect((await write('gap')).isError).toBe(true)
+  await acp.readTextFile({ ...params, line: 2000 })
+  await expect(acp.writeTextFile({ ...params, content: 'mixed pages' })).rejects.toThrow()
+  expect((await write('mixed pages')).isError).toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(latest)
+  expect(await read(1)).not.toContain('USER')
+  expect(await read(2001)).toContain('USER')
+  expect((await write(latest + ' merged')).isError).not.toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(latest + ' merged')
+  writeFileSync(file_path, latest + ' external edit')
+  expect((await write('conflict')).isError).toBe(true)
+  await read(1)
+  await read(2001)
+  expect((await write(latest + ' external edit merged')).isError).not.toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(latest + ' external edit merged')
+})
+
+it.each(['AM', 'MA', 'MM'])(
+  'serializes publication across independent ACP and DSH writers (%s) without blocking unrelated files',
+  async (order) => {
+    const dir = mkdtempSync(join(tmpdir(), 'acp-race-'))
+    cleanup.push(async () => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const shared = join(dir, 'shared.txt')
+    const other = join(dir, 'other.txt')
+    writeFileSync(shared, 'base')
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const pause = async () => {
+      entered.resolve()
+      await release.promise
+    }
+    const writer = async (api: string, first: boolean) => {
+      if (api === 'A') {
+        const acp = createAcpFileSystemFactory({
+          profileId: 'test',
+          io: {
+            rename: async (from, to) => {
+              if (first) await pause()
+              await rename(from, to)
+            },
+          },
+        })()
+        cleanup.push(async () => acp.dispose())
+        return {
+          read: () => acp.readTextFile({ sessionId: 'a', path: shared }),
+          write: (path: string, content: string) => acp.writeTextFile({ sessionId: 'a', path, content }),
+        }
+      }
+      const host = await localHost()
+      if (first) (host.ctx.fs as OfficialLocalFileSystem).internals.inspectTemp = pause
+      const { client } = await host.open()
+      const run = async (name: string, args: Record<string, string>) => {
+        const reply = await client.callTool({ name, arguments: args })
+        if (reply.isError) throw new Error(JSON.stringify(reply.content))
+      }
+      return {
+        read: () => run('read', { file_path: shared }),
+        write: (file_path: string, content: string) => run('write', { file_path, content }),
+      }
+    }
+    const first = await writer(order.charAt(0), true)
+    const second = await writer(order.charAt(1), false)
+    await Promise.all([first.read(), second.read()])
+    const writing = first.write(shared, 'first')
+    try {
+      await Promise.race([entered.promise, writing])
+      await second.write(other, 'independent')
+      await expect(second.write(shared, 'second')).rejects.toThrow(/change|read/i)
+      expect(readFileSync(shared, 'utf8')).toBe('base')
+    } finally {
+      release.resolve()
+      await writing
+    }
+    expect(readFileSync(other, 'utf8')).toBe('independent')
+    await expect(second.write(shared, 'stale')).rejects.toThrow(/change|read/i)
+    expect(readFileSync(shared, 'utf8')).toBe('first')
+    await second.read()
+    await second.write(shared, 'first + second')
+    expect(readFileSync(shared, 'utf8')).toBe('first + second')
+  },
+)
+
+it('reserves a local file only after policy decisions and releases it even without a tool result', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-policy-'))
+  cleanup.push(async () => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { ctx, agent } = await localHost()
+  const path = join(dir, 'shared.txt')
+  writeFileSync(path, 'base')
+  const target = await ctx.fs.resolve(path)
+  const acp = createAcpFileSystemFactory({ profileId: 'test' })()
+  cleanup.push(async () => acp.dispose())
+  const params = { sessionId: 'second', path }
+  await acp.readTextFile(params)
+  const write = (content: string) => acp.writeTextFile({ ...params, content })
+  const remove = ctx.on('fs/write-intent', async (_target, _actor, next) => {
+    await write('during policy')
+    return next()
+  })
+  const actor = { agent, callId: 'first', name: 'write' }
+  await expect(
+    withFileObservations(ctx, agent.session, actor.callId, actor.name, {}, async () => {
+      await ctx.waterfall('fs/write-intent', target, actor, () => undefined)
+      await expect(write('interleaved')).rejects.toThrow(/concurrent file change/)
+      throw new Error('dispatch interrupted')
+    }),
+  ).rejects.toThrow('dispatch interrupted')
+  remove()
+  expect(readFileSync(path, 'utf8')).toBe('during policy')
+  await write('after interruption')
+  // A remote execution must not reserve a local file even with an identical opaque key.
+  await withFileObservations(ctx, agent.session, actor.callId, actor.name, {}, async () => {
+    await ctx.waterfall('fs/write-intent', target, { ...actor, host: offline }, () => undefined)
+    await write('during remote edit')
+    return { results: [], additionalContexts: [], concluded: false }
+  })
+  expect(readFileSync(path, 'utf8')).toBe('during remote edit')
+})
+
+it('preserves a user edit beyond a preview through the DSH MCP bridge, even across a new connection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-observed-'))
+  cleanup.push(async () => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const file_path = join(dir, '订单 甲.txt')
+  const original = 'row\n'.repeat(10) + 'old\n'
+  const user = original.replace('old', 'USER-11')
+  writeFileSync(file_path, original)
+  const f = await localHost()
+  const first = await f.open()
+  const read = (client: Client, limit?: number) => client.callTool({ name: 'read', arguments: { file_path, limit } })
+  const write = (client: Client, content: string) =>
+    client.callTool({ name: 'write', arguments: { file_path, content } })
+  expect((await read(first.client)).isError).not.toBe(true)
+  writeFileSync(file_path, user)
+  expect((await write(first.client, original)).isError).toBe(true)
+  const next = await f.open()
+  expect((await read(next.client, 10)).isError).not.toBe(true)
+  expect((await write(next.client, original)).isError).toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(user)
+  expect((await read(next.client)).isError).not.toBe(true)
+  expect((await write(next.client, user + 'merged')).isError).not.toBe(true)
+  expect(readFileSync(file_path, 'utf8')).toBe(user + 'merged')
+  expect((await write(next.client, user + 'again')).isError).not.toBe(true)
+  const removePolicy = f.ctx.on('fs/write-intent', async () => ({ kind: 'createIfAbsent' }))
+  expect((await write(next.client, 'blocked')).isError).toBe(true)
+  removePolicy()
+  expect(readFileSync(file_path, 'utf8')).toBe(user + 'again')
+})
+
+async function mountExecHost(f: LocalHost, config: { style?: string } = {}) {
   const host = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json'))
   const bundle = pathToFileURL(host.resolve('@deepseek-ai/dsh-client-ui-exec-host/package.json')).href
   await f.ctx.plugin(Loader, { baseUrl: bundle })
   await f.ctx.loader.create({ name: '@deepseek-ai/dsh-exec-host' })
   const routing = await f.ctx.loader.create({
-    name: '@deepseek-ai/dsh-tool-exec-host',
+    name: '@deepseek-ai/dsh-exec-host-policy',
     config,
   })
   await f.ctx.loader.await()
+  expect(f.ctx.execHostPolicy.canSwitchHosts(f.agent.session)).toBe(false)
   f.refresh()
   return routing
 }
@@ -152,16 +467,24 @@ async function patchApproval(wireProfile?: string, host?: LocalHost) {
     rawInput: unknown,
     {
       tool = name,
+      title,
+      kind,
       options = [allow, reject],
       revoke = false,
       metadata,
       snapshot = malformed,
+      snapshotTitle,
+      handler,
     }: {
-      tool?: string
+      tool?: string | null
+      title?: string
+      kind?: acp.ToolCallUpdate['kind']
       options?: acp.PermissionOption[]
       revoke?: boolean | (() => Promise<void>)
       metadata?: acp.ToolCallUpdate['_meta']
       snapshot?: unknown
+      snapshotTitle?: string
+      handler?: Parameters<typeof resolvePromptPermission>[1]['handler']
     } = {},
   ) => {
     const feedback: AcpPermissionFeedback[] = []
@@ -170,14 +493,23 @@ async function patchApproval(wireProfile?: string, host?: LocalHost) {
     const result = await resolvePromptPermission(
       {
         sessionId: 'patch',
-        toolCall: { toolCallId: 'one', name: tool, rawInput, ...(metadata && { _meta: metadata }) },
+        toolCall: {
+          toolCallId: 'one',
+          name: tool,
+          ...(title && { title }),
+          ...(kind && { kind }),
+          rawInput,
+          ...(metadata && { _meta: metadata }),
+        },
         options,
       },
       {
         lease: () => lease,
         signal: new AbortController().signal,
         review: undefined,
-        snapshots: new Map([['one', { toolCallId: 'one', rawInput: snapshot }]]),
+        snapshots: new Map([
+          ['one', { toolCallId: 'one', rawInput: snapshot, ...(snapshotTitle && { title: snapshotTitle }) }],
+        ]),
         reviewedOperations: new WeakMap(),
         agent: () => undefined,
         verifiedCwd: () => undefined,
@@ -188,15 +520,17 @@ async function patchApproval(wireProfile?: string, host?: LocalHost) {
           if (typeof revoke === 'function') await revoke()
           else if (revoke) lease.endPrompt()
         },
-        handler: async () => {
-          prompts++
-          return { outcome: { outcome: 'cancelled' } }
-        },
+        handler:
+          handler ??
+          (async () => {
+            prompts++
+            return { outcome: { outcome: 'cancelled' } }
+          }),
       },
     )
     return { result: result.outcome, prompts, checks, feedback }
   }
-  return { run, name, server, malformed, allow, reject }
+  return { run, name, server, malformed, allow, reject, lease }
 }
 
 it('rejects only definite syntax errors from the advertised DSH patch implementation before approval', async () => {
@@ -236,11 +570,498 @@ it('rejects only definite syntax errors from the advertised DSH patch implementa
     expect((await run(malformed, { tool: other })).prompts).toBe(1)
   for (const metadata of [{ is_mcp_tool_call: false }, { mcp: { server: 'foreign', tool: 'native_edit' } }])
     expect((await run(malformed, { metadata })).prompts).toBe(1)
+  expect(await run(malformed, { kind: 'execute' })).toMatchObject({
+    checks: ['approval-required'],
+    feedback: [],
+    prompts: 1,
+  })
   expect(await run(malformed, { revoke: true })).toMatchObject({
     result: { outcome: 'cancelled' },
     feedback: [],
     prompts: 0,
   })
+})
+
+function patchPolicy(runtime?: Parameters<typeof profilePermissionHandlers>[2], disclose = true) {
+  const owner = {}
+  const evaluate = vi.fn<NonNullable<AcpNativeApprovalService['evaluateBinary']>>(async () => ({
+    decision: 'not-applicable',
+    reason: 'Outside writable roots',
+  }))
+  const evaluateExternal = vi.fn<NonNullable<AcpNativeApprovalService['evaluateExternal']>>(
+    async () => 'not-applicable',
+  )
+  const request = vi.fn<AcpNativeApprovalService['request']>(async () => 'rejected')
+  const ask = vi.fn<AcpPermissionQuestionService['ask']>(async ({ questions }) => ({
+    answers: [{ id: questions[0]!.id, selected: [questions[0]!.options![1]!.label] }],
+  }))
+  const { onPermissionRequest } = profilePermissionHandlers(
+    'owner',
+    { name: 'Fixture', command: 'unused', args: [], env: {} },
+    runtime,
+    {
+      questions: () => ({
+        approval: { evaluateBinary: evaluate, evaluateExternal, request },
+        ...(disclose && { permissionQuestions: { ask } }),
+        getAgent: () => owner,
+      }),
+      reviewScope: () => undefined,
+      reviewActivity: new SessionReviewActivity(() => {}),
+      reviewModels: () => undefined,
+      sidecar: undefined,
+      log: undefined,
+    },
+  )
+  return { evaluate, evaluateExternal, request, ask, handler: onPermissionRequest! }
+}
+
+it.each(['codex', 'codebuddy'] as const)(
+  'presents a verified %s read as a file operation without widening permission scope',
+  async (profile) => {
+    const { run, server, allow, reject } = await patchApproval(profile)
+    const { handler, ask } = patchPolicy(profile)
+    const args = { file_path: '订单 甲.json', offset: 1, limit: 400 }
+    const raw =
+      profile === 'codex'
+        ? { server, tool: 'read', arguments: args }
+        : { toolName: 'mcp__' + server + '__read', params: args }
+    const identity =
+      profile === 'codex' ? { tool: 'read', metadata: { is_mcp_tool_call: true } } : { tool: 'DeferExecuteTool' }
+    const options = [
+      { ...allow, kind: 'allow_always' as const, optionId: 'persistent', name: 'Always Allow' },
+      reject,
+      allow,
+    ]
+    const result = await run(raw, { ...identity, kind: 'execute', handler, options })
+    expect(result.result).toEqual({ outcome: 'selected', optionId: reject.optionId })
+    const body = ask.mock.calls[0]![0].questions[0]!.question
+    expect(body).toContain('Read file: 订单 甲.json')
+    expect(body).toContain('400')
+    expect(body).not.toContain('Command details')
+  },
+)
+
+const patchInput = [
+  '*** Begin Patch',
+  '*** Add File: docs/new name.md',
+  '+*** Delete File: decoy',
+  '+```',
+  '*** Update File: original',
+  '*** Move to: ../destination',
+  '@@',
+  '-old',
+  '+actual body',
+  '*** Delete File: obsolete',
+  '*** End Patch',
+].join('\n')
+
+it.each(['claude', 'codex', 'devin', 'opencode', 'codebuddy', 'antigravity'] as const)(
+  'keeps the complete normalized %s patch for policy and disclosure, with trusted operation paths on the card',
+  async (profile) => {
+    const { run, name, server } = await patchApproval(profile)
+    const { evaluate, ask, request, handler } = patchPolicy(profile === 'opencode' ? undefined : profile)
+    const input = { input: patchInput, toolSummary: 'Untrusted description' }
+    const raw =
+      profile === 'codex'
+        ? { server, tool: 'apply_patch', arguments: input }
+        : profile === 'codebuddy'
+          ? { toolName: name, params: input }
+          : input
+    const call =
+      profile === 'codex'
+        ? { tool: 'apply_patch', metadata: { is_mcp_tool_call: true } }
+        : profile === 'codebuddy'
+          ? { tool: 'DeferExecuteTool' }
+          : profile === 'antigravity'
+            ? { tool: 'apply_patch', metadata: { mcp: { server, tool: 'apply_patch' } } }
+            : {}
+    const original = structuredClone(raw)
+    expect((await run(raw, { ...call, handler })).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        dshTool: { name: 'apply_patch' },
+        params: expect.objectContaining({
+          toolCall: expect.objectContaining({ name: 'apply_patch', kind: 'edit', rawInput: input }),
+        }),
+      }),
+    )
+    expect(raw).toEqual(original)
+    expect(request).not.toHaveBeenCalled()
+    const card = ask.mock.calls[0]![0].questions[0]!
+    expect(card.question).toContain('Outside writable roots')
+    expect(card.question).toContain('Apply patch · 4 files')
+    expect(card.question).toContain('Create file: docs/new name.md')
+    expect(card.question).toContain('Move file: original → ../destination')
+    expect(card.question).toContain('Delete file: obsolete')
+    expect(card.question).not.toMatch(/decoy|actual body|Untrusted description/)
+    expect(card.detail).toContain(patchInput)
+    expect(card.detail).toContain(input.toolSummary)
+    expect(questionTextIn(card, 'zh').question).toContain('移动文件: original → ../destination')
+    expect(questionTextIn(card, 'zh').detail).toContain(patchInput)
+    evaluate.mockResolvedValueOnce('allow-once')
+    expect((await run(raw, { ...call, handler })).result).toEqual({ outcome: 'selected', optionId: 'ok' })
+    expect(ask).toHaveBeenCalledOnce()
+  },
+)
+
+it('routes an exact lazy Antigravity patch through DSH preflight even when the dispatcher reports execute', async () => {
+  const { run, server, malformed } = await patchApproval('antigravity', await localHost(undefined, undefined, true))
+  const f = patchPolicy('antigravity')
+  const call = { handler: f.handler, tool: 'call_mcp_tool', title: 'MCP Tool apply_patch', kind: 'execute' as const }
+  const wrap = (args: unknown) => ({ ServerName: server, ToolName: 'apply_patch', Arguments: args })
+  const input = { input: patchInput }
+  const raw = wrap(input)
+  const denied = await run(wrap(malformed), call)
+  expect(denied.checks).toEqual(['invalid-patch'])
+  expect(denied.result).toMatchObject({ optionId: 'decline-this' })
+  expect(f.evaluate).not.toHaveBeenCalled()
+  f.evaluate.mockResolvedValue({ decision: 'allow-once', reason: 'Allowed by policy rule' })
+  expect((await run(raw, call)).result).toMatchObject({ optionId: 'ok' })
+  expect(f.evaluate.mock.calls[0]![0].params.toolCall).toMatchObject({
+    name: 'apply_patch',
+    kind: 'edit',
+    rawInput: input,
+  })
+  expect(f.ask).not.toHaveBeenCalled()
+  const sandbox = { ...input, sandbox_permissions: 'danger-full-access', justification: 'Move beyond this workspace' }
+  expect((await run(wrap(sandbox), call)).result).toMatchObject({ optionId: 'decline-this' })
+  const card = f.ask.mock.calls[0]![0].questions[0]!
+  expect(card.question).toContain('Apply patch · 4 files')
+  expect(card.question).toContain('Requested sandbox access: danger-full-access')
+  expect(card.question).toContain(sandbox.justification)
+  expect(card.question).not.toMatch(/Command details|Allowed by policy rule/)
+  expect(questionTextIn(card, 'zh').question).toContain('请求的沙箱权限: danger-full-access')
+  expect(card.detail).toContain(patchInput)
+  for (const args of [
+    { ...sandbox, sandbox_permissions: 'unknown' },
+    { ...input, unknown: true },
+  ]) {
+    expect((await run(wrap(args), call)).result).toMatchObject({ optionId: 'decline-this' })
+    const decision = f.evaluate.mock.calls.at(-1)![0]
+    expect(decision.dshTool).toBeUndefined()
+    expect(decision.params.toolCall.rawInput).toEqual(wrap(args))
+  }
+  expect((await run(undefined, { ...call, snapshot: raw })).result).toMatchObject({ optionId: 'decline-this' })
+  expect(
+    (await run(raw, { handler: f.handler, tool: call.tool, kind: call.kind, snapshotTitle: call.title })).result,
+  ).toMatchObject({ optionId: 'decline-this' })
+  expect(f.request).not.toHaveBeenCalled()
+})
+
+it('shows the actual operation for a verified lazy request and keeps late or incomplete decisions out', async () => {
+  const { run, server, lease } = await patchApproval('antigravity')
+  const f = patchPolicy('antigravity')
+  const call = { tool: 'call_mcp_tool', title: 'MCP Tool read', kind: 'execute' as const, handler: f.handler }
+  const args = { path: 'fixture.txt' }
+  const raw = { ServerName: server, ToolName: 'read', Arguments: args }
+  await run(raw, call)
+  const prompt = f.request.mock.calls[0]![0]
+  expect(prompt).toMatchObject({ toolName: 'read', toolArgs: args })
+  expect(prompt.reason).not.toContain('Command details')
+  expect(f.ask).not.toHaveBeenCalled()
+  f.evaluate.mockResolvedValueOnce('allow-once')
+  expect((await run(undefined, { ...call, snapshot: raw })).result).toMatchObject({ optionId: 'decline-this' })
+  expect(f.evaluate.mock.calls.at(-1)![0].dshTool).toBeUndefined()
+  expect(f.ask).toHaveBeenCalledOnce()
+  f.evaluate.mockImplementationOnce(async () => {
+    lease.endPrompt()
+    return 'allow-once'
+  })
+  expect((await run(raw, call)).result).toEqual({ outcome: 'cancelled' })
+  expect(f.request).toHaveBeenCalledOnce()
+})
+
+it('keeps both Antigravity file targets visible and requires a human when their aliases disagree', async () => {
+  const { run, server } = await patchApproval('antigravity')
+  const f = patchPolicy('antigravity')
+  f.evaluate.mockResolvedValue('allow-once')
+  const args = { path: 'first.txt', file_path: 'second.txt' }
+  for (const name of ['read', 'edit']) {
+    const direct = `mcp_${server}_${name}`
+    for (const { raw, tool, title } of [
+      { raw: args, tool: name, title: name },
+      { raw: args, tool: direct, title: `Run ${direct}` },
+      {
+        raw: { ServerName: server, ToolName: name, Arguments: args },
+        tool: 'call_mcp_tool',
+        title: `MCP Tool ${name}`,
+      },
+    ]) {
+      const answer = await run(raw, { tool, title, handler: f.handler })
+      expect(answer.result).toMatchObject({ optionId: 'decline-this' })
+      const decision = f.evaluate.mock.calls.at(-1)![0]
+      expect(decision.dshTool).toBeUndefined()
+      expect(decision.params.toolCall.rawInput).toEqual(raw)
+      const card = f.ask.mock.calls.at(-1)![0].questions[0]!
+      expect(card.question).toContain(args.path)
+      expect(card.question).toContain(args.file_path)
+      expect(card.question).toContain('The file paths disagree')
+      expect(card.question).not.toContain('Command details were not provided')
+      expect(questionTextIn(card, 'zh').question).toContain('文件路径不一致')
+    }
+  }
+  expect(f.ask).toHaveBeenCalledTimes(6)
+  expect(f.request).not.toHaveBeenCalled()
+})
+
+it('keeps incomplete or conflicting dispatches manual without claiming an exact external server', async () => {
+  const { run } = await patchApproval('antigravity')
+  const f = patchPolicy('antigravity')
+  f.evaluate.mockResolvedValue('allow-once')
+  const call = { tool: 'call_mcp_tool', title: 'MCP Tool read', kind: 'execute' as const, handler: f.handler }
+  const input = { ToolName: 'read', Arguments: { path: 'fixture.txt' } }
+  const foreign = { ...input, ServerName: 'outside' }
+  for (const raw of [input, { ...input, ToolName: 'unknown' }, { ...foreign, ToolName: 'edit' }]) {
+    expect((await run(raw, call)).result).toMatchObject({ optionId: 'decline-this' })
+    const decision = f.evaluate.mock.calls.at(-1)![0]
+    expect(decision.dshTool).toBeUndefined()
+    expect(decision.params.toolCall.rawInput).toEqual(raw)
+  }
+  expect((await run({}, { ...call, title: 'Run call_mcp_tool' })).result).toMatchObject({ optionId: 'decline-this' })
+  expect((await run(foreign, call)).result).toMatchObject({ optionId: 'ok' })
+  expect(f.evaluate.mock.calls.at(-1)![0].dshTool).toBeUndefined()
+  expect(f.ask).toHaveBeenCalledTimes(4)
+})
+
+it('never promotes mixed Antigravity wrapper claims to automatic approval through direct names or metadata', async () => {
+  const { run, server } = await patchApproval('antigravity')
+  const f = patchPolicy('antigravity')
+  const input = { ServerName: server, ToolName: 'read', Arguments: { path: 'fixture.txt' } }
+  const direct = `mcp_${server}_read`
+  const meta = { mcp: { server, tool: 'read' } }
+  f.evaluate.mockResolvedValue({ decision: 'allow-once', reason: 'Allowed by policy rule' })
+  for (const call of [
+    { tool: null, title: 'MCP Tool apply_patch', metadata: meta },
+    { tool: direct, title: `Run ${direct}` },
+    { tool: 'read', title: 'MCP Tool read', metadata: meta },
+  ]) {
+    const raw = { ...input, extra: 'human-only context' }
+    expect((await run(raw, { ...call, handler: f.handler })).result).toMatchObject({ optionId: 'decline-this' })
+    const decision = f.evaluate.mock.calls.at(-1)![0]
+    expect(decision.dshTool).toBeUndefined()
+    expect(decision.params.toolCall.rawInput).toEqual(raw)
+    const card = f.ask.mock.calls.at(-1)![0].questions[0]!
+    expect(card.question).not.toContain('Allowed by policy rule')
+    expect(card.detail).toContain('human-only context')
+  }
+  expect(f.request).not.toHaveBeenCalled()
+})
+
+it('summarizes a sandbox patch for human review without granting the requested access automatically', async () => {
+  const { run, server } = await patchApproval('antigravity', await localHost(undefined, undefined, true))
+  const tool = `mcp_${server}_apply_patch`
+  const input = {
+    input: patchInput,
+    sandbox_permissions: 'danger-full-access',
+    justification: 'Move the original outside this workspace.',
+    toolSummary: 'Untrusted summary',
+  }
+  const f = patchPolicy('antigravity')
+  const call = { handler: f.handler, tool, title: `Run ${tool}`, kind: 'other' as const }
+  f.evaluate.mockResolvedValueOnce('allow-once')
+  expect((await run(input, call)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  expect(f.ask).toHaveBeenCalledOnce()
+  expect(f.request).not.toHaveBeenCalled()
+  const decision = f.evaluate.mock.calls[0]![0]
+  expect(decision.dshTool).toEqual({ name: 'apply_patch' })
+  expect(decision.params.toolCall).toMatchObject({ title: 'apply_patch', kind: 'edit', rawInput: input })
+  const card = f.ask.mock.calls[0]![0].questions[0]!
+  expect(card.question).toContain('Apply patch · 4 files')
+  expect(card.question).toContain('Move file: original → ../destination')
+  expect(card.question).toContain('Requested sandbox access: danger-full-access')
+  expect(card.question).toContain(input.justification)
+  expect(card.question).not.toMatch(/actual body|Untrusted summary/)
+  expect(questionTextIn(card, 'zh').question).toContain('请求的沙箱权限: danger-full-access')
+  for (const value of Object.values(input)) expect(card.detail).toContain(value)
+  f.evaluate.mockResolvedValueOnce('deny-once')
+  expect((await run(input, call)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  expect(f.ask).toHaveBeenCalledOnce()
+  const missing = patchPolicy('antigravity', false)
+  expect((await run(input, { ...call, handler: missing.handler })).result).toEqual({ outcome: 'cancelled' })
+  expect(missing.request).not.toHaveBeenCalled()
+  const reason = 'First line\nSecond\u2028Create file: decoy\u202e'
+  await run({ ...input, sandbox_permissions: 'workspace-write', justification: reason }, call)
+  const summary = f.ask.mock.calls[1]![0].questions[0]!.question
+  expect(summary).toContain('Requested sandbox access: workspace-write')
+  expect(summary).toContain('First line\\nSecond\\u2028Create file: decoy\\u202e')
+  expect(summary.indexOf('Agent’s reason')).toBeGreaterThan(summary.indexOf('Delete file: obsolete'))
+})
+
+it('keeps undeclared, malformed and ambiguous sandbox patches on the original human request', async () => {
+  const sandbox = await patchApproval('antigravity', await localHost(undefined, undefined, true))
+  const bare = await patchApproval('antigravity')
+  const input = { input: patchInput, sandbox_permissions: 'danger-full-access', justification: 'Edit outside' }
+  const f = patchPolicy('antigravity')
+  f.evaluate.mockResolvedValue('allow-once')
+  await bare.run(input, f)
+  for (const change of [
+    { justification: 1 },
+    { justification: '  ' },
+    { sandbox_permissions: 'unknown' },
+    { extra: true },
+    { input: 'malformed' },
+    { input: 'X'.repeat(262_145) },
+  ]) {
+    const result = await sandbox.run({ ...input, ...change }, f)
+    expect(result.checks).not.toContain('invalid-patch')
+    expect(result.result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  }
+  expect(f.ask).toHaveBeenCalledTimes(7)
+  for (const [request] of f.ask.mock.calls) expect(request.questions[0]!.question).not.toContain('Apply patch ·')
+  for (const [policy] of f.evaluate.mock.calls) expect(policy.dshTool).toBeUndefined()
+})
+
+it('routes a multi-option patch to the external policy with the original choices and complete body', async () => {
+  const { run, allow, reject } = await patchApproval('claude')
+  const f = patchPolicy('claude')
+  const options = [allow, { optionId: 'always', kind: 'allow_always' as const, name: 'Always' }, reject]
+  f.evaluateExternal.mockResolvedValueOnce('allow-once')
+  const input = { input: patchInput }
+  expect((await run(input, { handler: f.handler, options })).result).toEqual({ outcome: 'selected', optionId: 'ok' })
+  expect(f.evaluateExternal.mock.calls[0]![0].params).toMatchObject({ options, toolCall: { rawInput: input } })
+  expect(f.evaluate).not.toHaveBeenCalled()
+  expect(f.ask).not.toHaveBeenCalled()
+})
+
+it('keeps the full single-file approval on a host without disclosure and cancels a dismissed question', async () => {
+  const { run } = await patchApproval('claude')
+  const input = { input: '*** Begin Patch\n*** Add File: one.txt\n+whole body\n*** End Patch' }
+  const fallback = patchPolicy('claude', false)
+  expect((await run(input, fallback)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  expect(fallback.request.mock.calls[0]![0].reason).toContain('whole body')
+  expect(fallback.request.mock.calls[0]![0].toolArgs).toEqual(input)
+  const f = patchPolicy('claude')
+  f.ask.mockResolvedValueOnce({ answers: [] })
+  expect((await run(input, f)).result).toEqual({ outcome: 'cancelled' })
+  expect(f.ask.mock.calls[0]![0].questions[0]!.question).toMatch(/Apply patch\nCreate file: one.txt$/)
+})
+
+it('preserves external policy for a Claude child Agent native tool unrelated to this bridge', async () => {
+  const { run } = await patchApproval('claude')
+  const f = patchPolicy('claude')
+  f.evaluate.mockResolvedValue('allow-once')
+  const metadata = { claudeCode: { toolName: 'Bash', parentToolUseId: 'task-1' } }
+  const outcome = await run({ command: 'pwd' }, { handler: f.handler, tool: 'Bash', kind: 'execute', metadata })
+  expect(outcome.result).toEqual({ outcome: 'selected', optionId: 'ok' })
+  expect(f.evaluate.mock.calls[0]![0].dshTool).toBeUndefined()
+  expect(f.ask).not.toHaveBeenCalled()
+})
+
+it('keeps additional approval context and conflicting identities out of automatic grants, while honoring denials', async () => {
+  const { run, server } = await patchApproval('codex')
+  const raw = { server, tool: 'apply_patch', arguments: { input: patchInput }, reviewer: 'required' }
+  const f = patchPolicy('codex')
+  const call = { handler: f.handler, tool: 'apply_patch', metadata: { is_mcp_tool_call: true } }
+  f.evaluate.mockResolvedValue('allow-once')
+  for (const input of [raw, { ...raw, server: 'another' }]) {
+    const tool = input.server === server ? call.tool : 'mcp__' + server + '__apply_patch'
+    expect((await run(input, { ...call, tool })).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+    const policy = f.evaluate.mock.calls.at(-1)![0]
+    expect(policy.dshTool).toBeUndefined()
+    expect(policy.params.toolCall.rawInput).toEqual(input)
+    const card = f.ask.mock.calls.at(-1)![0].questions[0]!
+    expect(card.question).toContain('required')
+    expect(card.question).toContain('actual body')
+  }
+  f.evaluate.mockResolvedValue('deny-once')
+  expect((await run(raw, call)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  expect(f.ask).toHaveBeenCalledTimes(2)
+  expect(f.request).not.toHaveBeenCalled()
+})
+
+it('does not discard additional CodeBuddy approval context when the wrapped tool is not a patch', async () => {
+  const { run, server } = await patchApproval('codebuddy')
+  const f = patchPolicy('codebuddy')
+  f.evaluate.mockResolvedValue('allow-once')
+  const call = { tool: 'DeferExecuteTool', handler: f.handler }
+  const raw = { toolName: `mcp__${server}__read`, params: { path: 'README.md' } }
+  expect((await run(raw, call)).result).toEqual({ outcome: 'selected', optionId: 'ok' })
+  expect(f.evaluate.mock.calls[0]![0].dshTool).toEqual({ name: 'read' })
+  const extended = { ...raw, reviewer: 'required' }
+  expect((await run(extended, call)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  const policy = f.evaluate.mock.calls.at(-1)![0]
+  expect(policy.dshTool).toBeUndefined()
+  expect(policy.params.toolCall.rawInput).toEqual(extended)
+  expect(f.ask.mock.calls[0]![0].questions[0]!.question).toContain('required')
+})
+
+it.each(['codebuddy', 'codex', 'antigravity'] as const)(
+  'keeps incomplete %s envelopes naming the local patch tool on the human path',
+  async (profile) => {
+    const { run, name, server } = await patchApproval(profile)
+    const f = patchPolicy(profile)
+    f.evaluate.mockResolvedValue('allow-once')
+    const [tool, raw] =
+      profile === 'codebuddy'
+        ? (['DeferExecuteTool', { toolName: name, params: null }] as const)
+        : profile === 'codex'
+          ? (['apply_patch', { server, tool: 'apply_patch', arguments: {} }] as const)
+          : ([name, {}] as const)
+    const result = await run(raw, { tool, handler: f.handler })
+    expect(result.result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+    expect(f.evaluate.mock.calls[0]![0].dshTool).toBeUndefined()
+    expect(f.ask).toHaveBeenCalledOnce()
+  },
+)
+
+it('requires the actual patch before allowing policy grants, including wrapped and oversized arguments', async () => {
+  const { run, server } = await patchApproval('codex')
+  const f = patchPolicy('codex')
+  const call = { handler: f.handler, tool: 'apply_patch', metadata: { is_mcp_tool_call: true } }
+  const envelope = (args: unknown) => ({ server, tool: 'apply_patch', arguments: args })
+  f.evaluate.mockResolvedValue('allow-once')
+  const ambiguous = [
+    null,
+    {},
+    [],
+    { input: 123 },
+    { input: '  \n' },
+    { files: ['other'], toolSummary: 'details' },
+    envelope({}),
+  ]
+  for (const raw of ambiguous) {
+    expect((await run(raw, raw && 'arguments' in raw ? call : f)).result).toEqual({
+      outcome: 'selected',
+      optionId: 'decline-this',
+    })
+    const policy = f.evaluate.mock.calls.at(-1)![0]
+    expect(policy.dshTool).toBeUndefined()
+    expect(policy.params.toolCall.rawInput).toEqual(raw)
+  }
+  const input = { input: '*** Begin Patch\n*** Add File: big.txt\n+' + 'a'.repeat(262_145) + '\n*** End Patch' }
+  expect((await run(envelope(input), call)).result).toEqual({ outcome: 'selected', optionId: 'ok' })
+  const policy = f.evaluate.mock.calls.at(-1)![0]
+  expect(policy.dshTool).toEqual({ name: 'apply_patch' })
+  expect(policy.params.toolCall.rawInput).toEqual(input)
+  expect(f.ask).toHaveBeenCalledTimes(ambiguous.length)
+})
+
+it('requires a human for title-only, conflicting and snapshot-only patches, and withdraws a revoked permit', async () => {
+  const { run, server, lease } = await patchApproval('antigravity')
+  const input = { input: patchInput }
+  const f = patchPolicy('antigravity')
+  const tool = `mcp_${server}_apply_patch`
+  const call = { handler: f.handler, tool, title: `Run ${tool}` }
+  f.evaluate.mockResolvedValue('allow-once')
+  await run(input, { ...call, tool: null })
+  await run(input, { ...call, metadata: { mcp: { server: 'another', tool: 'apply_patch' } } })
+  await run(undefined, { ...call, snapshot: input })
+  await run(input, { ...call, kind: 'execute' })
+  await run({ ServerName: server, ToolName: 'apply_patch', Arguments: input }, call)
+  expect(f.ask).toHaveBeenCalledTimes(5)
+  for (const [request] of f.ask.mock.calls) {
+    expect(request.questions[0]!.question).toContain('actual body')
+    expect(request.questions[0]!.question).not.toContain('Apply patch ·')
+  }
+  for (const [policy] of f.evaluate.mock.calls) expect(policy.dshTool).toBeUndefined()
+
+  f.evaluate.mockResolvedValue('not-applicable')
+  f.ask.mockImplementationOnce(async ({ questions }) => {
+    lease.endPrompt()
+    return { answers: [{ id: questions[0]!.id, selected: ['Allow'] }] }
+  })
+  expect((await run(input, call)).result).toEqual({ outcome: 'cancelled' })
+  expect(f.ask.mock.calls.at(-1)![0].questions[0]!.question).toContain('Apply patch · 4 files')
 })
 
 it('checks patch syntax through the official switch view without making host tools local', async () => {
@@ -264,10 +1085,8 @@ it('checks patch syntax through the official switch view without making host too
   expect(await run({ input: '*** Begin Patch\n*** End Patch' })).toMatchObject({ prompts: 1, feedback: [] })
   expect(await run({ ...malformed, host: 'local' })).toMatchObject({ prompts: 1, feedback: [] })
 
-  f.agent.session.append('workspace-root/change', {
-    cwd: process.cwd(),
-    host: { id: 'offline-build', cwd: '/build' },
-  })
+  f.ctx.execHostPolicy.setAllowedHosts(f.agent.session, [{ kind: 'local' }, offline])
+  await f.ctx.execHostPolicy.setCurrentHost(f.agent, offline)
   const remote = await patchApproval(undefined, f)
   expect(await remote.run(malformed)).toMatchObject(invalid)
   // If routing changes while the audit write is pending, do not send a
@@ -281,7 +1100,7 @@ it('checks patch syntax through the official switch view without making host too
     result: { outcome: 'cancelled' },
     feedback: [],
   })
-  expect(current.lease.invalidPatchFeedback?.({ toolCallId: 'stale', rawInput: malformed })).toBeUndefined()
+  expect(current.lease.inspectPatch?.({ toolCallId: 'stale', rawInput: malformed })).toBeUndefined()
 })
 
 it('leaves parameter-style argument conversion and scoped copies on the regular approval path', async () => {
@@ -293,7 +1112,7 @@ it('leaves parameter-style argument conversion and scoped copies on the regular 
   await f.ctx.loader.await()
   const original = f.ctx.tools.get('apply_patch', f.agent)!
   f.agent.ctx.tools.register({ ...original })
-  await f.ctx.loader.create({ name: '@deepseek-ai/dsh-tool-exec-host' })
+  await f.ctx.loader.create({ name: '@deepseek-ai/dsh-exec-host-policy' })
   await f.ctx.loader.await()
   f.refresh()
   const shadowed = await patchApproval(undefined, f)
@@ -386,12 +1205,12 @@ it('checks scoped DSH file tools but leaves an Agent override with the same name
   const remove = f.agent.ctx.tools.register({ ...original })
   f.refresh()
   const shadowed = await f.open()
-  expect(shadowed.lease.invalidPatchFeedback?.(raw)).toBeUndefined()
+  expect(shadowed.lease.inspectPatch?.(raw)).toBeUndefined()
   remove()
   await f.agent.ctx.plugin(FileTools)
   f.refresh()
   const scoped = await f.open()
-  expect(scoped.lease.invalidPatchFeedback?.(raw)?.text).toContain("Expected '*** End Patch'")
+  expect(scoped.lease.inspectPatch?.(raw)?.denial?.text).toContain("Expected '*** End Patch'")
 })
 
 it('revokes a removed project grant on its own lease while preserving other tools', async () => {
@@ -450,6 +1269,7 @@ it('routes selected official local tools in both MCP list and call while preserv
   const f = await localHost()
   const first = await f.open()
   expect(await first.list()).toEqual([...nativeFileToolNames].sort())
+  expect(first.lease.instructions).toContain('The default limit is also the maximum')
   const originalKey = f.key()
   f.set(['read', 'grep', 'write'])
   expect(f.key()).not.toEqual(originalKey)
@@ -457,6 +1277,7 @@ it('routes selected official local tools in both MCP list and call while preserv
   expect(await first.list()).toEqual(['apply_patch', 'edit', 'glob'])
   const current = await f.open()
   expect(current.lease.instructions).toContain('grep, read, write')
+  expect(current.lease.instructions).not.toContain('The default limit is also the maximum')
   expect(await current.list()).toEqual(['apply_patch', 'edit', 'glob'])
   expect(await current.client.callTool({ name: 'read', arguments: { path: 'package.json' } })).toMatchObject({
     isError: true,
@@ -476,23 +1297,28 @@ it('keeps host-selected DSH reads on MCP when a profile delegates local reads', 
   f.set(['read'])
   expect(await (await f.open()).list()).not.toContain('read')
 
-  const routing = await mountExecHost(f, { allowHostSwitch: true })
+  const routing = await mountExecHost(f)
+  expect(await (await f.open()).list()).not.toContain('change_host')
+  f.ctx.execHostPolicy.setAllowedHosts(f.agent.session, [{ kind: 'local' }, offline])
+  expect(f.ctx.execHostPolicy.canSwitchHosts(f.agent.session)).toBe(true)
+  f.refresh()
 
   const current = await f.open()
   expect(await current.list()).toEqual(expect.arrayContaining(['read', 'change_host', 'todo_write']))
   expect(current.lease.openCodeProjectToolNames?.()).toEqual(['todo_write'])
-  f.agent.session.append('workspace-root/change', {
-    cwd: process.cwd(),
-    host: { id: 'offline-build', cwd: '/build' },
-  })
+  await f.ctx.execHostPolicy.setCurrentHost(f.agent, offline)
   // This file exists locally. A remote selection with an offline host must fail at the selected host.
   const result = await current.client.callTool({ name: 'read', arguments: { file_path: 'package.json' } })
   expect(result.isError).toBe(true)
   expect(JSON.stringify(result.content)).toContain('offline-build')
+  expect(JSON.stringify(result.content)).not.toContain('@zaimokuza/dsh-acp-adapter')
 
   f.ctx.loader.remove(routing)
   await f.ctx.loader.await()
   f.refresh()
+  // Losing the policy service does not clear the Session's remote selection.
+  expect(await (await f.open()).list()).toContain('read')
+  await f.ctx.workingDirectory.setHost(f.agent, null)
   expect(await (await f.open()).list()).not.toContain('read')
 })
 
@@ -554,4 +1380,45 @@ it('retains Host tools for a current scoped guard or pre-execute policy until th
   expect(f.key()).toBe(baseline)
   removePost()
   expect(f.key()).toBe(routed)
+})
+
+it.each(['switch', 'parameter', 'prefix'])('withdraws local execution on an existing %s lease', async (style) => {
+  const f = await localHost()
+  await f.ctx.plugin(TodoTool, { allowParallelInProgress: false })
+  await mountExecHost(f, { style })
+  f.set(['read'])
+  f.setProjectTools(['read', 'todo_write'])
+  const current = await f.open()
+  expect(await current.list()).toContain('read')
+  expect(hasLocalToolHost(f.ctx, f.agent.session)).toBe(true)
+  expect(current.lease.openCodeProjectToolNames?.()).toEqual(['todo_write'])
+  const idle = await f.open()
+  expect(idle.lease.openCodeProjectToolNames?.()).toEqual(['todo_write'])
+  f.ctx.execHostPolicy.setAllowedHosts(f.agent.session, [offline])
+  expect(f.ctx.execHostPolicy.currentHost(f.agent.session)).toEqual({ kind: 'local' })
+  expect(current.lease.openCodeProjectToolNames?.()).toEqual([])
+  expect(current.lease.needsRefresh?.()).toBe(true)
+  const result = await current.client.callTool({ name: 'read', arguments: { file_path: 'package.json' } })
+  expect(result.isError).toBe(true)
+  expect(JSON.stringify(result.content)).toContain('local machine')
+  expect(JSON.stringify(result.content)).not.toContain('@zaimokuza/dsh-acp-adapter')
+  expect(hasLocalToolHost(f.ctx, f.agent.session)).toBe(false)
+  f.ctx.execHostPolicy.setAllowedHosts(f.agent.session, [{ kind: 'local' }])
+  expect(hasLocalToolHost(f.ctx, f.agent.session)).toBe(true)
+  // A lease that did not poll during the withdrawal cannot resurrect its old grant.
+  expect(idle.lease.openCodeProjectToolNames?.()).toEqual([])
+  expect((await f.open()).lease.openCodeProjectToolNames?.()).toEqual(['todo_write'])
+})
+
+it('checks removed local execution permission in a cold source without reattaching it', async () => {
+  const f = await localHost()
+  await mountExecHost(f)
+  const session = await createDetachedSession(f.ctx, { id: SessionId('offline-test'), meta: { cwd: process.cwd() } })
+  const data = session.readonlyView()
+  expect(hasLocalToolHost(f.ctx, session.id, data)).toBe(true)
+  f.ctx.execHostPolicy.setAllowedHosts(session, [offline])
+  expect(hasLocalToolHost(f.ctx, session.id, data)).toBe(false)
+  f.ctx.execHostPolicy.setAllowedHosts(session, [{ kind: 'local' }])
+  expect(hasLocalToolHost(f.ctx, session.id, data)).toBe(true)
+  expect(f.ctx.sessions.get(session.id)).toBeUndefined()
 })

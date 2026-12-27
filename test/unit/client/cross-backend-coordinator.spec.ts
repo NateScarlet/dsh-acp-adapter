@@ -41,6 +41,8 @@ function fixture(
     sessionId?: string
     row?: { blank: boolean; cwd?: string | null; agentPreset?: string; origin?: 'subagent' }
     livePreset?: string
+    liveCwd?: string
+    listedCwd?: string
     projection?: { lastUsed: Selection | null; next: Selection | null }
   } = {},
 ) {
@@ -57,7 +59,12 @@ function fixture(
         id: sessionId,
         ...(options.row?.origin ? { origin: options.row.origin } : {}),
         blank: options.row?.blank ?? false,
-        ...(options.row?.agentPreset ? { projectionValues: { agentPreset: options.row.agentPreset } } : {}),
+        ...((options.row?.agentPreset || options.listedCwd) && {
+          projectionValues: {
+            ...(options.row?.agentPreset && { agentPreset: options.row.agentPreset }),
+            ...(options.listedCwd && { workingDirectory: options.listedCwd }),
+          },
+        }),
         cwd: options.row?.cwd === null ? undefined : (options.row?.cwd ?? '/tmp'),
       },
     },
@@ -66,7 +73,12 @@ function fixture(
   const bindings = new Map([
     [
       sessionId,
-      { session: { projections: { faceOf: (key: string) => (key === 'agentPreset' ? preset : projection) } } },
+      {
+        session: {
+          workingDirectory: (): string | undefined => options.liveCwd,
+          projections: { faceOf: (key: string) => (key === 'agentPreset' ? preset : projection) },
+        },
+      },
     ],
   ])
   const sessionBinding = (id: string) => bindings.get(id)
@@ -242,6 +254,72 @@ function transactionStatesOf(coordinator: CrossBackendCoordinator): Map<string, 
 }
 
 describe('cross-backend coordinator', () => {
+  it('offers an independent session for a reinstalled Agent and invalidates the offer on replacement', async () => {
+    const previous = { provider: 'acp-a', model: 'old' }
+    const target = { provider: 'acp-a', model: 'new' }
+    const f = fixture({ projection: { lastUsed: previous, next: previous } })
+    const routes = {
+      providers: ['acp-a'],
+      historicalProviders: ['acp-a'],
+      reinstalledProviders: ['acp-a'],
+      generations: { 'acp-a': 'second' },
+    }
+    f.routes.set(routes)
+    const stop = f.coordinator.start()
+    const offer = () => f.coordinator.offerForRemovedAgent(SessionId('session-1'), previous.provider, target)
+    try {
+      offer()
+      expect(f.coordinator.getSnapshot().pending?.ticket.sourceUnavailable).toBe(true)
+      expect(f.coordinator.getSnapshot().pending?.canHandoff).toBeUndefined()
+      f.routes.set({ ...routes, generations: { 'acp-a': 'third' } })
+      expect(f.coordinator.getSnapshot().pending).toBeNull()
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      offer()
+      await f.coordinator.confirm()
+      expect(f.remote.dshAcp.selectBlankSessionModel).toHaveBeenCalledExactlyOnceWith('destination', target)
+      expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+      expect(f.remote.dshAcp.restoreHandoffSource).not.toHaveBeenCalled()
+      expect(f.projection.getSnapshot().next).toEqual(previous)
+    } finally {
+      stop()
+    }
+  })
+
+  it('previews a replacement without writing a removed source or its global model preference', async () => {
+    const previous = { provider: 'acp-retired', model: 'old' }
+    const target = { provider: 'acp-codex', model: 'new' }
+    const f = fixture({ projection: { lastUsed: previous, next: previous } })
+    f.routes.set({ providers: [target.provider], historicalProviders: [previous.provider] })
+    const stop = f.coordinator.start()
+    const offer = () => f.coordinator.offerForRemovedAgent(SessionId('session-1'), previous.provider, target)
+    try {
+      offer()
+      expect(f.coordinator.getSnapshot().pending?.ticket).toMatchObject({
+        sourceUnavailable: true,
+        sourceSelection: undefined,
+        targetSelection: target,
+      })
+      expect(f.coordinator.getSnapshot().pending?.canHandoff).toBeUndefined()
+      await f.coordinator.cancel()
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      expect(f.select).not.toHaveBeenCalled()
+      offer()
+      await f.coordinator.confirm()
+      expect(f.remote.dshAcp.selectBlankSessionModel).toHaveBeenCalledExactlyOnceWith('destination', target)
+      expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+      expect(f.remote.dshAcp.restoreHandoffSource).not.toHaveBeenCalled()
+      expect(f.projection.getSnapshot().next).toEqual(previous)
+      offer()
+      f.routes.set({ providers: [target.provider, previous.provider], historicalProviders: [previous.provider] })
+      expect(f.coordinator.getSnapshot().pending).toBeNull()
+      offer()
+      expect(f.coordinator.getSnapshot().pending).toBeNull()
+      expect(f.sessions.create).toHaveBeenCalledOnce()
+    } finally {
+      stop()
+    }
+  })
+
   it('keeps native-to-native selection entirely outside the ACP path', () => {
     expect(
       shouldConfirmBackendTransition(
@@ -508,6 +586,26 @@ describe('cross-backend coordinator', () => {
     stop()
   })
 
+  it.each([undefined, '/live-checkout'])(
+    'uses the current local directory of an ungrouped history (live %s)',
+    async (liveCwd) => {
+      const f = fixture({
+        ...(liveCwd && { liveCwd }),
+        listedCwd: '/listed-checkout',
+        projection: { lastUsed: null, next: null },
+      })
+      const stop = f.coordinator.start()
+      f.projection.set({ lastUsed: null, next: { provider: 'acp-codex', model: 'gpt' } })
+      await settle()
+      await f.coordinator.confirm()
+      expect(f.sessions.create).toHaveBeenCalledExactlyOnceWith({
+        sessionId: expect.any(String),
+        cwd: liveCwd ?? '/listed-checkout',
+      })
+      stop()
+    },
+  )
+
   it('requires confirmation when historical state has no committed source model', async () => {
     const f = fixture({
       row: { blank: false },
@@ -612,6 +710,12 @@ describe('cross-backend coordinator', () => {
     const stop = f.coordinator.start()
     await settle()
     expect(f.coordinator.getSnapshot().pending?.reason).toBe('model-switch')
+    expect(f.remote.session.selectModel).not.toHaveBeenCalled()
+    expect(f.remote.dshAcp.restoreHandoffSource).toHaveBeenCalledExactlyOnceWith(
+      'session-1',
+      { provider: 'acp-codex', model: 'old' },
+      { provider: 'acp-codex', model: 'new' },
+    )
     expect(f.select).toHaveBeenCalledWith({
       sessionId: 'session-1',
       provider: 'acp-codex',
@@ -940,7 +1044,7 @@ describe('cross-backend coordinator', () => {
       lastUsed: { provider: 'native', model: 'child-old' },
       next: { provider: 'native', model: 'child-old' },
     })
-    f.bindings.set('child', { session: { projections: { faceOf: () => child } } })
+    f.bindings.set('child', { session: { workingDirectory: () => undefined, projections: { faceOf: () => child } } })
     f.list.set({ byId: { ...f.list.getSnapshot().byId, child: { id: 'child', blank: false, cwd: '/child' } } })
     const stop = f.coordinator.start()
     child.set({

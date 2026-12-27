@@ -4,6 +4,7 @@ import { existsSync, writeFileSync } from 'node:fs'
 import { Client } from '@modelcontextprotocol/client'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { reviewProgress } from './team-progress.ts'
 
 export async function teamTurn(
   session: MockSession,
@@ -113,7 +114,7 @@ export async function teamTurn(
         ...(profile === 'claude'
           ? { _meta: { claudeCode: { toolName: name } } }
           : profile === 'devin'
-            ? { title: `Calling ${tool.name} from ${server.name}` }
+            ? { name, title: `Calling ${tool.name} from ${server.name}` }
             : {
                 title: `mcp.${server.name}.${tool.name}`,
                 _meta: { is_mcp_tool_call: true },
@@ -152,12 +153,17 @@ export async function teamTurn(
       log(`team ${shortName} ${JSON.stringify(result.content)}`)
       const first = result.content[0]
       if (!first || first.type !== 'text') throw new Error('Expected team tool JSON text')
+      if (shortName === 'read' || shortName === 'wait_agent') return first.text
       if (shortName === 'list_agents')
         return first.text
           .split('\n')
           .filter((row) => /^.+ \[(running|inactive|corrupt|unsupported|unavailable)\]/.test(row))
       if (['subagent', 'send_message', 'interrupt_agent'].includes(shortName)) return first.text
       return JSON.parse(first.text)
+    }
+    if (process.env.MOCK_TEAM_PROGRESS_DIR) {
+      await reviewProgress(process.env.MOCK_TEAM_PROGRESS_DIR, session, prompt, call, say)
+      return true
     }
     const roster = await call('list_agents')
     log(`team model=${session.configOptions?.find((option) => option.id === 'model')?.currentValue}`)

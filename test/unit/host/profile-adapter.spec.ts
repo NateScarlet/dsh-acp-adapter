@@ -16,7 +16,11 @@ import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { AcpProfileAdapter } from '../../../src/host/composition/profile-adapter.ts'
-import { ACP_AGENT_MANAGED_MODEL_ID } from '../../../src/contract/model-selection.ts'
+import {
+  ACP_AGENT_MANAGED_MODEL_ID,
+  ACP_CURRENT_CONFIG_MODEL_ID,
+  acpDeclaredModelRoute,
+} from '../../../src/contract/model-selection.ts'
 import { acpProbeConfigKey } from '../../../src/domain/session/agent-config.ts'
 import { profileLaunchIdentityHash } from '../../../src/domain/session/launch-fingerprint.ts'
 import type { AcpAgentConfig } from '../../../src/domain/session/agent-config.ts'
@@ -258,6 +262,132 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     expect(sawGuard).toBe(true)
     expect(ledger.records).toEqual([])
   })
+  it('retires replaced probes without delaying the next directory and waits for every generation on close', async () => {
+    let current = profile('first')
+    const release = Promise.withResolvers<void>()
+    const retired: string[] = []
+    const factory = vi.fn(({ command }: AcpAgentConfig) => ({
+      listModels: async (provider: string) => [{ provider, name: command, id: command }],
+      close: async () => {
+        retired.push(command)
+        if (command === 'first') await release.promise
+      },
+    }))
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => current,
+      seam(),
+      () => undefined,
+      new Ledger(),
+      factory,
+    )
+    try {
+      const list = async () => (await adapter.listModels('acp-test')).map((model) => model.id)
+      expect(await list()).toEqual(['first'])
+      current = profile('second')
+      expect(await list()).toEqual(['second'])
+      current = { ...current, defaultReasoningEffort: 'high' }
+      expect(await list()).toEqual(['second'])
+      expect(retired).toEqual(['first'])
+      const settled = vi.fn()
+      const closing = adapter.close().then(settled)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(retired).toEqual(['first', 'second'])
+      expect(settled).not.toHaveBeenCalled()
+      release.resolve()
+      await closing
+      expect(settled).toHaveBeenCalledOnce()
+      expect(factory).toHaveBeenCalledTimes(2)
+    } finally {
+      release.resolve()
+      await adapter.close()
+    }
+  })
+
+  it('reports a retired probe failure only after the replacement has also been closed', async () => {
+    let current = profile('old')
+    const failure = new Error('retired probe cleanup')
+    const closed: string[] = []
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => current,
+      seam(),
+      () => undefined,
+      new Ledger(),
+      ({ command }) => ({
+        listModels: async () => [],
+        close: async () => {
+          closed.push(command)
+          if (command === 'old') throw failure
+        },
+      }),
+    )
+    current = profile('new')
+    await adapter.listModels('acp-test')
+    await new Promise((resolve) => setImmediate(resolve))
+    await expect(adapter.close()).rejects.toMatchObject({ errors: [{ errors: [failure] }] })
+    expect(closed).toEqual(['old', 'new'])
+  })
+
+  it('rejects late probe admission while closing and after an adapter is disposed', async () => {
+    const release = Promise.withResolvers<void>()
+    const factory = vi.fn(() => ({
+      listModels: async () => [{ id: 'a', name: 'A', provider: 'acp-test' }],
+      close: () => release.promise,
+    }))
+    const adapter = new AcpProfileAdapter('test', profile, seam(), () => undefined, new Ledger(), factory)
+    const closing = adapter.close()
+    try {
+      expect(await adapter.listModels('acp-test')).toEqual([])
+      expect(adapter.probeSnapshot('acp-test')).toBeUndefined()
+      release.resolve()
+      await closing
+      await expect(adapter.resolveModel('acp-test', 'a')).rejects.toMatchObject({ code: 'ACP_UNKNOWN_PROFILE' })
+      expect(factory).toHaveBeenCalledOnce()
+    } finally {
+      release.resolve()
+      await closing
+    }
+  })
+
+  it('closes the live runtime while independent probe cleanup is pending', async () => {
+    const message = user('hello')
+    const release = Promise.withResolvers<void>()
+    const close = vi.fn(async () => {})
+    const adapter = new AcpProfileAdapter(
+      'test',
+      profile,
+      seam(),
+      () => session(message),
+      new Ledger(),
+      () => ({ listModels: async () => [], close: () => release.promise }),
+      () => ({
+        acpSessionId: 'active',
+        start: async () => undefined,
+        prompt: async () => ({ stopReason: 'end_turn' }) as never,
+        close,
+      }),
+      durableSidecar,
+    )
+    try {
+      for await (const _ of adapter.stream(request('active', [message]))) {
+        /* drain */
+      }
+      expect(close).not.toHaveBeenCalled()
+      const settled = vi.fn()
+      const closing = adapter.close().then(settled)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(close).toHaveBeenCalledOnce()
+      expect(settled).not.toHaveBeenCalled()
+      release.resolve()
+      await closing
+      expect(settled).toHaveBeenCalledOnce()
+    } finally {
+      release.resolve()
+      await adapter.close()
+    }
+  })
+
   it('shares one profile probe cache between picker and health, including recheck', async () => {
     const current = profile('shared-agent')
     let snapshot: unknown
@@ -611,7 +741,7 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
         appendContext('runtime-context', 'Current DSH mode: read-only.')
         const agent = { id: native.header.id, session: native, inbox: { nextStep: [] } } as never
         ctx.provide('agents', { get: () => agent } as never)
-        ctx.tools.register(
+        const withdrawSkill = ctx.tools.register(
           defineTool({
             name: 'skill',
             description: 'Load a DSH skill.',
@@ -665,6 +795,18 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
         expect(JSON.stringify(afterProjection)).toContain('Current question')
         expect(JSON.stringify(afterProjection)).not.toContain('office-docx')
         expect(JSON.stringify(afterProjection)).not.toContain('Current DSH mode: read-only.')
+        withdrawSkill()
+        expect(nativeView.currentModelContextSnapshots?.().map(({ source }) => source)).toEqual(['runtime-context'])
+        ctx.tools.register(
+          defineTool({
+            name: 'skill',
+            description: 'A same-named operation that cannot load a skill.',
+            parameters: {},
+            output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+            execute: () => Promise.resolve('unrelated'),
+          }),
+        )
+        expect(nativeView.currentModelContextSnapshots?.().map(({ source }) => source)).toEqual(['runtime-context'])
       } finally {
         await ctx.fiber.dispose()
       }
@@ -951,6 +1093,65 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     } finally {
       await adapter.close()
     }
+  })
+
+  it('resolves supported effort defaults on model switches without invalidating a live probe or prepared call', async () => {
+    const provider = 'acp-test'
+    let current = profile()
+    const reserved = acpDeclaredModelRoute(ACP_CURRENT_CONFIG_MODEL_ID)
+    const probe = vi.fn(() => ({
+      listModels: async () =>
+        ['a', 'b', 'c', reserved, 'no-options', 'toString'].map((id) => ({ provider, id, name: id })),
+      configOptionsForModel: (_provider: string, model: string) =>
+        model === 'no-options'
+          ? undefined
+          : [
+              {
+                type: 'select' as const,
+                id: 'reasoning_effort',
+                name: 'Reasoning',
+                currentValue: 'high',
+                options: (model === 'c' ? ['high'] : ['low', 'medium', 'high']).map((value) => ({
+                  value,
+                  name: value,
+                })),
+              },
+            ],
+    }))
+    const adapter = new AcpProfileAdapter(
+      'test',
+      () => current,
+      seam(),
+      () => undefined,
+      new Ledger(),
+      probe,
+    )
+    onTestFinished(() => adapter.close())
+    const effort = async (model: string) => (await adapter.resolveModel(provider, model)).reasoning?.defaultEffort
+    expect(await effort('a')).toBe('high')
+    const original = adapter.prepareCall(provider, 'a')
+    current = {
+      ...current,
+      defaultReasoningEffort: 'medium',
+      modelDefaultReasoningEfforts: { a: 'low', b: 'unknown', c: 'low', [ACP_CURRENT_CONFIG_MODEL_ID]: 'low' },
+    }
+    expect(await effort('a')).toBe('low')
+    expect((await original).model.reasoning?.defaultEffort).toBe('high')
+    expect(await effort('b')).toBe('medium')
+    expect(await effort('c')).toBe('high')
+    expect(await effort('a')).toBe('low')
+    expect(await effort(reserved)).toBe('low')
+    expect(await effort('toString')).toBe('medium')
+    expect(await effort('unknown')).toBe('high')
+    expect(await effort('no-options')).toBeUndefined()
+    expect(await effort(ACP_AGENT_MANAGED_MODEL_ID)).toBeUndefined()
+    const pending = adapter.prepareCall(provider, 'a')
+    current.modelDefaultReasoningEfforts!.a = 'high'
+    expect(await effort('a')).toBe('high')
+    expect((await pending).model.reasoning?.defaultEffort).toBe('low')
+    current = profile()
+    expect(await effort('b')).toBe('high')
+    expect(probe).toHaveBeenCalledTimes(1)
   })
 
   it('prepareCall keeps metadata and dispatch on one immutable generation', async () => {

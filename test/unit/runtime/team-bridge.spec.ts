@@ -397,7 +397,10 @@ function createBridgeFixture(
 }
 
 async function setup(...args: Parameters<typeof createBridgeFixture>) {
-  const fixture = createBridgeFixture(...args)
+  return connectBridge(createBridgeFixture(...args))
+}
+
+async function connectBridge(fixture: ReturnType<typeof createBridgeFixture>) {
   const lease = await fixture.openLease('http')
   const server = lease.servers[0]!
   if (!('url' in server)) throw new Error('Expected HTTP')
@@ -417,6 +420,23 @@ async function setup(...args: Parameters<typeof createBridgeFixture>) {
     options: [{ optionId: 'yes', kind: 'allow_once', name: 'Allow once' }],
   })
   return { ...fixture, lease, server, client, tools, name, permission }
+}
+
+function recordBridgeEvents(events: LiveDiagnosticEvent[]) {
+  const trace = createLiveDiagnosticTrace()
+  const remove = trace.install(
+    Object.assign(
+      (event: LiveDiagnosticEvent) => {
+        events.push(event)
+      },
+      {
+        id: () => `h:${'a'.repeat(24)}`,
+        fingerprint: () => ({ hmac: `h:${'b'.repeat(24)}`, bytes: 0, complete: true }),
+      },
+    ),
+  )
+  diagnosticRemovers.push(remove)
+  return trace
 }
 
 async function rawMcp(server: { url: string }, message: Record<string, unknown>, protocolVersion?: string) {
@@ -1533,19 +1553,7 @@ describe('session-owned native Teams MCP bridge', () => {
     'defers wait_agent before Host execution when a peer message is queued (%j)',
     async (source) => {
       const events: LiveDiagnosticEvent[] = []
-      const diagnosticTrace = createLiveDiagnosticTrace()
-      const remove = diagnosticTrace.install(
-        Object.assign(
-          (event: LiveDiagnosticEvent) => {
-            events.push(event)
-          },
-          {
-            id: () => `h:${'a'.repeat(24)}`,
-            fingerprint: () => ({ hmac: `h:${'b'.repeat(24)}`, bytes: 0, complete: true }),
-          },
-        ),
-      )
-      diagnosticRemovers.push(remove)
+      const diagnosticTrace = recordBridgeEvents(events)
       const { lease, client, execute, agent } = await setup(
         undefined,
         [],
@@ -2252,13 +2260,18 @@ describe('session-owned native Teams MCP bridge', () => {
   )
 
   it('routes DSH skill-catalog entries through the listed skill tool and reports a missing entry point', async () => {
-    const withSkill = await setup(undefined, ['skill'], false)
+    const fixture = createBridgeFixture(undefined, ['skill'], false)
+    fixture.definitions.get('skill').parameters.properties.name = { type: 'string' }
+    const withSkill = await connectBridge(fixture)
     const skillInstructions = withSkill.client.getInstructions() ?? ''
     expect(skillInstructions).toContain('Load DSH catalog skills with the listed "skill" tool')
     expect(skillInstructions).toContain('listed names and schemas')
     expect(skillInstructions).toContain('Never invoke DSH skills through native skill tools')
     expect(withSkill.lease.instructions).toContain('Load DSH catalog skills with the listed "skill" tool')
 
+    const shadowed = await setup(undefined, ['skill'], false)
+    expect(shadowed.tools.map((tool) => tool.name)).toEqual(['skill'])
+    expect(shadowed.client.getInstructions()).toContain('this connection has no skill loader')
     const withoutSkill = await setup(undefined, ['file_read'], false)
     const missingInstructions = withoutSkill.client.getInstructions() ?? ''
     expect(missingInstructions).toContain('this connection has no skill loader')
@@ -2426,6 +2439,8 @@ describe('session-owned native Teams MCP bridge', () => {
       identitySource: 'devin-meta',
     })
     expect(lease.validatePermissionDecision!(request, identity)).toBe(true)
+    const mismatch = { ...request, toolCall: { ...wire, title: 'Calling write from dsh' } }
+    expect((await lease.inspectPermission!(mismatch, identity)).verifiedToolName).toBeUndefined()
     for (const invalid of [
       devinPermissionIdentity(peer, { ...previous, status: 'completed' }, wire),
       devinPermissionIdentity(peer, undefined, wire),
@@ -2454,8 +2469,18 @@ describe('session-owned native Teams MCP bridge', () => {
     lease.beginPrompt(new AbortController().signal)
     const call = { toolCallId: 'generic-call', _meta: { toolName: qualified } }
     const request = { ...permission(), toolCall: { ...call, name: qualified } }
-    for (const unverified of [call, { ...call, title: qualified }, { ...call, name }])
-      expect((await lease.inspectPermission!({ ...request, toolCall: unverified })).verifiedToolName).toBeUndefined()
+    for (const toolCall of [
+      call,
+      { ...call, title: qualified },
+      { ...call, name },
+      { toolCallId: 'bare-title', title: name },
+      { toolCallId: 'qualified-title', title: qualified },
+    ]) {
+      const check = await lease.inspectPermission!({ ...request, toolCall })
+      expect(check.reason).toBe('identity-unmatched')
+      expect(check.verifiedToolName).toBeUndefined()
+      expect(check.response).toBeUndefined()
+    }
     expect(await lease.inspectPermission!(request)).toMatchObject({
       reason: 'approval-required',
       verifiedToolName: name,
@@ -3158,22 +3183,6 @@ describe('session-owned native Teams MCP bridge', () => {
     expect(second.lease.signal.aborted).toBe(true)
     expect(second.listeners.size).toBe(0)
   })
-  it('does not authorize a generic Agent from a qualified or bare display title', async () => {
-    const { lease, server, name, permission } = await setup('generic')
-    lease.beginPrompt(new AbortController().signal)
-    expect(
-      (
-        await lease.inspectPermission!({
-          ...permission(),
-          toolCall: { toolCallId: 'generic', title: `mcp__${server.name}__${name}` },
-        })
-      ).response,
-    ).toBeUndefined()
-    expect(
-      (await lease.inspectPermission!({ ...permission(), toolCall: { toolCallId: 'generic', title: 'subagent' } }))
-        .response,
-    ).toBeUndefined()
-  })
   it('presents a verified host tool name without granting approval or losing extra request context', async () => {
     const { lease, name, server, definitions } = await setup('codex', ['glob'], false, 'lead')
     const call = {
@@ -3209,8 +3218,404 @@ describe('session-owned native Teams MCP bridge', () => {
     expect(lease.elicitationToolName!(request, call)).toBeUndefined()
   })
 
+  it.each(['antigravity', 'claude', 'codex', 'devin', 'codebuddy', 'opencode'])(
+    'advertises live tools with eager hints only for %s when appropriate',
+    async (profile) => {
+      const { tools, client, listeners, hidden } = await setup(profile, ['apply_patch', 'read', 'todo_write'], false)
+      expect(tools).toHaveLength(3)
+      for (const tool of tools) {
+        if (profile === 'antigravity') expect(tool._meta).toEqual({ 'antigravity/alwaysLoad': true })
+        else expect(tool).not.toHaveProperty('_meta')
+      }
+      hidden.add('read')
+      listeners.get('tools/change')!()
+      expect((await client.listTools()).tools).toEqual(tools.filter((tool) => tool.name !== 'read'))
+    },
+  )
+
+  it('leaves large Antigravity catalogs discoverable without forcing them into each turn', async () => {
+    const names = Array.from({ length: 400 }, (_, i) => 'custom_workspace_tool_' + i)
+    const { tools } = await setup('antigravity', names, false)
+    expect(tools.map((tool) => tool.name).sort()).toEqual(names.sort())
+    expect(tools.every((tool) => !tool._meta)).toBe(true)
+  })
+
+  it.each([32_768, 32_769])('measures %i UTF-8 bytes before Antigravity hints and after filtering', async (bytes) => {
+    const events: LiveDiagnosticEvent[] = []
+    const names = ['read', ...Array.from({ length: 22 }, (_, i) => 'custom_tool_' + i)]
+    const f = createBridgeFixture('antigravity', names, false, 'lead', false, undefined, recordBridgeEvents(events))
+    const parameters = f.definitions.get('read').parameters
+    parameters.description = '界'
+    const bare = [...f.definitions.values()].map(({ name, description, parameters }) => ({
+      name,
+      description,
+      inputSchema: parameters,
+    }))
+    parameters.description += 'x'.repeat(bytes - Buffer.byteLength(JSON.stringify(bare)))
+    const { tools, client } = await connectBridge(f)
+    expect(tools).toHaveLength(23)
+    const hinted = tools.filter((tool) => tool._meta?.['antigravity/alwaysLoad'] === true)
+    expect(hinted).toHaveLength(bytes === 32_768 ? 23 : 0)
+    expect(events.filter((event) => event.type === 'mcp/tools/list')).toEqual([
+      {
+        type: 'mcp/tools/list',
+        sessionId: expect.stringMatching(/^h:/),
+        leaseId: expect.stringMatching(/^h:/),
+        toolCount: 23,
+        schemaBytes: bytes,
+        catalogBytes: Buffer.byteLength(JSON.stringify(tools)),
+        eagerHintCount: hinted.length,
+      },
+    ])
+    f.hidden.add('read')
+    f.listeners.get('tools/change')!()
+    const filtered = (await client.listTools()).tools
+    expect(filtered).toHaveLength(22)
+    expect(filtered.every((tool) => tool._meta?.['antigravity/alwaysLoad'] === true)).toBe(true)
+    expect(events.at(-1)).toMatchObject({
+      type: 'mcp/tools/list',
+      toolCount: 22,
+      eagerHintCount: 22,
+      schemaBytes: Buffer.byteLength(JSON.stringify(bare.slice(1))),
+      catalogBytes: Buffer.byteLength(JSON.stringify(filtered)),
+    })
+  })
+
+  it('keeps an Antigravity dispatcher revocable without trusting its argument names as identity', async () => {
+    const f = await setup('antigravity', ['read_image'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const request = {
+      ...f.permission(),
+      toolCall: {
+        toolCallId: 'dispatcher',
+        name: 'call_mcp_tool',
+        title: 'Run call_mcp_tool',
+        rawInput: { ServerName: f.server.name, ToolName: 'read_image', Arguments: { path: 'test.png' } },
+      },
+    }
+    const check = await f.lease.inspectPermission!(request)
+    expect(check.reason).toBe('identity-unmatched')
+    expect(check.verifiedToolName).toBeUndefined()
+    const signal = f.lease.permissionSignal!(request)
+    expect(signal?.aborted).toBe(false)
+    f.hidden.add('read_image')
+    f.listeners.get('tools/change')!()
+    expect(signal?.aborted).toBe(true)
+    expect(f.lease.validatePermissionDecision!(request)).toBe(false)
+  })
+
+  it('binds verified Antigravity lazy call_mcp_tool wrappers and unwraps arguments', async () => {
+    const f = await setup('antigravity', ['web_fetch', 'memory_search', 'pwsh', 'apply_patch'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+
+    const fetchCall = {
+      toolCallId: 'agy-deferred-fetch',
+      name: 'call_mcp_tool',
+      title: 'MCP Tool web_fetch',
+      kind: 'execute' as const,
+      _meta: { antigravity: { autoReview: { escalated: true } } },
+      rawInput: {
+        ServerName: f.server.name,
+        ToolName: 'web_fetch',
+        Arguments: { url: 'https://example.com/report.html' },
+      },
+    }
+    const fetchReq = { ...f.permission(), toolCall: fetchCall }
+    expect(await f.lease.inspectPermission!(fetchReq)).toMatchObject({
+      reason: 'approval-required',
+      toolName: 'web_fetch',
+      verifiedToolName: 'web_fetch',
+      identitySource: 'antigravity-deferred-input',
+      structuredIdentityPresent: true,
+    })
+    expect(f.lease.presentTool!(fetchCall)).toMatchObject({
+      name: 'web_fetch',
+      kind: 'fetch',
+      rawInput: { url: 'https://example.com/report.html' },
+    })
+
+    const memCall = {
+      toolCallId: 'agy-deferred-mem',
+      name: 'call_mcp_tool',
+      title: 'MCP Tool memory_search',
+      kind: 'execute' as const,
+      rawInput: {
+        ServerName: f.server.name,
+        ToolName: 'memory_search',
+        Arguments: { query: 'test', scope: 'workspace' },
+      },
+    }
+    expect(await f.lease.inspectPermission!({ ...f.permission(), toolCall: memCall })).toMatchObject({
+      reason: 'approval-required',
+      verifiedToolName: 'memory_search',
+      identitySource: 'antigravity-deferred-input',
+    })
+    expect(f.lease.presentTool!(memCall)).toMatchObject({
+      name: 'memory_search',
+      kind: 'other',
+      rawInput: { query: 'test', scope: 'workspace' },
+    })
+
+    const pwshCall = {
+      toolCallId: 'agy-deferred-pwsh',
+      name: 'call_mcp_tool',
+      title: 'MCP Tool pwsh',
+      kind: 'execute' as const,
+      rawInput: {
+        ServerName: f.server.name,
+        ToolName: 'pwsh',
+        Arguments: { command: 'git status' },
+      },
+    }
+    expect(await f.lease.inspectPermission!({ ...f.permission(), toolCall: pwshCall })).toMatchObject({
+      reason: 'approval-required',
+      verifiedToolName: 'pwsh',
+      identitySource: 'antigravity-deferred-input',
+    })
+    expect(f.lease.presentTool!(pwshCall)).toMatchObject({
+      name: 'pwsh',
+      kind: 'execute',
+      rawInput: { command: 'git status' },
+    })
+
+    const patchCall = {
+      toolCallId: 'agy-deferred-patch',
+      name: 'call_mcp_tool',
+      title: 'MCP Tool apply_patch',
+      kind: 'edit' as const,
+      rawInput: {
+        ServerName: f.server.name,
+        ToolName: 'apply_patch',
+        Arguments: { input: '*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch' },
+      },
+    }
+    expect(f.lease.inspectPatch!(patchCall)).toMatchObject({
+      arguments: { input: '*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch' },
+    })
+
+    // Conflicting, extra-field, bad-title, and bad-metadata wrappers stay unverified and fenced
+    const baseDeferred = {
+      toolCallId: 'agy-deferred-bad',
+      name: 'call_mcp_tool',
+      title: 'MCP Tool web_fetch',
+      kind: 'execute' as const,
+      rawInput: { ServerName: f.server.name, ToolName: 'web_fetch', Arguments: { url: 'https://example.com' } },
+    }
+    for (const bad of [
+      { ...baseDeferred, name: `mcp_${f.server.name}_pwsh` },
+      { ...baseDeferred, title: 'Run call_mcp_tool' },
+      { ...baseDeferred, rawInput: { ToolName: 'web_fetch', Arguments: {} } },
+      { ...baseDeferred, rawInput: { ...baseDeferred.rawInput, extra: true } },
+      { ...baseDeferred, rawInput: { ServerName: f.server.name, ToolName: 'web_fetch', Arguments: null } },
+      { ...baseDeferred, _meta: { mcp: { server: 'foreign', tool: 'web_fetch' } } },
+      { ...baseDeferred, _meta: { antigravity: { server: 'foreign' } } },
+      { ...baseDeferred, _meta: { is_mcp_tool_call: false } },
+      { ...baseDeferred, _meta: { claudeCode: { toolName: 'web_fetch' } } },
+    ]) {
+      const req = { ...f.permission(), toolCall: bad }
+      const check = await f.lease.inspectPermission!(req)
+      expect(check.verifiedToolName, JSON.stringify(bad)).toBeUndefined()
+      expect(f.lease.permissionSignal!(req)).toBeDefined()
+    }
+
+    const foreignReq = {
+      ...f.permission(),
+      toolCall: {
+        ...baseDeferred,
+        toolCallId: 'agy-deferred-foreign',
+        rawInput: { ServerName: 'other_server', ToolName: 'web_fetch', Arguments: {} },
+      },
+    }
+    expect(await f.lease.inspectPermission!(foreignReq)).toMatchObject({ reason: 'identity-unmatched' })
+    expect(f.lease.permissionSignal!(foreignReq)).toBeUndefined()
+
+    f.hidden.add('web_fetch')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(fetchReq)?.aborted).toBe(true)
+    expect(f.lease.validatePermissionDecision!(fetchReq)).toBe(false)
+    expect(await f.lease.inspectPermission!(fetchReq)).toMatchObject({ reason: 'invalid-tool-name' })
+  })
+
+  it('isolates lazy Antigravity wrappers from direct identity, stale labels and other connections', async () => {
+    const f = await setup('antigravity', ['web_fetch', 'read'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const rawInput = { ServerName: f.server.name, ToolName: 'web_fetch', Arguments: { url: 'https://example.com' } }
+    const call = { toolCallId: 'lazy', title: 'MCP Tool web_fetch', kind: 'execute' as const, rawInput }
+    const valid = { ...f.permission(), toolCall: call }
+    expect(await f.lease.inspectPermission!(valid)).toMatchObject({ verifiedToolName: 'web_fetch' })
+    expect(f.lease.presentTool!(call)).toMatchObject({ name: 'web_fetch', kind: 'fetch', rawInput: rawInput.Arguments })
+    const direct = `mcp_${f.server.name}_web_fetch`
+    for (const change of [
+      { name: direct, title: `Run ${direct}` },
+      { _meta: { mcp: { server: f.server.name, tool: 'web_fetch' } }, title: 'MCP Tool read' },
+      { _meta: { antigravity: { ServerName: 'another' } } },
+      { _meta: { antigravity: { ToolName: 'read' } } },
+      { rawInput: { ...rawInput, approvalContext: 'retain' } },
+    ]) {
+      const toolCall = { ...call, ...change }
+      const request = { ...f.permission(), toolCall }
+      expect((await f.lease.inspectPermission!(request)).verifiedToolName, JSON.stringify(change)).toBeUndefined()
+      expect(f.lease.permissionSignal!(request)?.aborted).toBe(false)
+      expect(f.lease.presentTool!(toolCall)).toMatchObject(toolCall)
+    }
+    const conflict = { ...f.permission(), toolCall: { ...call, title: 'MCP Tool read' } }
+    expect((await f.lease.inspectPermission!(conflict)).verifiedToolName).toBeUndefined()
+    const foreign = { ...f.permission(), toolCall: { ...call, rawInput: { ...rawInput, ServerName: 'other' } } }
+    expect(await f.lease.inspectPermission!(foreign)).toMatchObject({ reason: 'identity-unmatched' })
+    expect(f.lease.permissionSignal!(foreign)).toBeUndefined()
+    expect(f.lease.presentTool!(foreign.toolCall).name).toBeUndefined()
+    expect(f.lease.presentTool!({ toolCallId: call.toolCallId, status: 'completed' }).name).toBeUndefined()
+    const mixed = {
+      ...f.permission(),
+      toolCall: {
+        toolCallId: 'mixed',
+        title: 'MCP Tool read',
+        _meta: { mcp: { server: f.server.name, tool: 'web_fetch' } },
+      },
+    }
+    expect((await f.lease.inspectPermission!(mixed)).verifiedToolName).toBeUndefined()
+    f.hidden.add('read')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(mixed)?.aborted).toBe(true)
+    expect(f.lease.permissionSignal!(conflict)?.aborted).toBe(true)
+    expect(f.lease.validatePermissionDecision!(conflict)).toBe(false)
+    expect(f.lease.validatePermissionDecision!(valid)).toBe(true)
+  })
+
+  it('binds Antigravity direct requests to this live server, exact tool, and matching title', async () => {
+    const f = await setup('antigravity', ['read', 'read_image', 'apply_patch'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const name = `mcp_${f.server.name}_read_image`
+    const call = { toolCallId: 'agy-direct', name, title: `Run ${name}`, rawInput: { path: 'file.png' } }
+    const req = { ...f.permission(), toolCall: call }
+    expect(await f.lease.inspectPermission!(req)).toMatchObject({
+      reason: 'approval-required',
+      verifiedToolName: 'read_image',
+      identitySource: 'name',
+      titleMatchesCurrentTool: true,
+    })
+    expect(f.lease.presentTool!(call)).toMatchObject({ name: 'read_image', rawInput: { path: 'file.png' } })
+    expect(f.lease.validatePermissionDecision!(req)).toBe(true)
+    const withMeta = { ...req, toolCall: { ...call, _meta: { mcp: { server: f.server.name, tool: 'read_image' } } } }
+    expect(await f.lease.inspectPermission!(withMeta)).toMatchObject({
+      verifiedToolName: 'read_image',
+      identitySource: 'antigravity-meta',
+    })
+    const flagged = { ...req, toolCall: { ...call, _meta: { is_mcp_tool_call: true } } }
+    expect(await f.lease.inspectPermission!(flagged)).toMatchObject({ verifiedToolName: 'read_image' })
+    const unknown = name + '_other'
+    expect(
+      await f.lease.inspectPermission!({ ...req, toolCall: { ...call, name: unknown, title: `Run ${unknown}` } }),
+    ).toMatchObject({ reason: 'invalid-tool-name' })
+    f.hidden.add('read_image')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(req)?.aborted).toBe(true)
+    expect(f.lease.validatePermissionDecision!(req)).toBe(false)
+    expect(await f.lease.inspectPermission!(req)).toMatchObject({ reason: 'invalid-tool-name' })
+  })
+
+  it('fences contradictory Claude server evidence without claiming unrelated native calls', async () => {
+    const f = await setup('claude', ['apply_patch'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const request = (toolName: string, server: string) => ({
+      ...f.permission(),
+      toolCall: { toolCallId: 'claude-bridge', _meta: { claudeCode: { toolName, mcpServer: { name: server } } } },
+    })
+    const name = `mcp__${f.server.name}__apply_patch`
+    expect(await f.lease.inspectPermission!(request(name, f.server.name))).toMatchObject({
+      verifiedToolName: 'apply_patch',
+    })
+    const conflict = request(name, 'foreign')
+    const native = request('mcp__foreign__apply_patch', 'foreign')
+    for (const req of [conflict, native])
+      expect(await f.lease.inspectPermission!(req)).toMatchObject({ reason: 'identity-unmatched' })
+    expect(f.lease.permissionSignal!(native)).toBeUndefined()
+    expect(f.lease.permissionSignal!(conflict)?.aborted).toBe(false)
+    f.hidden.add('apply_patch')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(conflict)?.aborted).toBe(true)
+  })
+
+  it('withdraws an ambiguous approval when either advertised target is revoked', async () => {
+    const f = await setup('antigravity', ['read', 'apply_patch'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const name = `mcp_${f.server.name}_read`
+    const req = {
+      ...f.permission(),
+      toolCall: {
+        toolCallId: 'contradictory',
+        name,
+        title: `Run ${name}`,
+        _meta: { mcp: { server: f.server.name, tool: 'apply_patch' } },
+      },
+    }
+    expect(await f.lease.inspectPermission!(req)).toMatchObject({ reason: 'identity-unmatched' })
+    expect(f.lease.permissionSignal!(req)?.aborted).toBe(false)
+    f.hidden.add('apply_patch')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(req)?.aborted).toBe(true)
+    expect(f.lease.validatePermissionDecision!(req)).toBe(false)
+  })
+
+  it('keeps conflicting Antigravity direct claims and title-only calls unverified', async () => {
+    const f = await setup('antigravity', ['read', 'apply_patch'], false)
+    f.lease.beginPrompt(new AbortController().signal)
+    const name = `mcp_${f.server.name}_apply_patch`
+    const call = { toolCallId: 'unverified', name, title: `Run ${name}` }
+    const titleOnly = { ...f.permission(), toolCall: { toolCallId: 'title', title: call.title } }
+    expect(await f.lease.inspectPermission!(titleOnly)).toMatchObject({
+      reason: 'identity-unmatched',
+      titleMatchesCurrentTool: true,
+    })
+    expect(f.lease.presentTool!(titleOnly.toolCall).name).toBeUndefined()
+    const meta = { mcp: { server: f.server.name, tool: 'apply_patch' } }
+    for (const change of [
+      { title: null },
+      { title: `Run mcp_${f.server.name}_read` },
+      { name: 'read' },
+      { name: 'mcp_foreign_apply_patch' },
+      { _meta: { mcp: null } },
+      { _meta: { is_mcp_tool_call: false } },
+      { _meta: { mcp: { server: 'foreign', tool: 'apply_patch' } } },
+      { _meta: { mcp: { server: f.server.name, tool: 'read' } } },
+      { _meta: { claudeCode: { toolName: 'read' } } },
+      { _meta: { 'cognition.ai/toolName': 'read' } },
+      { _meta: meta, title: `Run mcp_${f.server.name}_read` },
+      {
+        _meta: {
+          ...meta,
+          claudeCode: { toolName: `mcp__${f.server.name}__apply_patch`, mcpServer: { name: 'foreign' } },
+        },
+      },
+      { name: 'apply_patch', _meta: { ...meta, 'codebuddy.ai/toolName': 'read' } },
+      { name: 'apply_patch', _meta: meta, title: `${f.server.name}_read` },
+      { rawInput: { serverName: 'foreign', toolName: 'read', arguments: {} } },
+      { rawInput: { server: 'foreign', tool: 'read', arguments: {} } },
+      { rawInput: { ServerName: f.server.name, ToolName: 'read', Arguments: {} } },
+      { _meta: { 'codebuddy.ai/toolName': 'read' } },
+    ]) {
+      const req = { ...f.permission(), toolCall: { ...call, ...change } }
+      const check = await f.lease.inspectPermission!(req)
+      expect(check, JSON.stringify(change)).toMatchObject({ reason: 'identity-unmatched' })
+      expect(check.verifiedToolName).toBeUndefined()
+      expect(f.lease.permissionSignal!(req)).toBeDefined()
+    }
+    f.hidden.add('apply_patch')
+    f.listeners.get('tools/change')!()
+    expect(f.lease.permissionSignal!(titleOnly)?.aborted).toBe(true)
+    const other = await setup('claude', ['read'], false)
+    other.lease.beginPrompt(new AbortController().signal)
+    const foreign = `mcp_${other.server.name}_read`
+    expect(
+      await other.lease.inspectPermission!({
+        ...other.permission(),
+        toolCall: { ...call, name: foreign, title: `Run ${foreign}` },
+      }),
+    ).toMatchObject({ reason: 'identity-unmatched' })
+  })
+
   it('keeps DSH tools admitted and separates native presentation from DSH permission', async () => {
-    const { ctx, lease, server, tools, permission } = await setup('antigravity', [
+    const retained = [
       'read',
       'bash',
       'glob',
@@ -3220,18 +3625,10 @@ describe('session-owned native Teams MCP bridge', () => {
       'job_output',
       'job_kill',
       'ask_user_question',
-    ])
+    ]
+    const { ctx, lease, server, tools, permission } = await setup('antigravity', retained)
     lease.beginPrompt(new AbortController().signal)
-
-    expect(tools.map((tool) => tool.name)).toContain('read')
-    expect(tools.map((tool) => tool.name)).toContain('bash')
-    expect(tools.map((tool) => tool.name)).toContain('web_fetch')
-    expect(tools.map((tool) => tool.name)).toContain('web_search')
-    expect(tools.map((tool) => tool.name)).toContain('job_list')
-    expect(tools.map((tool) => tool.name)).toContain('job_output')
-    expect(tools.map((tool) => tool.name)).toContain('job_kill')
-    expect(tools.map((tool) => tool.name)).toContain('ask_user_question')
-    expect(tools.map((tool) => tool.name)).toContain('glob')
+    expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(retained))
 
     // Native execute details affect presentation only.
     const nativeBashCall: RequestPermissionRequest = {
@@ -3596,7 +3993,7 @@ describe('session-owned native Teams MCP bridge', () => {
     expect(dshToolBridgeKey(ctx, 'lead', agySchemas)).toBe(agyKey)
   })
 
-  it('does not auto-approve Antigravity title-only calls after the SDK drops malformed MCP metadata', async () => {
+  it('distinguishes Antigravity direct calls from title-only calls after SDK decoding', async () => {
     const { lease, server } = await setup('antigravity', ['glob'], false)
     const lifetime = new AbortController()
     lease.beginPrompt(lifetime.signal)
@@ -3643,6 +4040,13 @@ process.stdin.on('data', (chunk) => {
         },
       });
     } else if (message.id === 41) {
+      const name = ${JSON.stringify(`mcp_${server.name}_glob`)};
+      send({jsonrpc:'2.0',id:42,method:'session/request_permission',params:{
+        sessionId:'agy-malformed-session',
+        toolCall:{toolCallId:'agy-direct',name,title:'Run '+name,kind:'other',rawInput:{pattern:'*.ts'}},
+        options:[{optionId:'deny',name:'Deny',kind:'reject_once'}],
+      }});
+    } else if (message.id === 42) {
       const stopReason = message.result?.outcome?.outcome === 'selected' ? 'end_turn' : 'cancelled';
       send({ jsonrpc: '2.0', id: promptId, result: { stopReason } });
     }
@@ -3676,6 +4080,7 @@ setInterval(() => {}, 1 << 30);
         meta: undefined,
         inspection: { reason: 'identity-unmatched' },
       },
+      { meta: undefined, inspection: { reason: 'approval-required', verifiedToolName: 'glob' } },
     ])
   }, 15_000)
 

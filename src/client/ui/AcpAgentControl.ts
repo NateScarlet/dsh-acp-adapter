@@ -1,10 +1,13 @@
-import { composerSelection, useComposerDefault, type ComposerDefaultProvider } from './composer-provider.ts'
+import { composerSelection, useComposerDefault } from './composer-provider.ts'
+import type { ComposerDefaults } from '../coordinator/composer-catalog.ts'
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { ViewerPageTarget } from '@deepseek-ai/dsh-experimental-liveshare-protocol'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { AcpRemoteLike, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
 import { includesRoute, type UseRouteOwnership } from '../data/managed-routes.ts'
+import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store'
+import { iconProfiles, profileIcon } from './AgentIcon.ts'
 import css from './AcpAgentControl.module.css'
 import { AgentSessionMenu } from './AgentSessionMenu.ts'
 import type { AcpSessionApprovalReviewView } from '../../contract/remote.ts'
@@ -34,13 +37,12 @@ import {
 } from '../data/first-turn-intent.ts'
 
 type AgentControlProps = PropsRuntime<'conversation.input.left'> &
-  PropsLocale<'acpActivity'> &
-  Pick<ComposerDefaultProvider, 'watchDefaultProvider'> & {
-    getDefaultSelection(): Promise<{ provider: string; model: string } | undefined>
+  PropsLocale<'acpActivity'> & {
+    readonly defaults: ComposerDefaults
     readonly remote: AcpRemoteLike
     readonly streamFactory: RemoteStreamFactory
     readonly publishReview: (provider: string, view: AcpSessionApprovalReviewView) => () => void
-    readonly useAgentSettings: (select: (snapshot: AcpScopeSnapshot) => boolean) => boolean
+    readonly useAgentSettings: SnapshotSelectorHook<AcpScopeSnapshot>
     readonly useRouteOwnership: UseRouteOwnership
     readonly nativeStopLabel: () => string
     readonly feedback: Pick<AcpUiFeedback, 'report'>
@@ -73,8 +75,7 @@ export function AcpAgentControl({
   useAgentSettings,
   publishReview,
   nativeStopLabel,
-  getDefaultSelection,
-  watchDefaultProvider,
+  defaults,
   feedback,
   sessionAccessSource,
 }: AgentControlProps & { page: Document | undefined }): ReactNode {
@@ -85,7 +86,7 @@ export function AcpAgentControl({
   const running = useSession((state) => state.running)
   const optionWriteAllowed = useAccess('dshAcp/setAgentSessionOption')
   const clearAllowed = useAccess('dshAcp/clearAgentPreselection')
-  const selection = composerSelection(projection, useComposerDefault(getDefaultSelection, watchDefaultProvider))
+  const selection = composerSelection(projection, useComposerDefault(defaults) ?? undefined)
   const provider = selection?.provider
   const model = selection?.model
   const isAcp = useRouteOwnership((routes) => includesRoute(routes.providers, provider))
@@ -99,7 +100,13 @@ export function AcpAgentControl({
   useLayoutEffect(() => {
     if (page && intentKey && sessionId) return guardFirstTurnSend(page, sessionId, intentKey, nativeStopLabel)
   }, [page, sessionId, intentKey, nativeStopLabel])
-  const [snapshot, setSnapshot] = useState<AcpAgentSessionSnapshotView | null>(null)
+  // Undefined means the stream has not answered. Null is a confirmed absence of controls.
+  const [snapshot, setSnapshot] = useState<AcpAgentSessionSnapshotView | null | undefined>(undefined)
+  const profile = useAgentSettings((state) => {
+    const id = snapshot?.profileId
+    const agents = id ? iconProfiles(state) : undefined
+    return id && agents && Object.hasOwn(agents, id) ? agents[id] : undefined
+  })
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ key: 'agentControlUnavailable' | 'actionSaveFailed'; detail?: string } | null>(
@@ -117,7 +124,7 @@ export function AcpAgentControl({
     setError(null)
     setReadFailed(false)
     setPreferredSetting(undefined)
-    setSnapshot(null)
+    setSnapshot(undefined)
     if (selectedProvider === undefined || sessionId === undefined) return
     const abort = new AbortController()
     viewSignal.current = abort
@@ -143,7 +150,7 @@ export function AcpAgentControl({
       () => {
         if (current !== epoch.current) return
         setSnapshot((value) =>
-          value === null ? null : { ...value, editable: false, modeWritable: false, freshness: 'stale' },
+          value == null ? null : { ...value, editable: false, modeWritable: false, freshness: 'stale' },
         )
         setError({ key: 'agentControlUnavailable' })
         setReadFailed(true)
@@ -169,15 +176,15 @@ export function AcpAgentControl({
       return publishReview(selectedProvider, snapshot.approvalReview)
   }, [readFailed, snapshot, sessionId, selectedProvider, publishReview])
 
+  if (selectedProvider === undefined || sessionId === undefined) return null
   if (
-    selectedProvider === undefined ||
-    sessionId === undefined ||
-    (snapshot !== null &&
-      (snapshot.sessionId !== sessionId ||
-        `acp-${snapshot.profileId}` !== selectedProvider ||
-        (snapshot.preselection === true && !supportsPreselection)))
-  )
-    return null
+    snapshot === undefined ||
+    (snapshot && (snapshot.sessionId !== sessionId || `acp-${snapshot.profileId}` !== selectedProvider))
+  ) {
+    // The quota may arrive first. Reserve a compact trigger without exposing the previous Agent's settings.
+    return supportsPreselection ? h('span', { className: css.loading, 'aria-hidden': true }) : null
+  }
+  if (snapshot?.preselection && !supportsPreselection) return null
   if (snapshot === null) {
     if (error === null && !intent) return null
     return h(
@@ -347,6 +354,7 @@ export function AcpAgentControl({
     })
   }
   return h(AgentSessionMenu, {
+    agentIcon: profileIcon(snapshot.profileId, profile),
     groups,
     ...(nativeCommands && { nativeCommands: { ...nativeCommands, owner: snapshot.profileId } }),
     expanded,

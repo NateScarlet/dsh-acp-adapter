@@ -16,7 +16,12 @@ import { currentTool } from './current-tool.ts'
 import { revisitForgePanel } from './forge-panel.ts'
 import { nativeToolProvider } from './native-tool-provider.ts'
 import { acpWorktreeUnsupported } from '../../contract/fork-messages.ts'
-import { dshPatchSyntaxError, hasDynamicToolHost, type ReadNativeFileTools } from './native-file-routing.ts'
+import {
+  inspectDshPatch,
+  hasDynamicToolHost,
+  registersFileTool,
+  type ReadNativeFileTools,
+} from './native-file-routing.ts'
 import { nativeFileToolNames } from '../../contract/delegation.ts'
 import { ToolDirectoryOwner } from './tool-directory-owner.ts'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -29,6 +34,7 @@ import { bridgeToolIdentity } from './bridge-tool-identity.ts'
 import { withDshTeamPermissionPresentation } from '../../domain/policy/permissions.ts'
 import {
   isAntigravityInteractionCall,
+  antigravityCompatibility,
   antigravityPresentationTool,
   antigravityToolIdentity,
 } from '../../agents/antigravity.ts'
@@ -40,13 +46,15 @@ import {
 import { codexConflictsWithTool, exactCodexMcpArguments } from '../../agents/codex.ts'
 import { plainToolRecord } from '../../agents/mcp-tool.ts'
 import { SessionLogOffset, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import { toolFilesRecord } from '../../contract/tool-files.ts'
 import { confirmedToolFiles } from './tool-files.ts'
+import { FileDiffReceipts, hostFileDiff } from './file-diff-receipts.ts'
 import { hostProgramCalls, isProgramTool, ProgramCallReceipts } from './program-call-receipts.ts'
 import { toolContent } from './tool-content.ts'
 import { generatedContextBlock } from '../../runtime/text-block-boundary.ts'
 import { ToolExecutionScheduler } from './tool-execution-scheduler.ts'
+import { withFileObservations } from './file-observations.ts'
 import { waitWithin } from '../../runtime/process/timeout.ts'
 import type {} from '../composition/live-diagnostics.ts'
 import type {
@@ -609,6 +617,7 @@ export async function createDshToolBridge(
   }
   const nonce = randomBytes(8).toString('hex')
   const serverName = wireProfile === 'devin' ? 'dsh' : `dshteam_${nonce}`
+  const fileDiffReceipts = new FileDiffReceipts(serverName)
   const path = `/${randomBytes(32).toString('hex')}`
   // The connection owns caller identity. Keep native tool names intact so
   // upstream prompts, descriptions and plugin instructions share one contract.
@@ -721,7 +730,7 @@ export async function createDshToolBridge(
       if (requestId !== undefined) activeCalls.get(requestId)?.abort()
     })
     server.setRequestHandler('tools/list', async () => {
-      const tools = [...definitions]
+      const available = [...definitions]
         .filter(([, definition]) => directory.isDefinitionLive(definition, false))
         .map(([name]) => ({
           name,
@@ -731,6 +740,13 @@ export async function createDshToolBridge(
             type: 'object' as const,
           },
         }))
+      // Request direct discovery only after visibility filtering. Large catalogs
+      // remain available in full via the Agent's on-demand discovery.
+      const schemaBytes = wireProfile === 'antigravity' ? Buffer.byteLength(JSON.stringify(available)) : undefined
+      const eager = schemaBytes !== undefined && schemaBytes <= antigravityCompatibility.eagerCatalogBytes
+      const tools = eager
+        ? available.map((tool) => ({ ...tool, _meta: { 'antigravity/alwaysLoad': true } }))
+        : available
       if (liveDiagnosticTraceEnabled()) {
         collectLiveDiagnostic(() =>
           emitLiveDiagnostic({
@@ -738,7 +754,8 @@ export async function createDshToolBridge(
             sessionId: liveDiagnosticId('dsh-session', sessionId) ?? 'unavailable',
             leaseId: diagnosticLeaseId ?? 'unavailable',
             toolCount: tools.length,
-            catalogBytes: Buffer.byteLength(JSON.stringify(tools)),
+            catalogBytes: !eager && schemaBytes !== undefined ? schemaBytes : Buffer.byteLength(JSON.stringify(tools)),
+            ...(schemaBytes !== undefined && { schemaBytes, eagerHintCount: eager ? tools.length : 0 }),
           }),
         )
       }
@@ -1003,20 +1020,22 @@ export async function createDshToolBridge(
               definition.name === 'subagent' && callAdmission
                 ? reviewIntents?.spawnResult(agent.session, callAdmission.turn, agent.session.seq, args.prompt)
                 : undefined
-            batch = await agents.withInitiator(agent, () =>
-              tools.execute({
-                calls: [
-                  {
-                    type: 'tool-call',
-                    id: hostCallId as never,
-                    name: definition.name,
-                    arguments: JSON.stringify(args),
-                  },
-                ],
-                agent,
-                ...(callAdmission === undefined ? {} : { toolStep: callAdmission.toolStep }),
-                signal: bodySignal,
-              }),
+            batch = await withFileObservations(ctx, agent.session, hostCallId, definition.name, args, () =>
+              agents.withInitiator(agent, () =>
+                tools.execute({
+                  calls: [
+                    {
+                      type: 'tool-call',
+                      id: hostCallId as never,
+                      name: definition.name,
+                      arguments: JSON.stringify(args),
+                    },
+                  ],
+                  agent,
+                  ...(callAdmission === undefined ? {} : { toolStep: callAdmission.toolStep }),
+                  signal: bodySignal,
+                }),
+              ),
             )
             if (batch.results.length !== 1 || batch.results[0]?.callId !== hostCallId) {
               throw new ToolBatchExecutionError(new Error('ACP_HOST_TOOL_RESULT_MISMATCH'), batch)
@@ -1204,6 +1223,7 @@ export async function createDshToolBridge(
           // ACP display row own these children if the peer echoes the receipt.
           const programEvents =
             programStart === undefined ? undefined : await agent.session.readEvents(programStart).catch(() => undefined)
+          let fileMeta: Record<string, string> | undefined
           if (
             callAdmission &&
             directory.prompt === executedPrompt &&
@@ -1221,6 +1241,18 @@ export async function createDshToolBridge(
                 workspace &&
                 confirmedToolFiles(callAdmission.turn, workspace, definition.name, result, hostCallId, programEvents)
               if (files) appendPluginRecord(agent.session, toolFilesRecord, files)
+              const name = definition.name
+              if (
+                workspace &&
+                files &&
+                !executedPrompt.aborted &&
+                result.isError === false &&
+                (name === 'edit' || name === 'write') &&
+                nativeToolProvider(ctx, agent, definition, '@deepseek-ai/dsh-tool-fs', (owner) =>
+                  registersFileTool(owner, name),
+                )
+              )
+                fileMeta = fileDiffReceipts.issue(workspace, name, args, result.meta, content, result.value)
             } catch {
               // A display failure must never invite a retry of a committed write.
             }
@@ -1229,7 +1261,8 @@ export async function createDshToolBridge(
             programTool && programEvents && directory.prompt === executedPrompt && sameAdmission()
               ? programCallReceipts.issue(programTool, hostCallId, programEvents)
               : undefined
-          return { content, isError: result.isError, ...(programMeta && { _meta: programMeta }) }
+          const responseMeta = programMeta ?? fileMeta
+          return { content, isError: result.isError, ...(responseMeta && { _meta: responseMeta }) }
         } finally {
           releaseExecution?.()
         }
@@ -1332,6 +1365,7 @@ export async function createDshToolBridge(
       adapterPromptOrdinal = promptOrdinal
       presented.clear()
       programCallReceipts.clear()
+      fileDiffReceipts.clear()
       deferredWaitReceipts.clear()
       identifiedWaitCalls.clear()
       waitCallsWithOtherContent.clear()
@@ -1366,6 +1400,7 @@ export async function createDshToolBridge(
       adapterPromptOrdinal = undefined
       presented.clear()
       programCallReceipts.clear()
+      fileDiffReceipts.clear()
     },
     async drainPrompt() {
       const pending = [...drainingPrompts]
@@ -1432,6 +1467,24 @@ export async function createDshToolBridge(
           (input?.server !== serverName || (reportedTool !== undefined && displayed !== reportedTool))) ||
         (identity.source !== undefined && !reportedTool) ||
         (previousName !== undefined && reportedTool !== undefined && reportedTool !== previousName)
+      if ('sessionUpdate' in call) {
+        const file = fileDiffReceipts.claim(
+          call.toolCallId,
+          call.rawOutput,
+          conflict ? null : (reportedTool ?? displayed ?? previousName),
+          (name) => {
+            const definition = definitions.get(name)
+            return (
+              !!definition &&
+              !!directory.prompt &&
+              !directory.prompt.aborted &&
+              directory.isLive() &&
+              directory.isDefinitionLive(definition)
+            )
+          },
+        )
+        if (file !== undefined) call = Object.assign({ ...call }, { [hostFileDiff]: file })
+      }
       const receipt = programCallReceipts.claim(
         call.toolCallId,
         call.rawOutput,
@@ -1450,8 +1503,14 @@ export async function createDshToolBridge(
         deferred?.tool !== undefined &&
         identity.source === 'codebuddy-deferred-input' &&
         identity.tool === deferred.tool
-      const wrapperCall = deferred !== undefined
+      const agyDeferred = identity.source === 'antigravity-deferred-input'
+      const wrapperCall = deferred !== undefined || agyDeferred
       const definition = identity.tool === undefined ? undefined : definitions.get(identity.tool)
+      if (agyDeferred && !definition) {
+        // Do not label a malformed or foreign dispatch as a local shell command.
+        presented.delete(call.toolCallId)
+        return call
+      }
       if (wireProfile === 'codex') {
         // Nonempty ACP content may contain new diagnostics independent of the
         // prior rawOutput. Never hide it behind a remembered control receipt.
@@ -1523,11 +1582,19 @@ export async function createDshToolBridge(
       }
 
       const { rawInput, rawOutput, content, title } = normalizeAntigravityPresentation(
-        call.rawInput,
+        identity.args ?? call.rawInput,
         call.rawOutput,
         call.content,
         name,
       )
+      const isAgyExec = name === 'bash' || name === 'pwsh' || name.startsWith('terminal_')
+      const isAgyRead = name === 'read' || name === 'read_image'
+      const isAgyEdit =
+        name === 'edit' || name === 'write' || name === 'str_replace_editor' || (agyDeferred && name === 'apply_patch')
+      const isAgySearch = name === 'glob' || name === 'grep'
+      const isAgyFetch = name === 'web_fetch' || name === 'web_search'
+      const resetAgyExecKind =
+        agyDeferred && call.kind === 'execute' && !isAgyExec && !isAgyRead && !isAgyEdit && !isAgySearch && !isAgyFetch
 
       // Same tool title as the native host. Transport capability names stay out of the conversation row.
       return presentTeam({
@@ -1537,11 +1604,12 @@ export async function createDshToolBridge(
         ...(content !== undefined ? { content } : {}),
         title: typeof title === 'string' && title.trim() ? title : name,
         name,
-        ...(name === 'bash' || name === 'pwsh' || name.startsWith('terminal_') ? { kind: 'execute' as const } : {}),
-        ...(name === 'read' || name === 'read_image' ? { kind: 'read' as const } : {}),
-        ...(name === 'edit' || name === 'write' || name === 'str_replace_editor' ? { kind: 'edit' as const } : {}),
-        ...(name === 'glob' || name === 'grep' ? { kind: 'search' as const } : {}),
-        ...(name === 'web_fetch' || name === 'web_search' ? { kind: 'fetch' as const } : {}),
+        ...(isAgyExec ? { kind: 'execute' as const } : {}),
+        ...(isAgyRead ? { kind: 'read' as const } : {}),
+        ...(isAgyEdit ? { kind: 'edit' as const } : {}),
+        ...(isAgySearch ? { kind: 'search' as const } : {}),
+        ...(isAgyFetch ? { kind: 'fetch' as const } : {}),
+        ...(resetAgyExecKind ? { kind: 'other' as const } : {}),
       })
     },
     toolControlOutcome(toolCallId) {
@@ -1568,30 +1636,37 @@ export async function createDshToolBridge(
         },
       }
     },
-    invalidPatchFeedback(call) {
+    inspectPatch(call) {
       // A matching qualified name must not override contradictory MCP metadata.
-      if (codeBuddyConflictsWithTool(call, serverName, 'apply_patch')) return
       if (
-        call._meta &&
-        Object.hasOwn(call._meta, 'mcp') &&
-        antigravityToolIdentity(call, serverName).tool !== 'apply_patch'
+        codeBuddyConflictsWithTool(call, serverName, 'apply_patch') ||
+        codexConflictsWithTool(call, serverName, 'apply_patch') ||
+        (call._meta &&
+          Object.hasOwn(call._meta, 'mcp') &&
+          antigravityToolIdentity(call, serverName).tool !== 'apply_patch')
       )
-        return
+        return { ambiguous: true }
       // A permission envelope may carry additional approval context. Only unwrap
       // the exact wire shape that established this tool's identity, never a
       // presentation reconstructed from earlier streaming updates.
+      const agy = wireProfile === 'antigravity' ? antigravityToolIdentity(call, serverName) : undefined
+      if (agy?.source === 'antigravity-deferred-input' && agy.tool !== 'apply_patch') return { ambiguous: true }
       const wrapped =
         wireProfile === 'codebuddy'
           ? exactCodeBuddyDeferredArguments(call, serverName, 'apply_patch')
           : wireProfile === 'codex'
             ? exactCodexMcpArguments(call, serverName, 'apply_patch')
-            : undefined
-      const error = dshPatchSyntaxError(ctx, agent, definitions.get('apply_patch'), wrapped ?? call.rawInput)
-      if (!error) return
-      return {
-        text: 'DSH rejected the previous apply_patch request. ' + error,
-        isCurrentOwner: () => ctx.get('agents', false)?.get(agent.id) === agent,
-      }
+            : agy?.args
+      const result = inspectDshPatch(ctx, agent, definitions.get('apply_patch'), wrapped ?? call.rawInput)
+      if (result && 'ambiguous' in result) return result
+      if (result && 'error' in result)
+        return {
+          denial: {
+            text: 'DSH rejected the previous apply_patch request. ' + result.error,
+            isCurrentOwner: () => ctx.get('agents', false)?.get(agent.id) === agent,
+          },
+        }
+      if (result || wrapped) return { ...(wrapped && { arguments: wrapped }), ...result }
     },
     permissionSignal(request) {
       return directory.permissionSignal(request)
@@ -1636,6 +1711,7 @@ export async function createDshToolBridge(
         directory.endPrompt()
         presented.clear()
         programCallReceipts.clear()
+        fileDiffReceipts.clear()
         // Revoke execution and stop admission immediately, but keep admitted
         // HTTP responses alive until their handlers have delivered settlement.
         // Destroying sockets first loses the cancellation/result tail even
@@ -1681,7 +1757,14 @@ export async function createDshToolBridge(
   if (projectGrants.size > 0)
     listeners.push(
       ctx.on('session/event', (session, event) => {
-        if (session === agent.session && event.type === 'workspace-root/change') refreshDirectory()
+        // Revocation need not change the selected host. Switch and parameter
+        // policies do not emit tools/change when the allowed list changes.
+        if (session !== agent.session) return
+        if (
+          event.type === 'workspace-root/change' ||
+          pluginRecordOf(event)?.type === 'plugin:exec-host-policy/allowed-hosts'
+        )
+          refreshDirectory()
       }),
     )
   if (readNativeFileTools !== undefined || projectGrants.size > 0)

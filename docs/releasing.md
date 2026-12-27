@@ -2,9 +2,9 @@
 
 ## 开发分支
 
-以 `package.json` 的 `engines.dsh` 为准。上游为 `0.3.0-alpha.*` 或 `0.3.0-rc.*` 时，统一使用 `0.3.0-alpha` 作为开发分支。功能、修复和发布准备都从该分支开始，PR 也合入该分支。完成部署和安装验证后，再通过 PR 将已发布内容及对应文档合入 `main`。
+以 `package.json` 的 `engines.dsh` 为准。Alpha 与 RC 共用对应主次版本的开发分支，例如 DSH 0.4.x 对应 `0.4.0-alpha`。功能、修复和发布准备都从该分支开始，PR 也合入该分支。完成部署和安装验证后，再通过 PR 将已发布内容及对应文档合入 `main`。
 
-仅改文档时保留当前版本，无需打标签或运行发布工作流。文档 PR 同样遵守上述分支范围。
+仅改文档时保留当前版本，无需打标签或运行发布工作流。文档 PR 同样合入开发分支。可按 [CI 检查范围](../test/e2e/README.md#ci-检查范围)核对本次运行执行了哪些测试。
 
 ## 发布适配器
 
@@ -19,20 +19,20 @@
 1. 对照[原生复用说明](native-reuse.md)核实兼容边界。按 [E2E 指南](../test/e2e/README.md)在 PR 中分别说明 Web、桌面端、协议夹具和真实 Agent 的验证范围。日志、配置与候选包留在已忽略的 `.local/`。
 2. 核对 `package.json` 中的插件版本、宿主版本和依赖。在 [CHANGELOG](../CHANGELOG.md) 中为该版本写中英文摘要，发布工作流会用到它。
 3. 更新两份 README 和 `docs/plugin-detail*.md`。安装表暂时保留已发布的 Alpha 和 RC，另列本地候选包的安装方式。确认详情页的 `blob/v<插件版本>/README…` 链接指向本次标签。打包测试会核对详情页和清单。
-4. PR 通过必需检查后合入开发分支。核对合并后的提交内容，记录提交 SHA，确认该提交的 CI 通过。
+4. PR 通过必需检查后合入开发分支。核对合并后的提交内容，记录提交 SHA。检出该提交后，可在仓库根目录用已登录的 `gh` 运行 `node scripts/ci-runs.ts`，只读核对该提交的完整 push CI。分支上的绿色徽章也可能来自文档检查。
 
 ### 打标签与发布
 
 由仓库所有者在本地用已登录的 `gh` 只读核对。将 `$tag` 设为 `v<version>`，`$sha` 设为已通过 CI 的开发分支完整提交 SHA，两次使用同一组值。
 
-1. 推送前运行 `node scripts/check-release-tag.ts preflight "$tag" "$sha"`。确认版本、开发分支最新提交、push CI、标签未占用及保护规则后，再为该提交创建并推送标签。
+1. 推送前运行 `node scripts/check-release-tag.ts preflight "$tag" "$sha"`。脚本会核对版本、开发分支最新提交、标签占用及保护规则，并检查该提交的 push CI 确实通过三平台兼容性（含 macOS ARM64）、Linux 安装升级和全部 UI 分片。仅通过文档检查或手动运行不能用于发布。
 2. 推送后、批准 npm 发布前运行 `node scripts/check-release-tag.ts audit "$tag" "$sha"`。GitHub 的 `Bypassed rule violations` 提示应仅来自所有者首次创建标签所需的[创建例外](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations)。更新和删除由独立规则禁止，任何人都没有例外。
 
 任一步失败都应停止，核对规则、实际推送者和提交。若 GitHub 规则记录尚未出现，可稍后重跑只读检查。禁止重复推送、移动或删除已创建的标签。
 
-[发布工作流](../.github/workflows/publish.yml)依次执行以下步骤。手动运行时也要选择该版本标签。
+[发布工作流](../.github/workflows/publish.yml)在打包前会对标签实际指向的提交再次核对完整 push CI。缺少成功记录或无法核实时，工作流会在冻结目录前停止。手动运行时也要选择该版本标签。
 
-1. 冻结 [Agent 目录快照](#agent-目录快照)，执行测试、构建、打包和独立安装检查。
+1. 在 Ubuntu 24.04 冻结 [Agent 目录快照](#agent-目录快照)，执行测试、构建、打包和独立安装检查。若引入原生二进制或更换打包工具链，先用同一提交、锁文件和冻结快照在 Linux x64 与 macOS ARM64 各自执行 `pnpm install --frozen-lockfile` 和 `npm pack`，避免跨目录共享 `node_modules` 影响源码映射。随后逐字节比对并验证两端安装。
 2. 通过 `npm-publish` 环境保护后，将已验证的 CI 安装包发布到对应的 npm 通道。
 3. `github-release` 任务核对 npm 版本和校验值，创建或复用 GitHub Release，附加同一份安装包。它不会重新打包或覆盖内容不同的同名资产。
 
@@ -49,7 +49,7 @@ npm view '@zaimokuza/dsh-acp-adapter@<version>' version dist.integrity dist.tarb
 
 ### 将已部署版本合入 main
 
-从 `0.3.0-alpha` 向 `main` 发起 PR，附上版本标签、发布工作流和安装验证结果。合并前核对 PR 的最新提交与发布标签之间的差异，确保只增加了本次发布的文档和记录。若开发分支已包含后续未发布工作，从该标签另建分支，仅带入本次发布的文档与记录，再向 `main` 发起 PR。通过必需检查后合并。
+从对应的开发分支向 `main` 发起 PR，附上版本标签、发布工作流和安装验证结果。合并前核对 PR 最新提交与发布标签的差异。除本次发布文档外，经单独审查且完整 CI 通过的工作流、测试和工程说明可一并合入，须确认这些改动不影响安装包内容。若开发分支包含未发布的产品改动，从标签另建分支，仅带入本次发布的文档与记录，再向 `main` 发起 PR。通过必需检查后合并。
 
 ## 失败恢复与历史补录
 
@@ -72,12 +72,16 @@ node scripts/github-release.ts --tag v0.1.6-alpha.2.0 --backfill --changelog CHA
 
 要更新仓库里的回退基线，手动运行 [registry sync 工作流](../.github/workflows/registry-sync.yml)，检查 `registry-snapshot-for-review` 的报告，只将成功验证的两个 JSON 通过普通 PR 放回 `assets/registry/`。`fallback` 结果不代表新目录。目录快照校验也不等于逐个 Agent 的运行验收。
 
+同步报告的 **Agent icons** 会列出需要复核的条目。先看 [图标来源清单](../assets/agent-icons/sources.json) 和[字段说明](../assets/agent-icons/NOTICE.md)。同步只比对固定 ACP CDN 上的图标，网址变化、文件内容变化、新增或缺失 ID、读取失败都交给人工复核。重跑使用首次报告。图标读取失败不阻断目录更新，未知条目使用通用图标。
+
+复核时对照产品官网，确认小尺寸、深浅色和别名。保留证据不足的原图，标记 `unconfirmed`。确认变更后再更新 `icons.json`、来源和摘要，执行 `pnpm exec vitest run test/unit/client/agent-icon.spec.ts test/unit/scripts/agent-icons.spec.ts`。同步不会自动替换素材，也不会检测官网单独换标。
+
 ## 桌面版本与回退
 
-跨宿主升级先备份配置、会话和插件数据库，再按[迁移验证步骤](../test/e2e/README.md#版本迁移的补充验证)核对旧会话恢复、审计保留和误降级拒绝。DSH 0.3 会跳过不兼容的旧插件。回退需要使用与旧插件匹配的宿主，并按宿主的迁移说明处理其数据。
+跨宿主升级前先按[存储与回退指引](storage-maintenance.md)备份宿主和插件数据，再按[迁移验证步骤](../test/e2e/README.md#版本迁移的补充验证)核对旧会话恢复、审计保留和误降级拒绝。
 
 更新桌面安装包时，先确认精确适配器版本已能从 npm 获取，再更新桌面项目的版本与 Registry integrity 清单，并用其锁定工具链打包、验收。只发布适配器不会更新已有桌面 ZIP。一个平台的结果不覆盖其他平台。
 
 仍需跨越 DSH 0.2.3-alpha.2 → alpha.3 的原生 SQLite 用户，请先按 [DSH SQLite 迁移指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/docs/upgrade-guide/v0.2.3-alpha.2/sqlite-event-rows/guide.zh.md) 停机备份宿主数据库及相关日志。
 
-回退时通过 DSH 原生插件管理安装此前已验证的精确版本，保留会话数据，并按 README 重启宿主、刷新页面。若目标插件早于数据库压缩支持，先用当前版本工具[还原新建或已转换的插件数据库](storage-maintenance.md)，成功后再安装旧版。桌面回退还需同步恢复版本和 integrity 清单，重新生成并验收安装产物。
+回退时先核对目标宿主和插件能否读取现有数据，按需离线恢复宿主备份或还原插件数据库。通过匹配版本的 DSH 安装已验证的精确插件版本，再重启宿主、刷新页面。桌面回退还需同步恢复版本和 integrity 清单，重新生成并验收安装产物。

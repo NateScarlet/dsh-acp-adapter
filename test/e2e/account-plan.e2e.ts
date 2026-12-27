@@ -1,6 +1,5 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
@@ -18,23 +17,20 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
   let restore: (() => void) | undefined
   const late = Promise.withResolvers<void>()
   const firstBeta = Promise.withResolvers<void>()
-  const refresh = Promise.withResolvers<void>()
+  let refresh = Promise.withResolvers<void>()
   const detailRefresh = Promise.withResolvers<void>()
   try {
     // Direct local ACP launch makes these profiles eligible. The account RPC returns
     // synthetic plans, so this permanent regression uses no login or billing endpoint.
     const agent = join(root, 'test/mock-agent/mock-agent.ts')
-    const command = join(host.workspaceCwd, process.platform === 'win32' ? 'codex-acp.cmd' : 'codex-acp')
-    writeFileSync(
-      command,
-      process.platform === 'win32'
-        ? `@echo off\r\n"${process.execPath}" "${agent}" %*\r\n`
-        : `#!/usr/bin/env node\nimport(${JSON.stringify(pathToFileURL(agent).href)})\n`,
-      { mode: 0o755 },
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    const [command, buddy] = ['codex-acp', 'codebuddy'].map((name) => join(host.workspaceCwd, name + suffix))
+    copyFileSync(process.execPath, command)
+    const spawn = host.ctx.subprocess.spawn.bind(host.ctx.subprocess)
+    vi.spyOn(host.ctx.subprocess, 'spawn').mockImplementation(({ argv: [exe, ...args], ...spec }) =>
+      spawn({ ...spec, argv: [command, buddy, devinCli].includes(exe) ? [exe, agent, ...args] : [exe, ...args] }),
     )
-    const buddy = join(host.workspaceCwd, process.platform === 'win32' ? 'codebuddy.cmd' : 'codebuddy')
     copyFileSync(command, buddy)
-    // Devin accepts devin(.exe), not a Windows .cmd wrapper. Keep that fixture settings-only there.
     const devinCli = join(host.workspaceCwd, 'devin')
     const directDevin = process.platform !== 'win32'
     if (directDevin) copyFileSync(command, devinCli)
@@ -118,7 +114,23 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
         if (id === 'usage') return { ...plan, status: 'partial', provider: 'antigravity', reason: 'quota-not-reported' }
         return { ...savePreview(id, id === 'alpha' ? 13 : 72), credits: '24226.0462905000' }
       })
-    restore = () => read.mockRestore()
+    // Deliver the menu after the meter. A moving target cancels DSH's native hover delay.
+    const betaMenu = Promise.withResolvers<void>()
+    const follow = prototype.agentSessionFollow
+    const controls = vi.spyOn(prototype, 'agentSessionFollow').mockImplementation(async function* (
+      this: AcpRemoteService,
+      ...args: Parameters<AcpRemoteService['agentSessionFollow']>
+    ) {
+      for await (const frame of follow.apply(this, args)) {
+        if (frame.snapshot?.profileId === 'beta') await betaMenu.promise
+        yield frame
+      }
+    })
+    restore = () => {
+      betaMenu.resolve()
+      controls.mockRestore()
+      read.mockRestore()
+    }
     browser = await launchBrowser({ headless: true, channel: process.env.DSH_E2E_BROWSER_CHANNEL })
     const page = await newEnglishPage(browser)
     const errors: string[] = []
@@ -143,7 +155,11 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     await vi.waitFor(() => expect(automaticReads).toContain('alpha'), { timeout: 10_000 })
     expect(await trigger.innerText()).toBe('')
     expect(await trigger.getAttribute('aria-busy')).toBe('true')
+    expect(await trigger.getAttribute('aria-description')).toContain('Checking')
+    await trigger.locator('[data-state="ongoing"]').waitFor()
     expect(await trigger.locator('progress').count()).toBe(0)
+    const menu = main.locator('[data-acp-agent-menu-trigger]')
+    await menu.waitFor()
     await trigger.hover()
     const tooltip = page.getByRole('tooltip').filter({ hasText: 'View plan and quota' })
     await tooltip.waitFor()
@@ -164,7 +180,11 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     late.resolve()
     await vi.waitFor(() => expect(previews.has('alpha')).toBe(true))
     await page.mouse.move(0, 0)
+    expect(await menu.count()).toBe(0)
     await trigger.hover()
+    betaMenu.resolve()
+    await menu.waitFor()
+    expect(await trigger.evaluate((button) => button.matches(':hover'))).toBe(true)
     await tooltip.filter({ hasText: '64%' }).waitFor()
     await expectClosedMeter(64, '5-hour')
     await page.mouse.move(0, 0)
@@ -178,6 +198,8 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     await trigger.click()
     await vi.waitFor(() => expect(calls).toEqual(['alpha', 'beta']))
     await mainPanel.getByText('Updating… Showing the last result').waitFor()
+    expect(await trigger.getAttribute('aria-description')).toContain('Updating… Showing the last result')
+    await mainPanel.getByRole('status').locator('[data-state="ongoing"]').waitFor()
     expect(read.mock.calls.slice(beforeOpen).map(([, active, peek]) => [active, !!peek])).toEqual([
       [false, true],
       [true, false],
@@ -205,7 +227,8 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     } finally {
       await page.emulateMedia({ forcedColors: null })
     }
-    expect(await mainPanel.getByRole('button', { name: 'Refresh account information', exact: true }).count()).toBe(0)
+    // A mid-turn quota failure can arrive before the next automatic check.
+    await mainPanel.getByRole('button', { name: 'Refresh account information', exact: true }).waitFor()
     const assertButtonAnchor = async () => {
       // A responsive layout can move both elements between two DevTools calls.
       // Read the trigger and its controlled panel in the same layout frame.
@@ -311,6 +334,23 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
       ),
     ).toBeLessThanOrEqual(7)
     await page.screenshot({ path: join(evidence, 'composer-enterprise-390.png'), animations: 'disabled' })
+    // Changing the presentation of an open panel must not repeat a paid or manual lookup.
+    const beforeLocale = calls.length
+    await host.ctx.settings.replace('ui-theme', { preference: 'dark' })
+    await host.ctx.settings.replace('locale', { preference: 'zh' })
+    await expect.poll(() => page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark')
+    const zhTrigger = main.getByRole('button', { name: '查看套餐与额度' })
+    await mainPanel.getByText('Beta · 套餐与额度', { exact: true }).waitFor()
+    expect(await mainPanel.getByRole('progressbar', { name: '席位额度' }).getAttribute('value')).toBe('0')
+    expect(await zhTrigger.getAttribute('aria-description')).toContain('剩余 0%')
+    await mainPanel.getByRole('button', { name: '刷新账户信息' }).waitFor()
+    expect(await mainPanel.evaluate((panel) => panel.scrollWidth - panel.clientWidth)).toBeLessThanOrEqual(1)
+    await page.screenshot({ path: join(evidence, 'composer-enterprise-390-zh-dark.png'), animations: 'disabled' })
+    await host.ctx.settings.replace('locale', { preference: 'en' })
+    await host.ctx.settings.replace('ui-theme', { preference: 'light' })
+    await mainPanel.getByRole('button', { name: 'Refresh account information' }).waitFor()
+    expect(await trigger.getAttribute('aria-description')).toContain('Seat limit')
+    expect(calls).toHaveLength(beforeLocale)
     await trigger.click()
     await trigger.click()
     await mainPanel.getByText('24,226.05', { exact: true }).waitFor()
@@ -320,6 +360,7 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     await trigger.click()
     await trigger.click()
     await mainPanel.getByText('Update failed. Showing the last result').waitFor()
+    expect(await trigger.getAttribute('aria-description')).toContain('Update failed. Showing the last result')
     expect(await quota.getAttribute('value')).toBe('72')
     await page.screenshot({ path: join(evidence, 'composer-stale-390.png'), animations: 'disabled' })
     previews.delete('beta')
@@ -330,6 +371,7 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
         status: 'ready',
         provider: 'codex',
         credits: '0',
+        manualCheckId: 'one-shot',
         windows: [{ key: 'primary', minutes: 300, remainingPercent: 0, resetsAt: null }],
       },
     )
@@ -356,6 +398,14 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
       )
       .toBe(true)
     await page.screenshot({ path: join(evidence, 'composer-partial-390.png'), animations: 'disabled' })
+    previews.set('beta', {
+      ...plan,
+      provider: 'codex',
+      plan: null,
+      status: 'available',
+      checkedAt: null,
+      manualCheckId: 'one-shot',
+    })
     await mainPanel.getByRole('button', { name: 'Retry', exact: true }).press('Enter')
     await mainPanel.getByText('0% remaining', { exact: true }).waitFor()
     expect(await mainPanel.getByText('0', { exact: true }).count()).toBe(1)
@@ -364,8 +414,20 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     expect(calls.slice(readsBeforeReopen)).toEqual(['beta', 'beta'])
     expect(await trigger.innerText()).toContain('0%')
     expect(await mainPanel.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    await mainPanel.getByText(/Manual refresh only/).waitFor()
+    const beforeFocus = read.mock.calls.length
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await vi.waitFor(() =>
+      expect(read.mock.calls.slice(beforeFocus).some(([agent, , peek]) => agent === 'beta' && peek)).toBe(true),
+    )
+    await mainPanel.getByRole('button', { name: 'Refresh account information' }).waitFor()
+    expect(await quota.getAttribute('value')).toBe('0')
+    await page.screenshot({ path: join(evidence, 'composer-manual-390.png'), animations: 'disabled' })
     await page.keyboard.press('Escape')
     expect(await trigger.getAttribute('aria-expanded')).toBe('false')
+    await trigger.locator('[data-dsh-acp-quota]').waitFor({ state: 'hidden' })
     await trigger.press('Space')
     await expect
       .poll(() =>
@@ -374,6 +436,39 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
       .toBe(true)
     await page.keyboard.press('Escape')
     expect(await trigger.getAttribute('aria-expanded')).toBe('false')
+    await trigger.click()
+    await mainPanel.getByText('24,226.05', { exact: true }).waitFor()
+    // A keyboard user can enter the portaled account panel after opening it
+    // with the mouse, and return to the original input row from either end.
+    await trigger.press('Tab')
+    const closeButton = mainPanel.getByRole('button', { name: 'Close plan details' })
+    expect(await closeButton.evaluate((button) => button === document.activeElement)).toBe(true)
+    await page.keyboard.press('Shift+Tab')
+    await mainPanel.waitFor({ state: 'hidden' })
+    expect(await trigger.evaluate((button) => button === document.activeElement)).toBe(true)
+    await trigger.press('Enter')
+    const refreshButton = mainPanel.getByRole('button', { name: 'Refresh account information' })
+    await refreshButton.waitFor()
+    await page.keyboard.press('Tab')
+    expect(await refreshButton.evaluate((button) => button === document.activeElement)).toBe(true)
+    await page.keyboard.press('Tab')
+    await mainPanel.waitFor({ state: 'hidden' })
+    expect(await trigger.evaluate((button) => button === document.activeElement)).toBe(true)
+    await trigger.press('Enter')
+    await refreshButton.waitFor()
+    await refreshButton.focus()
+    refresh = Promise.withResolvers<void>()
+    holdRefresh = true
+    await page.keyboard.press('Enter')
+    await mainPanel.getByText('Updating… Showing the last result').waitFor()
+    expect(
+      await mainPanel.locator('[data-dsh-acp-account-details]').evaluate((group) => group === document.activeElement),
+    ).toBe(true)
+    await page.keyboard.press('Tab')
+    await mainPanel.waitFor({ state: 'hidden' })
+    expect(await trigger.evaluate((button) => button === document.activeElement)).toBe(true)
+    holdRefresh = false
+    refresh.resolve()
     await trigger.click()
     await mainPanel.getByText('24,226.05', { exact: true }).waitFor()
     // A remounted client must recover the fresh Host preview without another billing query.
@@ -494,3 +589,128 @@ it('keeps plan panels scoped to each composer across edits, Agent switches and h
     await host.close()
   }
 }, 120_000)
+
+it('requires a deliberate lookup for an inferred launcher and binds each lookup to the displayed settings', async () => {
+  const host = await launchAdapterWorld()
+  let browser: TestBrowser | undefined
+  const command = join(host.workspaceCwd, process.platform === 'win32' ? 'team-agent.exe' : 'team-agent')
+  const launches: string[] = []
+  const spawn = host.ctx.subprocess.spawn.bind(host.ctx.subprocess)
+  const agent = join(root, 'test/mock-agent/mock-agent.ts')
+  // Exercise the real settings, Remote, Host and CLI protocol, substituting only the vendor executable.
+  const intercept = vi.spyOn(host.ctx.subprocess, 'spawn').mockImplementation(({ argv: [exe, ...args], ...spec }) => {
+    if (exe !== command) return spawn({ ...spec, argv: [exe, ...args] })
+    if (args.join(' ') !== 'cli app-server') return spawn({ ...spec, argv: [exe, agent, ...args] })
+    launches.push(exe)
+    const replies = {
+      initialize: { codexHome: host.workspaceCwd },
+      'config/read': { config: { cli_auth_credentials_store: 'file' } },
+      'account/read': { account: { type: 'chatgpt', planType: 'Team' } },
+      'account/rateLimits/read': {
+        rateLimits: { primary: { usedPercent: launches.length * 10, windowDurationMins: 300 } },
+      },
+    }
+    const program = `
+      const replies = ${JSON.stringify(replies)}
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line)
+        if (id) console.log(JSON.stringify({ id, result: replies[method] }))
+      })`
+    return spawn({ ...spec, argv: [exe, '-e', program] })
+  })
+  try {
+    copyFileSync(process.execPath, command)
+    const profile = {
+      name: 'Office',
+      command,
+      args: [],
+      env: {
+        HOME: host.workspaceCwd,
+        CODEX_HOME: host.workspaceCwd,
+        DEFAULT_AUTH_REQUEST: '',
+        MODEL_PROVIDER: '',
+        CODEX_CONFIG: '',
+        CODEX_PATH: '',
+      },
+    }
+    await host.ctx.settings.replace('dsh-acp-adapter', { agents: { codex: profile } })
+    const service = host.ctx.get('dshAcp') as AcpRemoteService
+    await service.health({ agentId: 'codex', recheck: true })
+    const revision = required(
+      host.ctx.settings.describe({ redactSecrets: true }).find((form) => form.ns === 'dsh-acp-adapter'),
+    ).revision
+    await expect(service.accountUsage('codex', true)).rejects.toThrow()
+    await expect(service.accountUsage('codex', true, false, false, revision + 1)).rejects.toThrow()
+    await host.ctx.agentDefaultModel.saveSelection({ provider: 'acp-codex', model: 'mock-model-a' })
+    browser = await launchBrowser({ headless: true, channel: process.env.DSH_E2E_BROWSER_CHANNEL })
+    const page = await newEnglishPage(browser)
+    await page.goto(host.authenticatedUrl)
+    await connectFreshWorkspace(page, host.workspaceCwd)
+    const trigger = page.getByRole('button', { name: 'View plan and quota', exact: true }).first()
+    const panel = page.getByRole('region', { name: 'Plan and quota' })
+    const check = { name: 'Check account information' }
+    await trigger.press('Enter')
+    await panel.getByRole('button', check).waitFor()
+    expect(await panel.innerText()).toContain('team-agent')
+    expect(await panel.innerText()).not.toContain(host.workspaceCwd)
+    expect(launches).toHaveLength(0)
+    const evidence = join(root, '.local/e2e-account-plan')
+    mkdirSync(evidence, { recursive: true })
+    await page.screenshot({ path: join(evidence, 'manual-composer.png') })
+    await panel.getByRole('button', check).press('Enter')
+    await panel.getByText('90% remaining').waitFor()
+    await panel.getByRole('button', { name: 'Refresh account information' }).press('Enter')
+    await panel.getByText('80% remaining').waitFor()
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    expect(await trigger.locator('progress').count()).toBe(0)
+    await trigger.click()
+    await panel.getByRole('button', check).waitFor()
+    expect(await panel.locator('progress').count()).toBe(0)
+    await page.keyboard.press('Escape')
+    const detail = await openAcpPluginDetail(page)
+    const row = (id: string) => detail.locator(`[data-dsh-acp-account="${id}"]`)
+    await row('codex').getByRole('button', { name: 'View plan and quota' }).click()
+    await row('codex').getByRole('button', check).waitFor()
+    expect(launches).toHaveLength(2)
+    await row('codex').getByRole('button', check).click()
+    await row('codex').getByText('70% remaining').waitFor()
+    await host.ctx.settings.replace('dsh-acp-adapter', { agents: { codex: { ...profile, runtime: 'codex' } } })
+    await row('codex').getByText('70% remaining').waitFor({ state: 'hidden' })
+    await expect(service.accountUsage('codex', true, false, false, revision)).rejects.toThrow()
+    await row('codex').getByRole('button', { name: 'View plan and quota' }).click()
+    await row('codex').getByText('60% remaining').waitFor()
+    expect(launches).toHaveLength(4)
+
+    // A user may opt in only for a fixed-account wrapper. Editing its
+    // command must remove the previous permission immediately.
+    writeFileSync(join(host.workspaceCwd, 'auth.json'), 'fixture-login')
+    const fixed = { ...profile, runtime: 'codex', env: { CODEX_HOME: host.workspaceCwd } }
+    await host.ctx.settings.replace('dsh-acp-adapter', { agents: { codex: fixed } })
+    await row('codex').getByText('60% remaining').waitFor({ state: 'hidden' })
+    const card = detail.locator('[data-dsh-acp-agent="codex"]')
+    const edit = async () => {
+      await card.getByRole('button', { name: /^Manage / }).click()
+      await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
+    }
+    await edit()
+    const allow = card.getByRole('checkbox', { name: 'Allow automatic quota refresh' })
+    await allow.waitFor()
+    expect(await allow.isChecked()).toBe(false)
+    await allow.press('Space')
+    expect(await allow.isChecked()).toBe(true)
+    await card.getByRole('button', { name: 'Save', exact: true }).click()
+    await allow.waitFor({ state: 'hidden' })
+    await edit()
+    await expect.poll(() => allow.isChecked()).toBe(true)
+    const executable = card.getByLabel('Executable', { exact: true })
+    if (!(await executable.isVisible()))
+      await card.getByRole('button', { name: 'Connection settings', exact: true }).click()
+    await executable.fill(command + '-other')
+    expect(await allow.isChecked()).toBe(false)
+  } finally {
+    intercept.mockRestore()
+    await browser?.close()
+    await host.close()
+  }
+}, 90_000)

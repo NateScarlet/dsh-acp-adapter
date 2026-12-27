@@ -1,13 +1,13 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Button, Tag, Menu, IconChevronDownOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, StateDot, Menu, IconChevronDownOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { agentLoginHint, draftFromAgent, healthRowOf } from '../data/logic.ts'
 import { AgentRemoval } from './AgentRemoval.ts'
 import type { AcpAgentConfig } from '../data/logic.ts'
 import type { HealthState } from '../data/stores/panel-store.ts'
+import { profileIcon } from './AgentIcon.ts'
 import css from './AcpSection.module.css'
-import { accountUsageLinks, accountUsageProvider } from '../../contract/account-usage.ts'
-import { acpProbeConfigKey } from '../../contract/agent-config.ts'
+import { accountOptions, accountTarget } from './account-query.ts'
 import { AccountUsageRow } from './AccountUsageRow.ts'
 
 import { AgentForm } from './AgentForm.ts'
@@ -71,16 +71,18 @@ export function AgentCard(props: {
       : state === undefined
         ? t('stateSavedUnverified')
         : stateText(t, state)
-  const statusTone = state === 'ready' ? 'success' : retired || lastCheckFailed ? 'warning' : 'neutral'
+  const busy = checkingAgent || readingHealth
+  const dot = busy ? 'ongoing' : state === 'ready' ? 'done' : retired || lastCheckFailed ? 'warning' : 'idle'
   const diagnostic = checkingAgent ? undefined : healthDiagnostic(t, config.command, healthRow, checkError)
 
-  const accountProvider = props.mayReadAccount ? accountUsageProvider(id, config) : undefined
-  const accountLinks = accountUsageLinks(id, config)
+  const { provider, links: accountLinks } = accountOptions(id, config)
+  const accountProvider = props.mayReadAccount ? provider : undefined
+  const launcher = accountTarget(id, config)
   const account =
-    !props.readOnly && !retired && (accountProvider || accountLinks.length)
+    !props.readOnly && !props.stale && !retired && (accountProvider || accountLinks.length)
       ? h(AccountUsageRow, {
-          key: `account:${accountProvider ?? 'guide'}:${acpProbeConfigKey(config)}`,
-          id,
+          key: `account:${accountProvider ?? 'guide'}:${launcher.key}`,
+          launcher,
           t,
           provider: accountProvider,
           read: accountProvider ? panel.accountUsage : undefined,
@@ -96,15 +98,12 @@ export function AgentCard(props: {
       h(
         'div',
         { className: css.rowIdentity },
-        h('span', { className: css.rowName }, config.name),
+        h('span', { className: css.rowName }, profileIcon(id, config, 22), h('span', null, config.name)),
         h(
           'span',
-          { role: 'status' },
-          h(
-            Tag,
-            { tone: checkingAgent ? 'neutral' : statusTone },
-            checkingAgent ? t('refreshing') : readingHealth ? t('readingHealth') : statusText,
-          ),
+          { role: 'status', className: css.connectionStatus },
+          h(StateDot, { state: dot, size: busy ? 12 : 7 }),
+          checkingAgent ? t('refreshing') : readingHealth ? t('readingHealth') : statusText,
         ),
       ),
       account,
@@ -219,6 +218,7 @@ export function AgentCard(props: {
         key: `edit-${id}-${props.editorKey}`,
         t,
         initial: draftFromAgent(id, config),
+        reasoningGroups: props.stale || props.readOnly || checkError ? undefined : healthRow?.reasoningGroups,
         editingId: id,
         showCommand: launchFailed,
         agents: props.agents,

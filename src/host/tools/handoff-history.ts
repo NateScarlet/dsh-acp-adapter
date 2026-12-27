@@ -3,12 +3,15 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { HarnessError, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type Session, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '../handoff/service.ts'
-import { handoffWorkspaces, observedWorkingDirectory, transferLocation } from '../handoff/destination.ts'
+import type { SessionFacts } from '../../domain/session/session-facts.ts'
+import { hasLocalToolHost } from '../handoff/execution-host.ts'
+import { executionLocation, handoffPlacement, transferLocation, matchesTransferSource } from '../handoff/destination.ts'
 import { sameTransferLocation } from '../../contract/handoff.ts'
 import { sessionAudience } from '../composition/session-audience.ts'
 
@@ -16,45 +19,41 @@ import { handoffHistoryPage, handoffHistoryUnavailable as unavailable } from './
 
 type HistoryGrant = NonNullable<Awaited<ReturnType<Context['acpHandoffs']['historyFor']>>>
 
-/** On declaration, check the live project and directories. On execution, a cold
- * source must also match its latest observed directory before returning any text. */
-function sharesLocation(
-  ctx: Context,
-  targetSession: Session,
-  grant: HistoryGrant,
-  observed?: { header: SessionHeader; cwd: string | undefined },
-) {
-  const registry = handoffWorkspaces(ctx)
-  const target = targetSession.header
-  const sourceId = SessionId(grant.sourceSessionId)
-  const liveSource = ctx.get('sessions', false)?.get(sourceId)
+/** Use the current placement without reading messages beyond the approved cut.
+ * ACP tracks environment changes even without DSH's optional environment plugin. */
+function coldLocation(source: SessionObservation) {
+  const cut = source.data.getStates(['workingDirectory', 'acpExecution'])
+  if (cut.asOfSeq !== source.cursor) throw unavailable()
+  for (const key of ['workingDirectory', 'acpExecution']) {
+    const meta = cut.meta[key]
+    if (!meta?.registered || meta.error || meta.seq !== cut.asOfSeq) throw unavailable()
+  }
+  const cwd = cut.states.workingDirectory
+  const facts = cut.states.acpExecution as SessionFacts | undefined
+  if (typeof cwd !== 'string' || facts?.ownerSessionId !== source.header.id) throw unavailable()
+  return { cwd, environmentId: facts.followedEnvironmentId }
+}
+
+function sharesLocation(ctx: Context, targetSession: Session, grant: HistoryGrant, observed?: SessionObservation) {
+  const live = ctx.get('sessions', false)?.get(SessionId(grant.sourceSessionId))
   if (
-    !registry ||
-    sourceId === target.id ||
-    liveSource?.header.origin === 'subagent' ||
-    observed?.header.origin === 'subagent' ||
-    target.origin === 'subagent'
+    grant.sourceSessionId === targetSession.id ||
+    (observed && (observed.header.id !== grant.sourceSessionId || observed.header.origin === 'subagent')) ||
+    targetSession.header.origin === 'subagent' ||
+    !hasLocalToolHost(ctx, targetSession) ||
+    ((live || observed) && !hasLocalToolHost(ctx, grant.sourceSessionId, observed?.data))
   )
     return false
-  const expected = { workspaceId: grant.workspaceId ?? null, cwd: grant.destinationWorktree ?? grant.sourceCwd }
+  const placement = handoffPlacement(grant)
+  const expected = executionLocation(placement, grant.destinationWorktree)
   if (!sameTransferLocation(transferLocation(ctx, targetSession, 'execution'), expected)) return false
-  if ([sourceId, target.id].some((id) => registry.archivedSessionIds.includes(id))) return false
-  const sourceCwd = grant.sourceExecutionCwd ?? grant.sourceCwd
-  if (liveSource) {
-    if (transferLocation(ctx, liveSource, 'execution')?.cwd !== sourceCwd) return false
-  } else if (observed && observed.cwd !== sourceCwd) return false
-  const memberships = registry
-    .list()
-    .filter((workspace) => workspace.sessionIds.includes(sourceId) || workspace.sessionIds.includes(target.id))
-  if (memberships.length || grant.workspaceId !== undefined)
-    return memberships.some(
-      (workspace) =>
-        workspace.id === grant.workspaceId &&
-        workspace.path === grant.sourceCwd &&
-        workspace.sessionIds.includes(sourceId) &&
-        workspace.sessionIds.includes(target.id),
-    )
-  return true
+  return matchesTransferSource(
+    ctx,
+    grant.sourceSessionId,
+    placement,
+    grant.sourceExecutionCwd ?? grant.sourceCwd,
+    !live && observed ? coldLocation(observed) : undefined,
+  )
 }
 
 function recordPrincipal(principals: Set<Principal>, message: UserMessage) {
@@ -168,7 +167,9 @@ export function installHandoffHistory(ctx: Context, currentActivation: () => boo
           signal,
           projectionMode: 'none',
         })
-        const events = await readObservedEvents(source)
+        if (!stillCurrent() || grant.throughSeq > source.cursor || !sharesLocation(scope, session, grant, source))
+          throw unavailable()
+        const events = await readObservedEvents(source, 0, grant.throughSeq + 1)
         const current = await scope.acpHandoffs.historyCandidateFor(agent.id)
         if (
           !current ||
@@ -184,15 +185,12 @@ export function installHandoffHistory(ctx: Context, currentActivation: () => boo
         if (
           !stillCurrent() ||
           !current.isCurrent() ||
-          source.header.id !== grant.sourceSessionId ||
           Number(source.data.seq) !== observedLength(source) ||
-          !sharesLocation(scope, agent.session, current.grant, {
-            header: source.header,
-            cwd: observedWorkingDirectory(source.header, events),
-          })
+          !sharesLocation(scope, session, current.grant, source)
         )
           throw unavailable()
-        return JSON.stringify(handoffHistoryPage(events, grant.throughSeq, read))
+        const projections = scope.get('sessions', false)?.messageProjections
+        return JSON.stringify(handoffHistoryPage(events, grant.throughSeq, read, projections))
       },
     })
     registry.register(tool)
@@ -212,6 +210,11 @@ export function installHandoffHistory(ctx: Context, currentActivation: () => boo
         if (candidate) {
           candidates.add(agent)
           const checkActors = await requireAuthority(agent, candidate.grant.sourceSessionId, signal, false)
+          const id = SessionId(candidate.grant.sourceSessionId)
+          if (!scope.get('sessions', false)?.get(id)) {
+            using source = await scope.sessionQuery.observeSession(id, { signal, projectionMode: 'none' })
+            if (!sharesLocation(scope, agent.session, candidate.grant, source)) throw unavailable()
+          }
           const check = () => {
             checkActors()
             return candidate.isCurrent() && sharesLocation(scope, agent.session, candidate.grant)

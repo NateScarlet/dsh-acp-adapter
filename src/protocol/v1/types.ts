@@ -61,6 +61,10 @@ export type AcpProbePhase = 'initialize' | 'session'
 
 /** {@link AcpClientError} 的可选附加事实。 */
 export interface AcpClientErrorDetails {
+  /** Optional display hint from the matching meter, never an error classification. */
+  readonly quotaWindow?: 'PT5H' | 'P7D' | undefined
+  /** A more specific provider rejection, independent of transport recovery. */
+  providerCode?: import('./request-error.ts').ProviderErrorCode | undefined
   /** `crash` 类错误的退出事实（能收割到时）。 */
   exit?: AcpProcessExit | undefined
   /** 失败时的脱敏 stderr 尾（诊断用）。 */
@@ -157,6 +161,7 @@ export interface AcpConnectionOptions extends AcpProcessOptions {
   fileSystemHandlers?: {
     readonly readTextFile: (
       params: acp.ReadTextFileRequest,
+      purpose?: 'internal',
     ) => acp.ReadTextFileResponse | Promise<acp.ReadTextFileResponse>
     readonly writeTextFile: (
       params: acp.WriteTextFileRequest,
@@ -245,4 +250,19 @@ export interface AcpProbeOptions extends AcpConnectionOptions {
    * most 8). Extra sessions are created only after independent thought/model
    * controls are advertised; each session's configuration writes stay serial. */
   probeModelConfigConcurrency?: number
+  /** Large Devin directories can publish their initial session before model writes.
+   * Each missing key means unverified. Only the final result reports cleanup. */
+  onModelCatalog?: (
+    catalog: Omit<AcpProbeResult, 'cleanup'> & {
+      modelConfigOptions: NonNullable<AcpProbeResult['modelConfigOptions']>
+    },
+  ) => void
+  /** The current picker selection, using the exact ACP value. Sampled between writes. */
+  getPreferredModel?: () => string | undefined
+  /** Publish each preferred model once, including selections already verified by an earlier write. */
+  onPreferredModelOptions?: (id: string, options: readonly acp.SessionConfigOption[]) => void
+  /** Release a waiting selection when the Agent explicitly rejects a model from the published directory. */
+  onModelRejected?: (id: string) => void
+  /** Stop starting probe work while allowing pending RPCs and cleanup to settle. */
+  signal?: AbortSignal
 }

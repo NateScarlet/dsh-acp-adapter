@@ -25,9 +25,11 @@ export interface AcpQuestionItem extends AcpQuestionText {
   readonly id: string
   readonly multiSelect?: boolean
   readonly acpTranslation?: AcpQuestionTranslation
+  /** Presentation only. The Host resolves answers by their original label. */
+  readonly acpScopes?: readonly string[]
 }
 
-// Native RC.5 requires a complete fallback string. Carry changed portions of large localized
+// DSH requires a complete fallback string. Carry changed portions of large localized
 // fields so a translated scope label cannot double the size of a file, command or delegated task.
 function translateField(source: string | undefined, target: string): Translation {
   if (!source || target.length < 256) return target

@@ -76,6 +76,7 @@ async function readLogin(file: string) {
 async function status(key: string, version: string, signal: AbortSignal, request?: AccountRead): Promise<unknown> {
   // Use DSH's process-wide Undici dispatcher, including its outbound proxy policy.
   const { fetch } = await import('undici')
+  await request?.confirmLogin?.()
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
@@ -191,6 +192,7 @@ export async function readDevinQuota(
     return native
   const failed = { ...native, reason: 'quota-failed' as const }
   try {
+    await request?.confirmLogin?.()
     const line = await queryExecutableVersion(seam, profile.command, profile.env, signal)
     const version = /^devin (\d+\.\d+\.\d+)(?:\s|$)/.exec(line ?? '')?.[1]
     if (!version || signal.aborted) return failed
@@ -198,7 +200,6 @@ export async function readDevinQuota(
     await request?.confirmLogin?.()
     const login = await readLogin(file)
     if (!login || signal.aborted) return failed
-    await request?.confirmLogin?.()
     // The same CLI profile can move to a different team with the same plan.
     // A temporary outage must not carry that team's old balance across the switch.
     if (request)

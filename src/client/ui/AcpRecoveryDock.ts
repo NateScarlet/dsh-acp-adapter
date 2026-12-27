@@ -1,9 +1,11 @@
+import { listedWorkingDirectory } from '@deepseek-ai/dsh-util-workspace-path'
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-store'
 import type { AuditTarget } from './audit-view-visibility.ts'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { RemoteStreamFactory } from '@deepseek-ai/dsh-api-gateway/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   Button,
   DisclosureRow,
@@ -29,6 +31,7 @@ import { acpDirectoryForkMessage } from '../../contract/fork-messages.ts'
 type RecoveryDockProps = PropsRuntime<'conversation.input.dock'> &
   PropsLocale<'acpActivity'> & {
     readonly publishDelivery?: (view: AcpRecoveryView) => () => void
+    readonly onBlankRebound?: (sessionId: SessionId) => void
     readonly remote: AcpRemoteLike
     readonly streamFactory: RemoteStreamFactory
     readonly createNewSession: ReturnType<typeof independentSessionNavigation>
@@ -58,7 +61,7 @@ export function projectionIsAcp(value: unknown, ownsRoute: OwnsAcpRoute): boolea
   return ownsRoute(providerOf(record.lastUsed)) || ownsRoute(providerOf(record.next))
 }
 
-function continuationNotice(recovery: AcpRecoveryView): AcpLocaleKey | undefined {
+export function continuationNotice(recovery: AcpRecoveryView): AcpLocaleKey | undefined {
   if (recovery.kind !== 'outcome-unknown') return
   if (
     recovery.lastUserAction === 'retry-original' &&
@@ -183,6 +186,7 @@ export function AcpRecoveryDock({
   openAudit,
   sessionAccessSource,
   publishDelivery,
+  onBlankRebound,
 }: RecoveryDockProps): ReactNode {
   const reconnectAllowed = useAccess('dshAcp/retryOriginal')
   const rebindAllowed = useAccess('dshAcp/rebindRecoveryBlank')
@@ -191,7 +195,7 @@ export function AcpRecoveryDock({
   const running = useSession((state) => state.running)
   const auditTarget = useAuditTarget((owner) => (owner?.sessionId === sessionId ? owner : null))
   const workspaces = useWorkspaces((snapshot) => snapshot.items)
-  const cwd = useSessions((snapshot) => snapshot.byId[sessionId]?.cwd)
+  const cwd = useSessions((snapshot) => listedWorkingDirectory(snapshot, sessionId))
   const destination = resolveCrossBackendLocation(sessionId, workspaces, cwd)
   const globalCreateAllowed = useRemoteAccess('session/create')
   const workspaceCreateAllowed = useWorkspaceAccess((destination?.workspaceId ?? '') as WorkspaceId, 'session/create')
@@ -274,6 +278,7 @@ export function AcpRecoveryDock({
         if (!isCurrent()) return
         setRecovery(visibleRecovery(snapshot))
         if (snapshot.kind === 'healthy') {
+          if (snapshot.lastUserAction === 'rebind-blank') onBlankRebound?.(sessionId)
           setOpen(false)
           setConfirmRebind(false)
         }
@@ -292,7 +297,7 @@ export function AcpRecoveryDock({
       ++epoch.current
       void stream.dispose()
     }
-  }, [lifecycleKey, ownership, projectionProviderKey, remote, sessionId, streamFactory, retry])
+  }, [lifecycleKey, ownership, projectionProviderKey, remote, sessionId, streamFactory, retry, onBlankRebound])
 
   // A retired name can belong to another plugin now. Only the session's
   // own recovery record warrants a surface there; a carrier error is no proof.
@@ -440,6 +445,10 @@ export function AcpRecoveryDock({
     .join('\n\n')
   const suggestReconnect =
     recovery.kind === 'reconnect-required' ||
+    (recovery.kind === 'outcome-unknown' &&
+      recovery.cause === 'dispatch-unconfirmed' &&
+      recovery.lastUserAction !== 'retry-original' &&
+      !!recovery.acpSessionId) ||
     recovery.kind === 'resumed-unverified' ||
     (recovery.kind === 'session-lost' && recovery.cause === 'id-not-found')
   const reconnectButton = h(

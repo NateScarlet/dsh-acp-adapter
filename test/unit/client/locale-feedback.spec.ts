@@ -44,6 +44,7 @@ vi.mock('react', () => ({
   },
   useCallback: (callback: unknown) => callback,
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useLayoutEffect: (effect: () => void) => hooks.effects.push(effect),
   useEffect: (effect: () => (() => void) | undefined, dependencies: readonly unknown[]) => {
     const index = hooks.cursor++
     const previous = hooks.cells[index] as readonly unknown[] | undefined
@@ -96,6 +97,9 @@ function unwrap(component: () => unknown): unknown {
 function locale() {
   let dictionary = en
   return {
+    get language() {
+      return dictionary === zh ? 'zh-CN' : 'en'
+    },
     t: (key: AcpLocaleKey, params?: Record<string, unknown>) => {
       let copy = dictionary[key]
       for (const [name, value] of Object.entries(params ?? {})) copy = copy.replaceAll(`{${name}}`, String(value))
@@ -132,6 +136,28 @@ it('translates a retained diagnostic read failure without rereading or clearing 
   expect(translated).not.toContain('PRIVATE_HOST_FAILURE')
   expect(remote.auditTimeline).toHaveBeenCalledOnce()
   expect(remote.recoverySnapshot).toHaveBeenCalledOnce()
+})
+
+it.each([
+  [{ kind: 'healthy', localStatus: 'storage-error' }, false],
+  [{ kind: 'outcome-unknown', cause: 'dispatch-unconfirmed', lastUserAction: 'retry-original' }, false],
+  [{ kind: 'reconnect-required', cause: 'load-failed' }, true],
+] as const)('matches empty diagnostics and available recovery actions for %o', async (state, manual) => {
+  const remote = {
+    auditTimeline: async () => ({
+      ok: true,
+      value: { sessionId: 'session', entries: [], nextCursor: null, hasMore: false },
+    }),
+    recoverySnapshot: async () => ({ ok: true, value: { dshSessionId: 'session', ...state } }),
+  }
+  const view = createAcpAuditView(remote as never)
+  const copy = locale()
+  const current = () => text(render(() => unwrap(() => view({ sessionId: 'session', t: copy.t } as never))))
+  await vi.waitFor(() => expect(current()).toContain(en.auditNoOtherIssues))
+  expect(current().includes(en.auditRecoveryAction)).toBe(manual)
+  copy.switch()
+  expect(current()).toContain(zh.auditNoOtherIssues)
+  expect(current().includes(zh.auditRecoveryAction)).toBe(manual)
 })
 
 it('keeps refresh failures outside the hidden list while a narrow view displays a selected record', async () => {
@@ -601,7 +627,7 @@ it('recomputes diagnostic search against the current language with a stable tran
     recoverySnapshot: vi.fn(async () => ({ ok: true, value: { dshSessionId: 'session', kind: 'healthy' } })),
   }
   const view = createAcpAuditView(remote as never)
-  const current = () => render(() => unwrap(() => view({ sessionId: 'session', t: copy.t } as never)))
+  const current = () => render(() => unwrap(() => view({ sessionId: 'session', t: copy.t, locale: copy.language })))
   current()
   await vi.waitFor(() => expect(text(current())).toContain('Filesystem operation recorded'))
   const search = elements(current()).find((node) => node.props.type === 'search')!
@@ -610,6 +636,8 @@ it('recomputes diagnostic search against the current language with a stable tran
   copy.switch()
   expect(elements(current()).filter((node) => node.type === 'tr')).toHaveLength(0)
   expect(text(current())).toContain(zh.auditNoMatch)
+  ;(search.props.onChange as (event: unknown) => void)({ currentTarget: { value: zh.auditSummaryFilesystem } })
+  expect(elements(current()).filter((node) => node.type === 'tr')).toHaveLength(1)
   expect(remote.auditTimeline).toHaveBeenCalledOnce()
 })
 

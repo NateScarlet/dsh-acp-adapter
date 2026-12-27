@@ -7,7 +7,8 @@ export interface ApprovalReviewConnection {
   readonly originVerified: boolean
 }
 
-export type ReviewerFailure = 'model-unavailable' | 'unverified-reviewer' | 'review-unavailable'
+export type ReviewerFailure =
+  'model-unavailable' | 'unverified-reviewer' | 'unverified-review-account' | 'review-unavailable'
 
 /** Owned by one adapter. A late cleanup can release only the exact attempt it started. */
 export class SessionReviewActivity {
@@ -68,10 +69,12 @@ export class SessionReviewActivity {
     local: boolean,
     model: string | undefined,
     reviewerUnavailable: boolean,
+    includeClaude = false,
   ): AcpSessionApprovalReviewView {
     if (!local) return { state: 'manual', reason: 'environment' }
     if (!actor) return { state: 'manual', reason: 'agent' }
     if (!matchesAgentPeer(actor, connection.peer)) return { state: 'manual', reason: 'agent' }
+    if (actor === 'claude' && !includeClaude) return { state: 'manual', reason: 'claude-opt-in' }
     if (actor === 'opencode' && !connection.originVerified) return { state: 'manual', reason: 'reconnect' }
     if (reviewerUnavailable || !model) return { state: 'model-unavailable' }
     if (this.active.has(sessionId)) return { state: 'reviewing', model }

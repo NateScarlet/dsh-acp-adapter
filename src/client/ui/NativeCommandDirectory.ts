@@ -1,5 +1,6 @@
-import { createElement as h, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { createElement as h, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
 import { IconSearchOutlineMedium, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import type { AcpNativeCommandDirectory } from '../../contract/remote.ts'
 import type { AgentControlTranslate } from './agent-session-controls.ts'
 import { ScopedModal } from './ScopedModal.ts'
@@ -18,12 +19,16 @@ export function NativeCommandDirectory({
   close: () => void
 }): ReactNode {
   const [query, setQuery] = useState('')
-  const list = useRef<HTMLUListElement>(null)
-  const needle = query.trim().toLowerCase()
-  // A peer may advertise the same name with different descriptions or arguments.
-  const commands = Array.from(directory.commands.entries()).filter(([, { name, description, inputHint }]) =>
-    `/${name} ${description} ${inputHint ?? ''}`.toLowerCase().includes(needle),
+  // Preserve peer order for ties, including same-named commands with different arguments.
+  const commandIndex = useMemo(
+    () =>
+      new TextSearchIndex(Array.from(directory.commands.entries()), ([, command]) => ({
+        fuzzy: [command.name, '/' + command.name],
+        substring: [command.description, command.inputHint],
+      })),
+    [directory.commands],
   )
+  const commands = commandIndex.search(query)
   return h(ScopedModal, {
     open: true,
     className: css.dialog!,
@@ -45,17 +50,15 @@ export function NativeCommandDirectory({
           icon: h(IconSearchOutlineMedium, { size: 16 }),
           ...{ 'data-modal-autofocus': '' },
           value: query,
-          onChange: (event) => {
-            if (list.current) list.current.scrollTop = 0
-            setQuery(event.currentTarget.value)
-          },
+          onChange: (event) => setQuery(event.currentTarget.value),
           placeholder: t('agentCommandSearchPlaceholder'),
           'aria-label': t('agentCommandSearch'),
         }),
       commands.length > 0
         ? h(
             'ul',
-            { ref: list, className: css.results, tabIndex: 0, 'aria-label': t('agentCommands') },
+            // Scope pending End-key scrolling to the previous results while the search input keeps focus.
+            { key: query, className: css.results, tabIndex: 0, 'aria-label': t('agentCommands') },
             ...commands.map(([index, command]) =>
               h(
                 'li',

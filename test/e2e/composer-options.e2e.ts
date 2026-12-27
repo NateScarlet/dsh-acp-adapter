@@ -14,7 +14,7 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
   const host = await launchAdapterWorld()
   let browser: TestBrowser | undefined
   let restore: (() => void) | undefined
-  const evidence = join(root, '.local/composer-1213')
+  const evidence = process.env.DSH_E2E_EVIDENCE_DIR ?? join(root, '.local/composer-options')
   mkdirSync(evidence, { recursive: true })
   try {
     const peer = join(root, 'test/mock-agent/mock-agent.ts')
@@ -43,8 +43,8 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
             MOCK_NATIVE_COMMANDS: '1',
             MOCK_SPEED_RESPONSE: reply,
             MOCK_MODEL_OPTIONS: JSON.stringify([
-              { value: 'swe-2-high', name: 'SWE-2' },
-              { value: luna, name: 'GPT-5.6 Luna' },
+              { value: 'swe-2-high', name: 'SWE-2 High' },
+              { value: luna, name: 'GPT-5.6 Luna Medium' },
               { value: flash, name: 'DeepSeek V4 Flash' },
             ]),
             MOCK_MODEL_THOUGHT_LEVELS: JSON.stringify({
@@ -66,7 +66,7 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
       credits: null,
       checkedAt: Date.now(),
       windows: [
-        { key: 'primary', minutes: 1440, remainingPercent: 72, resetsAt: null },
+        { key: 'primary', minutes: 1440, remainingPercent: 100, resetsAt: null },
         { key: 'secondary', minutes: 10080, remainingPercent: 45, resetsAt: null },
       ],
     }))
@@ -117,20 +117,66 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
     const readSpeed = async () =>
       (await service.agentSessionSnapshot(sessionId)).configOptions?.find((o) => o.id === 'speed')?.currentValue
     await expectLabel('Code · Standard')
+    const chevron = '[data-icon*="chevron-down-outline"]'
+    await trigger.locator(chevron).waitFor()
+    const model = card.locator('[data-slot="conversation.input.model"] button').first()
+    const expectSameRow = async () => {
+      await expect
+        .poll(async () => {
+          const controls = required(await trigger.boundingBox())
+          const picker = required(await model.boundingBox())
+          return Math.abs(controls.y + controls.height / 2 - picker.y - picker.height / 2)
+        })
+        .toBeLessThan(2)
+    }
+    const expectVisibleSpeed = async (value: string) => {
+      const summary = trigger.locator('[data-acp-option-summary="config:speed"]')
+      await summary.waitFor({ state: 'visible' })
+      expect(await summary.innerText()).toContain(value)
+      expect(await summary.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      expect(await trigger.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1)
+      await expectSameRow()
+    }
+    const mark = '[data-acp-agent-icon="devin"]'
+    await model.locator(mark).waitFor()
+    await expect.poll(() => model.textContent()).toMatch(/GPT-5\.6 Luna Medium\s*· Effort\s*Medium/)
+    await model.click()
+    await page.getByRole('menuitem', { name: /^Model\s*GPT-5\.6 Luna Medium$/ }).waitFor()
+    await page.getByRole('menuitem', { name: /^Effort\s*Medium$/ }).waitFor()
+    await page.keyboard.press('Escape')
+    expect(await trigger.locator(mark).isVisible()).toBe(false)
     await trigger.click()
     await page.getByRole('menuitem', { name: /^Smart/ }).click()
     await expectLabel('Smart · Standard')
+    // Keep the pointer off the parent menu during keyboard navigation.
+    // Hovering Smart again collapses the native Speed submenu.
+    await page.mouse.move(0, 0)
     await trigger.focus()
     await page.keyboard.press('Enter')
     await speed.focus()
     await page.keyboard.press('ArrowRight')
-    await choice('Fast').waitFor()
+    const focused = page.locator(':focus')
+    await expect.poll(() => choice('Standard').and(focused).count()).toBe(1)
     expect(await choice('Ultrafast').count()).toBe(0)
-    await choice('Fast').press('Enter')
+    await page.keyboard.press('ArrowDown')
+    await expect.poll(() => choice('Fast').and(focused).count()).toBe(1)
+    await page.keyboard.press('Enter')
     await expectLabel('Smart · Fast')
     await expect.poll(() => trigger.evaluate((el) => el === document.activeElement)).toBe(true)
     await host.ctx.sessionController.selectModel({ sessionId, provider, model: flash })
     await expectLabel('Smart')
+    await expect.poll(() => model.textContent()).toMatch(/DeepSeek V4 Flash\s*High/)
+    // A model without a secondary control must not bring back a hidden label and wrap the send button.
+    const desktop = required(page.viewportSize())
+    await page.setViewportSize({ width: 320, height: 844 })
+    await trigger.locator(mark).waitFor()
+    expect(await model.locator(mark).isVisible()).toBe(false)
+    if (direct) await card.locator('[data-dsh-acp-quota] progress').waitFor()
+    await expectSameRow()
+    await capture('composer-320')
+    await page.setViewportSize(desktop)
+    await model.locator(mark).waitFor()
+    expect(await trigger.locator(mark).isVisible()).toBe(false)
     await trigger.click()
     expect(await speed.count()).toBe(0)
     await page.keyboard.press('Escape')
@@ -142,6 +188,7 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
     if (direct) await card.locator('[data-dsh-acp-quota]').waitFor()
     expect(await card.locator('[data-slot="conversation.input.permission"] button').count()).toBe(0)
     await host.ctx.settings.replace('locale', { preference: 'zh' })
+    await expect.poll(() => model.textContent()).toMatch(/GPT-5\.6 Luna Medium\s*· 推理等级\s*Medium/)
     await trigger.click()
     await page.getByRole('menuitem', { name: 'Agent 命令', exact: true }).waitFor()
     await capture('composer-menu-zh')
@@ -159,6 +206,8 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
     await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: true })
     const expanded = card.locator('[data-acp-expanded-setting="config:speed"]')
     await expanded.waitFor()
+    await trigger.locator(chevron).waitFor()
+    await expanded.locator(chevron).waitFor()
     await expectLabel('Smart')
     expect(await expanded.textContent()).toBe('Fast')
     await capture('composer-expanded-zh-dark')
@@ -167,6 +216,10 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
     await expanded.waitFor({ state: 'hidden' })
     await expectLabel('Smart · Fast')
     await expect.poll(() => trigger.evaluate((el) => el === document.activeElement)).toBe(true)
+    await trigger.locator(mark).waitFor()
+    expect(await model.locator(mark).isVisible()).toBe(false)
+    expect(await trigger.getAttribute('aria-label')).toContain('Fast')
+    await expectVisibleSpeed('Fast')
     await capture('composer-390-zh-dark')
     await trigger.click()
     await speed.waitFor()
@@ -178,6 +231,23 @@ it('tracks model-specific speed through selection, acknowledgement, reload, rese
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(390)
     await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
+    await setSpeed('Standard')
+    await expectLabel('Smart · Standard')
+    await expectVisibleSpeed('Standard')
+    await capture('composer-standard-390-zh-dark')
+    await setSpeed('Fast')
+    await expectLabel('Smart · Fast')
+    // Only the isolated mock changes mode. No message is sent in this mode.
+    await trigger.click()
+    await page.getByRole('menuitem', { name: /^Bypass Permissions/ }).click()
+    await expectLabel('Bypass Permissions · Fast')
+    expect(await trigger.locator(mark).count()).toBe(0)
+    await trigger.locator('[data-icon*="warning-triangle-outline"]').waitFor()
+    await expectVisibleSpeed('Fast')
+    await capture('composer-warning-390-zh-dark')
+    await trigger.click()
+    await page.getByRole('menuitem', { name: /^Smart/ }).click()
+    await expectLabel('Smart · Fast')
     await host.ctx.settings.update('dsh-acp-adapter', { expandAgentSettings: false })
     await host.ctx.settings.replace('locale', { preference: 'en' })
     await page.setViewportSize({ width: 1440, height: 960 })

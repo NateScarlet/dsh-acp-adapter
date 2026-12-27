@@ -1,4 +1,5 @@
 import type * as acp from '@agentclientprotocol/sdk'
+import { claudeReviewToolCall, supportsClaudeApproval } from '../../agents/review-claude.ts'
 import { isOpenCodeChildPermission, isOpenCodePeer } from '../../agents/opencode.ts'
 import { devinPermissionIdentity, isDevinMcpRequest } from '../../agents/devin.ts'
 import {
@@ -107,8 +108,17 @@ async function decidePermission(
   const { snapshots, review, handler } = scope
   const cancelled = (): acp.RequestPermissionResponse => ({ outcome: { outcome: 'cancelled' } })
   const hasDirectInput = params.toolCall.rawInput !== undefined
+  const hasDirectTitle = params.toolCall.title != null
+  const directKind = params.toolCall.kind
   const request = { ...params, toolCall }
   const input = review?.reviewInput?.()
+  // Capture before the first await. A later snapshot cannot supply missing consent or arguments.
+  // A subagent can ask before its child session is attached. These callbacks
+  // look like root calls. Keep that prompt manual after any delegation.
+  const claudeOperation =
+    input && supportsClaudeApproval(scope.agent(), snapshots?.values())
+      ? claudeReviewToolCall(params, snapshots?.get(params.toolCall.toolCallId))
+      : undefined
   const receipt = review?.onReviewReply && input ? observeReviewReply(review.onReviewReply) : undefined
   const lease = scope.lease()
   const currentPeerIdentity = () => {
@@ -120,12 +130,25 @@ async function decidePermission(
   const inspectionSignal = targetSignal ? AbortSignal.any([signal, targetSignal]) : signal
   const inspected = await raceAbort(inspectPromise, inspectionSignal, () => undefined)
   if (inspectionSignal.aborted) return cancelled()
+  // A prior update may supply display context, but cannot complete a lazy
+  // dispatcher's mandatory title and arguments for an automatic decision.
+  const lazyDispatch = inspected?.identitySource === 'antigravity-deferred-input'
   const verifiedToolName =
-    inspected?.reason === 'approval-required' && targetSignal !== undefined ? inspected.verifiedToolName : undefined
+    inspected?.reason === 'approval-required' &&
+    targetSignal !== undefined &&
+    (!lazyDispatch || (hasDirectInput && hasDirectTitle))
+      ? inspected.verifiedToolName
+      : undefined
   // A prior streaming snapshot or a normalized presentation can be incomplete.
   // Only the current permission request can establish a syntax failure.
-  const patchDenial =
-    verifiedToolName === 'apply_patch' && hasDirectInput ? lease?.invalidPatchFeedback?.(request.toolCall) : undefined
+  const patchKind = request.toolCall.kind
+  // Antigravity labels the lazy dispatcher itself as execute. Only a verified
+  // wrapper can carry an edit under that kind. A direct shell call cannot.
+  const patchInput =
+    hasDirectInput &&
+    (patchKind == null || patchKind === 'edit' || patchKind === 'other' || (lazyDispatch && directKind === 'execute'))
+  const patch = verifiedToolName === 'apply_patch' && patchInput ? lease?.inspectPatch?.(request.toolCall) : undefined
+  const patchDenial = patch?.denial
   const worktreeDenial =
     verifiedToolName !== undefined && lease === scope.lease()
       ? scope.worktreeRefusal?.(verifiedToolName, request.toolCall)
@@ -144,7 +167,10 @@ async function decidePermission(
   }
   // A matching DSH title alone does not establish identity, but it
   // is ambiguous ownership and must retain the bridge's revocation fence.
-  const ownedByBridge = inspected?.reason !== 'identity-unmatched' || inspected.titleMatchesCurrentTool === true
+  const ownedByBridge =
+    targetSignal !== undefined ||
+    inspected?.reason !== 'identity-unmatched' ||
+    inspected.titleMatchesCurrentTool === true
   const decisionRevoked = () =>
     (targetSignal !== undefined || inspected?.reason === 'approval-required') &&
     lease?.validatePermissionDecision?.(request, currentPeerIdentity()) === false
@@ -165,8 +191,30 @@ async function decidePermission(
     worktreeDenial?.notify()
     return rejectPermissionOnce(request)
   }
-  // Resolve bridge decisions against the original wire identity first; normalize
-  // only the request shown by the native approval surface.
+  // A title can fence revocation, never establish permission identity. Keep
+  // ambiguous evidence intact for human inspection and policy denials.
+  const ambiguous =
+    inspected?.ambiguous === true ||
+    (verifiedToolName === undefined &&
+      (targetSignal !== undefined ||
+        inspected?.titleMatchesCurrentTool === true ||
+        inspected?.reason === 'approval-required')) ||
+    (verifiedToolName === 'apply_patch' && (!patchInput || patch?.ambiguous === true))
+  // A verified patch can have an accurate file summary and still require a person.
+  const humanOnly = ambiguous || patch?.humanReviewOnly === true
+  // Audit, policy and human disclosure share the same complete input. The
+  // compact file list is a separate Host-only hint, never a tool argument.
+  const normalized = ambiguous
+    ? request.toolCall
+    : verifiedToolName === 'apply_patch'
+      ? {
+          ...request.toolCall,
+          name: 'apply_patch',
+          title: 'apply_patch',
+          kind: 'edit' as const,
+          rawInput: patch?.arguments ?? request.toolCall.rawInput,
+        }
+      : (lease?.presentTool?.(request.toolCall) ?? request.toolCall)
   // Native Agent permissions outlive an unrelated MCP bridge. A permission
   // for this bridge instead remains revocable while the user is answering;
   // a late answer cannot authorize a retired capability.
@@ -176,7 +224,7 @@ async function decidePermission(
   const intent = input?.capture?.()
   let denial: AcpPermissionFeedback | undefined
   const pending = handler(
-    { ...request, toolCall: lease?.presentTool?.(request.toolCall) ?? request.toolCall },
+    { ...request, toolCall: normalized },
     approvalSignal,
     (feedback) => {
       denial = feedback
@@ -187,6 +235,7 @@ async function decidePermission(
       ...(intent && { intentCurrent: intent.current }),
       sessionModel,
       verifiedActorCwd: scope.verifiedCwd(),
+      ...(claudeOperation && { claudeOperation }),
       agent: scope.agent(),
       toolCall: request.toolCall,
       current: () => {
@@ -195,6 +244,8 @@ async function decidePermission(
         return !approvalSignal.aborted
       },
       humanOnly:
+        humanOnly ||
+        inspected?.reason === 'bridge-unavailable' ||
         isOpenCodeChildPermission(
           scope.agent()?.name,
           params._meta,
@@ -202,11 +253,12 @@ async function decidePermission(
           request.toolCall._meta,
           snapshots?.get(request.toolCall.toolCallId)?._meta,
         ) ||
-        (verifiedToolName === undefined && isDevinMcpRequest(scope.agent(), request.toolCall)) ||
-        (inspected !== undefined &&
-          (inspected.reason === 'identity-unmatched' ? inspected.titleMatchesCurrentTool === true : !verifiedToolName)),
+        (verifiedToolName === undefined && isDevinMcpRequest(scope.agent(), request.toolCall)),
     },
-    verifiedToolName,
+    ambiguous ? undefined : verifiedToolName,
+    humanOnly
+      ? { humanReviewOnly: true, ...(!ambiguous && patch?.targets && { patchTargets: patch.targets }) }
+      : patch?.targets && { patchTargets: patch.targets },
   )
   // Recheck after the race, even when the answer resolved in the same microtask as cancellation.
   const response = await raceAbort(pending, approvalSignal, cancelled)

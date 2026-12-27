@@ -1,5 +1,6 @@
 import { hasModelSpecificConfiguration } from '../../agents/compatibility.ts'
 import { codexMessageForkMeta } from '../../agents/codex.ts'
+import { isLargeDevinCatalog } from '../../agents/devin.ts'
 import type { AcpHistoryForkPoint } from '../../contract/fork-point.ts'
 /**
  * ACP 协议连接（自 acp-client.ts 切出的协议半；进程半——spawn、stdio 泵、
@@ -59,7 +60,9 @@ import { ACP_SUBPROCESS_UNAVAILABLE_MESSAGE } from '../../runtime/process/subpro
 import type { AcpConnectionSpec, AcpProcessExit } from '../../runtime/process/types.ts'
 
 import { acpConfigOptionsSnapshot, advertisesIndependentModelControls, isModelConfigOption } from './config-options.ts'
-import { publicAcpErrorMessage, AcpClientError, AcpDisconnectedError } from './errors.ts'
+import { AcpClientError, AcpDisconnectedError } from './errors.ts'
+import { PromptQuotaWindows } from './quota-window.ts'
+import { classifyRequestError, requestFailureMessage } from './request-error.ts'
 import type {
   AcpSessionNotification,
   AcpConnectionOptions,
@@ -159,7 +162,7 @@ function prependDraftSubagentHandler(
   const handlers = internals.builder?.handlers
   // This is a private SDK seam.  A missing seam must not make a standard ACP
   // connection unusable; it disables the optional Claude draft surface.
-  if (!Array.isArray(handlers)) return false
+  if (!Array.isArray(handlers) || !Object.isExtensible(handlers)) return false
   handlers.unshift({
     handleMessage(message: unknown): unknown {
       if (
@@ -191,10 +194,6 @@ export function supportsFork(capabilities: acp.AgentCapabilities | undefined): b
   return capabilities?.sessionCapabilities?.fork !== undefined && capabilities?.sessionCapabilities?.fork !== null
 }
 
-/** ACP `auth_required` 的 JSON-RPC code（SDK `RequestError.authRequired()`，jsonrpc.js）。 */
-const ACP_ERROR_CODE_AUTH_REQUIRED = -32000
-/** Devin CLI 3000.11.3's observed structured resource exhaustion response. */
-const DEVIN_RESOURCE_EXHAUSTED_CODE = -32011
 /** SDK 连接关闭时拒绝挂起请求的文案（实测）。 */
 const CONNECTION_CLOSED_MESSAGE = 'ACP connection closed'
 
@@ -213,35 +212,6 @@ export function isRetryableAcpSessionLock(error: unknown): boolean {
     data['cognition.ai/errorKind'] === 'session_locked' &&
     'cognition.ai/retryable' in data &&
     data['cognition.ai/retryable'] === true
-  )
-}
-
-/** Some real Agents wrap a definitive OAuth rejection in JSON-RPC -32603
- * instead of ACP's -32000 auth_required code. Keep this deliberately narrow:
- * only explicit authentication wording is upgraded, while every other
- * internal error remains a protocol error with unknown prompt outcome. */
-function isAuthenticationRejection(error: acp.RequestError): boolean {
-  return (
-    error.code === ACP_ERROR_CODE_AUTH_REQUIRED ||
-    /failed to authenticate|authentication (?:is )?required|requires authentication|oauth (?:session|token) expired/i.test(
-      error.message,
-    )
-  )
-}
-
-/**
- * Devin's observed JSON-RPC vendor extension: code -32011 with its own
- * `data.errorKind === 'resource_exhausted'`. ACP/JSON-RPC do not standardize
- * this data member, so require both facts and keep every unknown shape in the
- * conservative protocol-error fallback. `retryable` is advisory metadata and
- * never causes automatic retry.
- */
-function isResourceExhaustion(error: acp.RequestError): boolean {
-  return (
-    error.code === DEVIN_RESOURCE_EXHAUSTED_CODE &&
-    record(error.data) &&
-    Object.hasOwn(error.data, 'errorKind') &&
-    error.data.errorKind === 'resource_exhausted'
   )
 }
 
@@ -290,28 +260,71 @@ async function probeModelConfigurations(
   conn: AcpClientConnection,
   session: acp.NewSessionResponse,
   initialOptions: readonly acp.SessionConfigOption[] | undefined,
-  options: { cwd: string; timeoutMs: number; concurrency: number; canCleanup: boolean },
+  options: {
+    cwd: string
+    timeoutMs: number
+    concurrency: number
+    canCleanup: boolean
+    peer: AcpProbeResult['agentInfo']
+    signal: AbortSignal | undefined
+    publish: ((controls: NonNullable<AcpProbeResult['modelConfigOptions']>) => void) | undefined
+    getPreferredModel: AcpProbeOptions['getPreferredModel']
+    onPreferredModelOptions: AcpProbeOptions['onPreferredModelOptions']
+    onModelRejected: AcpProbeOptions['onModelRejected']
+  },
   created: (sessionId: string) => void,
 ): Promise<Readonly<Record<string, readonly acp.SessionConfigOption[]>> | undefined> {
   // Apply the authority-size bound before issuing any directory writes.
   const initial = acpConfigOptionsSnapshot(initialOptions)
   const model = initial?.find((option) => option.type === 'select' && isModelConfigOption(option))
   if (model?.type !== 'select') return undefined
-  const values = [
-    ...new Set(
-      model.options.flatMap((entry) => ('options' in entry ? entry.options : [entry])).map((entry) => entry.value),
-    ),
-  ]
+  const remaining = new Set(
+    model.options.flatMap((entry) => ('options' in entry ? entry.options : [entry])).map((entry) => entry.value),
+  )
   const captured: Record<string, readonly acp.SessionConfigOption[]> = Object.create(null) as Record<
     string,
     readonly acp.SessionConfigOption[]
   >
+  const checkCancelled = () => {
+    if (options.signal?.aborted) throw new AcpClientError('aborted', 'ACP model discovery was cancelled')
+  }
+  const detachedControls = (snapshot: readonly acp.SessionConfigOption[] | undefined) =>
+    acpConfigOptionsSnapshot(snapshot?.filter((option) => !isModelConfigOption(option))) ?? []
+  const publish = isLargeDevinCatalog(options.peer, remaining.size) ? options.publish : undefined
+  const notified = new Set<string>()
+  let fatal: unknown
+  const notifyPreferred = (value: string | undefined) => {
+    if (value === undefined || notified.has(value) || fatal !== undefined) return
+    const controls = captured[value]
+    if (controls === undefined) return
+    notified.add(value)
+    options.onPreferredModelOptions?.(value, structuredClone(controls))
+    checkCancelled()
+  }
+  checkCancelled()
+  if (publish) {
+    // This session already confirms the current model, even when its row is
+    // far down the directory and would otherwise be assigned to another worker.
+    const controls = detachedControls(initial)
+    if (remaining.delete(model.currentValue)) captured[model.currentValue] = controls
+    publish({ [model.currentValue]: controls })
+    checkCancelled()
+  }
+  const order = remaining.values()
+  const takeNext = (): string => {
+    checkCancelled()
+    const preferred = publish ? options.getPreferredModel?.() : undefined
+    // A user can return to a model that finished while a different row was selected.
+    notifyPreferred(preferred)
+    const value = preferred !== undefined && remaining.has(preferred) ? preferred : order.next().value!
+    remaining.delete(value)
+    return value
+  }
   const isRejectedOption = (error: unknown): boolean =>
     conn.isTransportAvailable &&
     error instanceof AcpClientError &&
     error.kind === 'protocol-error' &&
     error.cause instanceof acp.RequestError
-  let fatal: unknown
   const capture = async (sessionId: string, value: string): Promise<boolean> => {
     let snapshot: readonly acp.SessionConfigOption[] | undefined
     if (sessionId === session.sessionId && value === model.currentValue) snapshot = initial
@@ -322,27 +335,35 @@ async function probeModelConfigurations(
       } catch (error) {
         // A stale directory entry may reject selection. It grants no fallback
         // to the current or any other model's controls.
-        if (isRejectedOption(error)) return false
+        if (isRejectedOption(error)) {
+          checkCancelled()
+          if (publish && fatal === undefined) {
+            notified.add(value)
+            options.onModelRejected?.(value)
+          }
+          return false
+        }
         throw error
       }
     }
     const confirmed = snapshot?.find((option) => option.type === 'select' && isModelConfigOption(option))
     if (confirmed?.type !== 'select' || confirmed.currentValue !== value)
       throw new AcpClientError('protocol-error', 'ACP model configuration response did not confirm the requested model')
-    // The 123-entry catalog otherwise repeats in every response and cache row.
-    captured[value] = acpConfigOptionsSnapshot(snapshot?.filter((option) => !isModelConfigOption(option))) ?? []
+    checkCancelled()
+    captured[value] = detachedControls(snapshot)
+    if (publish && value === options.getPreferredModel?.()) notifyPreferred(value)
     return advertisesIndependentModelControls(snapshot)
   }
-  let next = 0
   let controls = advertisesIndependentModelControls(initial)
   // Legacy Devin exposes variants only, with inexpensive model writes. Do not
   // create extra sessions until an actual independent control is discovered.
-  while (next < values.length && !controls) controls = await capture(session.sessionId, values[next++]!)
+  while (remaining.size && !controls) controls = await capture(session.sessionId, takeNext())
+  checkCancelled()
   const workers = [session.sessionId]
   const concurrency = options.canCleanup ? Math.min(8, Math.max(1, Math.floor(options.concurrency))) : 1
-  if (controls && next < values.length && concurrency > 1) {
+  if (controls && remaining.size && concurrency > 1) {
     const additions = await Promise.allSettled(
-      Array.from({ length: Math.min(concurrency - 1, values.length - next) }, async () => {
+      Array.from({ length: Math.min(concurrency - 1, remaining.size) }, async () => {
         try {
           const added = await conn.newSession({ cwd: options.cwd }, { timeoutMs: options.timeoutMs })
           created(added.sessionId)
@@ -357,16 +378,14 @@ async function probeModelConfigurations(
     for (const added of additions) {
       // Extra sessions are optional; a rejected creation leaves fewer workers.
       if (added.status === 'rejected') continue
-      if (workers.includes(added.value))
-        throw new AcpClientError('protocol-error', 'ACP probe sessions did not have distinct identities')
       workers.push(added.value)
     }
   }
   const outcomes = await Promise.allSettled(
     workers.map(async (sessionId) => {
-      while (next < values.length && fatal === undefined) {
+      while (remaining.size && fatal === undefined) {
         try {
-          await capture(sessionId, values[next++]!)
+          await capture(sessionId, takeNext())
         } catch (error) {
           if (fatal === undefined) fatal = error
           throw fatal
@@ -376,6 +395,7 @@ async function probeModelConfigurations(
   )
   const failed = outcomes.find((outcome) => outcome.status === 'rejected')
   if (failed?.status === 'rejected') throw fatal ?? failed.reason
+  checkCancelled()
   return captured
 }
 
@@ -391,6 +411,7 @@ function markProbePhase(error: unknown, probePhase: AcpProbePhase): AcpClientErr
       ...(error.cause === undefined ? {} : { cause: error.cause }),
       correlationId: error.correlationId,
       category: error.category,
+      providerCode: error.providerCode,
       ...(error.exit === undefined ? {} : { exit: error.exit }),
       ...(error.stderrTail === undefined ? {} : { stderrTail: error.stderrTail }),
       probePhase,
@@ -400,6 +421,29 @@ function markProbePhase(error: unknown, probePhase: AcpProbePhase): AcpClientErr
     cause: error,
     probePhase,
   })
+}
+
+/** Object identity distinguishes consecutive turns of a reused ACP session. */
+interface PromptOwner {
+  readonly sessionId: string
+  readonly fileTools: Map<string, 'read' | 'edit'>
+  scoped: number
+  unscoped: number
+}
+
+// ACP v1 has no required link from fs/read_text_file to a tool call. During
+// edits a full-file read can be the CLI preparing its patch, not a model read.
+// Only an unambiguous reference to a separate, live read can disambiguate it.
+function internalFileRead(owner: PromptOwner | undefined, params: acp.ReadTextFileRequest): boolean {
+  if (!owner) return true
+  if (![...owner.fileTools.values()].includes('edit')) return false
+  const refs = [
+    'toolCallId' in params ? params.toolCallId : undefined,
+    params._meta?.toolCallId,
+    params._meta?.tool_call_id,
+  ].filter((value) => value != null)
+  const id = refs[0]
+  return typeof id !== 'string' || owner.fileTools.get(id) !== 'read' || refs.some((value) => value !== id)
 }
 
 /**
@@ -423,27 +467,24 @@ export class AcpClientConnection {
   private readonly enablePlanUpdates: boolean
   private readonly enableSessionCursors: boolean
   private readonly enableClaudeDraftSubagents: boolean
-  private readonly onCapabilityDegraded: AcpConnectionOptions['onCapabilityDegraded']
   private readonly onProcessWarn: NonNullable<AcpConnectionOptions['onProcessWarn']>
   private readonly activeSessionIds = new Set<string>()
   /** Known session ids currently being restored. Some Agents consult host FS
    * while loading their own history; that is a setup operation, not a prompt. */
   private readonly stagingSessionIds = new Set<string>()
-  /** A terminal prompt response closes its Host-operation generation. It is
-   * reopened only by the next prompt or an explicit session restore. */
-  private readonly terminalPromptSessionIds = new Set<string>()
+  /** A newly bound Agent may read setup files before the first prompt. It
+   * cannot start terminals, write files or request user decisions yet. */
+  private readonly setupReadSessionIds = new Set<string>()
   /** Host operations already admitted for a prompt. Retiring the prompt first
    * closes admission, then waits for these operations before its response can
    * be projected as terminal. */
   private readonly pendingPromptHostOperations = new Map<string, Set<Promise<void>>>()
-  /** Sessions whose `session/prompt` RPC is currently in flight. Permission
-   * requests are valid only inside this exact turn boundary. */
-  private readonly activePromptSessionIds = new Set<string>()
-  private readonly pendingPermissionChecks = new Map<string | undefined, number>()
+  private readonly promptOwners = new Map<string, PromptOwner>()
   private readonly updateListeners = new Set<SessionUpdateListener>()
   private initializePromise: Promise<acp.InitializeResponse> | undefined
   private connectionClosePromise: Promise<void> | undefined
   private negotiated: acp.InitializeResponse | undefined
+  private quotaWindows: PromptQuotaWindows | undefined
   /**
    * connection poison：触发放弃的 RPC 操作名（未 poison 为 undefined）。
    * 一次性不信任声明——被弃 RPC 的迟到响应可能与后续帧交错，连接协议状态从此
@@ -496,15 +537,22 @@ export class AcpClientConnection {
     this.onElicitationRequest = options.onElicitationRequest
     this.fileSystemHandlers = options.fileSystemHandlers
     this.terminalHandlers = options.terminalHandlers
-    this.hostOperationsAllowed = options.hostOperationsAllowed ?? (() => true)
+    const allowed = options.hostOperationsAllowed
+    this.hostOperationsAllowed = () => !this.isClosed && (allowed === undefined || allowed())
     this.enablePlanUpdates = options.enablePlanUpdates === true
     this.enableSessionCursors = options.enableSessionCursors === true
-    this.enableClaudeDraftSubagents = options.enableClaudeDraftSubagents === true
-    this.onCapabilityDegraded = options.onCapabilityDegraded
     this.onProcessWarn = processWarningReporter(options.onProcessWarn)
     if (options.onSessionUpdate !== undefined) this.updateListeners.add(options.onSessionUpdate)
     // Validate the pinned SDK dispatch seam before acquiring a child process.
-    const app = this.buildClientApp()
+    const client = acp.client()
+    this.enableClaudeDraftSubagents =
+      options.enableClaudeDraftSubagents === true &&
+      prependDraftSubagentHandler(client, (notification) => this.deliverSessionNotification(notification))
+    if (options.enableClaudeDraftSubagents && !this.enableClaudeDraftSubagents)
+      options.onCapabilityDegraded?.(
+        'Claude draft subagent notifications are unavailable with this ACP SDK; continuing with standard ACP capabilities',
+      )
+    const app = this.registerClientHandlers(client)
 
     // 结构化 spawn：argv 直达 seam，不经 shell（堵注入面； 经 spawnPlan/wrapArgv 包
     // confine）。spawnPlan 存在时其 env 整体替换 spec.env（计划在组装期已含全量 env）。
@@ -563,7 +611,7 @@ export class AcpClientConnection {
 
   /** close 是否已发起。 */
   get isClosed(): boolean {
-    return this.process.isClosed
+    return this.connectionClosePromise !== undefined || this.process.isClosed
   }
 
   /** Read the live RPC lifetimes without polling the Agent or retaining request content. */
@@ -571,27 +619,43 @@ export class AcpClientConnection {
     if (!this.isTransportAvailable) return
     if (this.stagingSessionIds.has(sessionId)) return 'reconnect' as const
     if (this.pendingPromptHostOperations.get(sessionId)?.size) return 'tool' as const
-    if (!this.activePromptSessionIds.has(sessionId)) return
-    if (this.pendingPermissionChecks.has(sessionId)) return 'permission' as const
-    if (this.pendingPermissionChecks.has(undefined)) return undefined
+    const owner = this.promptOwners.get(sessionId)
+    if (!owner) return
+    if (owner.scoped) return 'permission' as const
+    if (owner.unscoped) return undefined
     return 'agent' as const
   }
 
-  private async observePermissionCheck<T>(sessionId: string | undefined, check: () => T | Promise<T>): Promise<T> {
-    this.pendingPermissionChecks.set(sessionId, (this.pendingPermissionChecks.get(sessionId) ?? 0) + 1)
+  private promptOwner(sessionId: string | undefined): PromptOwner | undefined {
+    // A requestId-only form can be attributed only with a single live turn.
+    if (sessionId === undefined && this.promptOwners.size !== 1) return
+    const owner = sessionId === undefined ? this.promptOwners.values().next().value : this.promptOwners.get(sessionId)
+    if (!owner || !this.activeSessionIds.has(owner.sessionId) || this.stagingSessionIds.has(owner.sessionId)) return
+    return owner
+  }
+
+  private async observePermissionCheck<T>(
+    sessionId: string | undefined,
+    check: () => T | Promise<T>,
+    cancelled: T,
+  ): Promise<T> {
+    const owner = this.promptOwner(sessionId)
+    if (!owner || !this.hostOperationsAllowed()) return cancelled
+    const kind = sessionId === undefined ? 'unscoped' : 'scoped'
+    owner[kind]++
     try {
-      return await check()
+      const decision = await check()
+      return this.promptOwner(sessionId) === owner && this.hostOperationsAllowed() ? decision : cancelled
     } finally {
-      const remaining = this.pendingPermissionChecks.get(sessionId)! - 1
-      if (remaining) this.pendingPermissionChecks.set(sessionId, remaining)
-      else this.pendingPermissionChecks.delete(sessionId)
+      owner[kind]--
     }
   }
 
-  /** Current transport facts, including idle process exit and provider failure. */
+  /** The SDK can observe stdout EOF before the provider reports process exit. */
   get isTransportAvailable(): boolean {
     return (
-      !this.process.isClosed &&
+      !this.isClosed &&
+      !this.conn.signal.aborted &&
       this.process.exited === null &&
       this.process.failure === undefined &&
       this.poisonedByOp === undefined
@@ -681,6 +745,20 @@ export class AcpClientConnection {
     return this.initializePromise
   }
 
+  /** A fresh session must not reopen a parent's setup access or let two
+   * discovery workers race configuration writes on the same session. */
+  private registerFreshSession(id: unknown, parent?: string): void {
+    if (typeof id !== 'string' || !id.trim() || id === parent)
+      throw new AcpClientError(
+        'protocol-error',
+        parent === undefined ? 'ACP session/new returned an invalid session ID' : 'ACP_FORK_INVALID_RESPONSE',
+      )
+    if (this.activeSessionIds.has(id) || this.stagingSessionIds.has(id))
+      throw new AcpClientError('protocol-error', 'ACP returned a session ID already in use')
+    this.activeSessionIds.add(id)
+    this.setupReadSessionIds.add(id)
+  }
+
   /** 建 ACP 会话；只透传调用方已验证且 Agent 已广告支持的 MCP 定义。 */
   async newSession(
     params: { cwd?: string; mcpServers?: readonly acp.McpServer[] } = {},
@@ -696,8 +774,7 @@ export class AcpClientConnection {
       options,
       DEFAULT_SESSION_SETUP_TIMEOUT_MS,
     )
-    this.activeSessionIds.add(response.sessionId)
-    this.terminalPromptSessionIds.delete(response.sessionId)
+    this.registerFreshSession(response?.sessionId)
     return response
   }
 
@@ -721,7 +798,7 @@ export class AcpClientConnection {
         DEFAULT_SESSION_SETUP_TIMEOUT_MS,
       )
       this.activeSessionIds.add(sessionId)
-      this.terminalPromptSessionIds.add(sessionId)
+      this.setupReadSessionIds.delete(sessionId)
       return response
     } finally {
       this.stagingSessionIds.delete(sessionId)
@@ -752,7 +829,7 @@ export class AcpClientConnection {
         DEFAULT_SESSION_SETUP_TIMEOUT_MS,
       )
       this.activeSessionIds.add(sessionId)
-      this.terminalPromptSessionIds.add(sessionId)
+      this.setupReadSessionIds.delete(sessionId)
       return response
     } finally {
       this.stagingSessionIds.delete(sessionId)
@@ -785,8 +862,7 @@ export class AcpClientConnection {
       options,
       DEFAULT_SESSION_SETUP_TIMEOUT_MS,
     )
-    this.activeSessionIds.add(response.sessionId)
-    this.terminalPromptSessionIds.delete(response.sessionId)
+    this.registerFreshSession(response?.sessionId, sessionId)
     return response
   }
 
@@ -805,36 +881,39 @@ export class AcpClientConnection {
 
   /** 关闭 ACP 会话（agent 须广告 sessionCapabilities.close； probe 清理用）。 */
   async closeSession(sessionId: string, options: AcpRpcOptions = {}): Promise<acp.CloseSessionResponse> {
-    await this.terminalHandlers?.releaseSession?.(sessionId)
-    try {
-      return await this.rpc(
+    return this.retireSession(sessionId, () =>
+      this.rpc(
         'session/close',
         (agent) => agent.request('session/close', { sessionId }),
         options,
         DEFAULT_SESSION_CLEANUP_TIMEOUT_MS,
-      )
-    } finally {
-      this.activeSessionIds.delete(sessionId)
-      this.stagingSessionIds.delete(sessionId)
-      this.terminalPromptSessionIds.delete(sessionId)
-      await this.terminalHandlers?.releaseSession?.(sessionId)
-    }
+      ),
+    )
   }
 
   /** 删除 ACP 会话（agent 须广告 sessionCapabilities.delete；删除后不再出现在 session/list）。 */
   async deleteSession(sessionId: string, options: AcpRpcOptions = {}): Promise<acp.DeleteSessionResponse> {
-    await this.terminalHandlers?.releaseSession?.(sessionId)
-    try {
-      return await this.rpc(
+    return this.retireSession(sessionId, () =>
+      this.rpc(
         'session/delete',
         (agent) => agent.request('session/delete', { sessionId }),
         options,
         DEFAULT_SESSION_CLEANUP_TIMEOUT_MS,
-      )
+      ),
+    )
+  }
+
+  private async retireSession<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+    // Withdraw ownership before the peer or terminal cleanup has a chance to
+    // issue new work. Existing terminal jobs can still finish asynchronously.
+    this.activeSessionIds.delete(sessionId)
+    this.stagingSessionIds.delete(sessionId)
+    this.setupReadSessionIds.delete(sessionId)
+    this.promptOwners.delete(sessionId)
+    try {
+      await this.terminalHandlers?.releaseSession?.(sessionId)
+      return await request()
     } finally {
-      this.activeSessionIds.delete(sessionId)
-      this.stagingSessionIds.delete(sessionId)
-      this.terminalPromptSessionIds.delete(sessionId)
       await this.terminalHandlers?.releaseSession?.(sessionId)
     }
   }
@@ -901,11 +980,19 @@ export class AcpClientConnection {
     }
     options.beforeDispatch?.()
     if (onUpdate !== undefined) this.updateListeners.add(onUpdate)
-    this.terminalPromptSessionIds.delete(sessionId)
-    this.activePromptSessionIds.add(sessionId)
-    let settledResponse: acp.PromptResponse | undefined
+    this.setupReadSessionIds.delete(sessionId)
+    const owner: PromptOwner = { sessionId, fileTools: new Map(), scoped: 0, unscoped: 0 }
+    this.promptOwners.set(sessionId, owner)
+    this.quotaWindows?.begin()
+    let promptOwnershipOpen = true
+    const closePromptOwnership = () => {
+      if (!promptOwnershipOpen) return
+      promptOwnershipOpen = false
+      this.quotaWindows?.end()
+      if (this.promptOwners.get(sessionId) === owner) this.promptOwners.delete(sessionId)
+    }
     try {
-      settledResponse = await this.rpc(
+      const result = await this.rpc(
         'session/prompt',
         (agent) => {
           const response = agent.request('session/prompt', { sessionId, prompt })
@@ -914,10 +1001,13 @@ export class AcpClientConnection {
         },
         options,
       )
+      // The SDK types replies but does not validate them on the wire. Keep
+      // future string reasons as terminal receipts for explicit Host failure.
+      if (typeof result?.stopReason !== 'string' || !result.stopReason.trim())
+        throw new AcpClientError('protocol-error', 'ACP session/prompt returned an invalid stop reason')
       // 远端轮次已结束：立即关闭权限/宿主操作边界，避免迟到通知开启新代次；
       // 只保留 update 监听器一个有界承接窗口，让迟到助手 chunk 仍进入存活的 DSH 助手流。
-      this.activePromptSessionIds.delete(sessionId)
-      this.terminalPromptSessionIds.add(sessionId)
+      closePromptOwnership()
       const drainMs = options.postSettleDrainMs ?? DEFAULT_POST_SETTLE_DRAIN_MS
       if (onUpdate !== undefined && drainMs > 0 && !this.isClosed) {
         await new Promise<void>((resolve) => {
@@ -925,10 +1015,9 @@ export class AcpClientConnection {
           timer.unref?.()
         })
       }
-      return settledResponse
+      return result
     } finally {
-      this.activePromptSessionIds.delete(sessionId)
-      this.terminalPromptSessionIds.add(sessionId)
+      closePromptOwnership()
       if (onUpdate !== undefined) this.updateListeners.delete(onUpdate)
       await this.drainPromptHostOperations(sessionId)
     }
@@ -973,6 +1062,10 @@ export class AcpClientConnection {
 
   /** 发送 `session/cancel` 通知。 */
   async cancel(sessionId: string): Promise<void> {
+    // Close admission before sending cancel. The peer may still be flushing
+    // output or waiting on an existing terminal until the prompt reply arrives.
+    this.promptOwners.delete(sessionId)
+    this.setupReadSessionIds.delete(sessionId)
     this.terminalHandlers?.cancelSession?.(sessionId)
     try {
       await this.rpc('session/cancel', (agent) => agent.notify('session/cancel', { sessionId }))
@@ -986,26 +1079,38 @@ export class AcpClientConnection {
    * provider 托管范围终止）→ 有界 waitForExit；不能确认退出时报告告警。
    */
   close(): Promise<void> {
-    // Stop host-side FS work before tearing down stdio. Otherwise a slow disk
-    // operation could outlive the ACP connection and resolve against a future
-    // session/process generation.
-    this.fileSystemHandlers?.dispose?.()
-    return (this.connectionClosePromise ??= (async () => {
+    if (this.connectionClosePromise) return this.connectionClosePromise
+    // Publish retirement before calling any user-supplied cleanup hook.
+    const closed = Promise.withResolvers<void>()
+    this.connectionClosePromise = closed.promise
+    void this.dispose().then(closed.resolve, closed.reject)
+    return closed.promise
+  }
+
+  private async dispose(): Promise<void> {
+    this.quotaWindows = undefined
+    this.promptOwners.clear()
+    // Each capability owns its own cleanup. Errors can contain paths or
+    // terminal text and must not mask the RPC failure that initiated close.
+    try {
+      try {
+        this.fileSystemHandlers?.dispose?.()
+      } catch {
+        this.onProcessWarn('ACP file system cleanup failed')
+      }
       try {
         await this.terminalHandlers?.dispose?.()
-      } finally {
-        this.activeSessionIds.clear()
-        this.stagingSessionIds.clear()
-        this.terminalPromptSessionIds.clear()
-        this.activePromptSessionIds.clear()
-        this.updateListeners.clear()
-        this.pendingPromptHostOperations.clear()
-        // Terminal cleanup is an auxiliary capability. A broken terminal
-        // handle must never prevent the owner process from entering the
-        // bounded termination ladder.
-        await this.process.close()
+      } catch {
+        this.onProcessWarn('ACP terminal cleanup failed')
       }
-    })())
+    } finally {
+      this.activeSessionIds.clear()
+      this.stagingSessionIds.clear()
+      this.setupReadSessionIds.clear()
+      this.updateListeners.clear()
+      this.pendingPromptHostOperations.clear()
+      await this.process.close()
+    }
   }
 
   /**
@@ -1023,8 +1128,15 @@ export class AcpClientConnection {
       timeoutMs,
       probeModelConfigOptions = false,
       probeModelConfigConcurrency = 1,
+      onModelCatalog,
+      getPreferredModel,
+      onPreferredModelOptions,
+      onModelRejected,
+      signal,
       ...connectionOptions
     } = options
+    if (signal?.aborted)
+      throw new AcpClientError('aborted', 'ACP probe was cancelled before launch', { probePhase: 'initialize' })
     const timeout = timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
     const probeCwd = cwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-acp-probe-'))
     const ownsCwd = cwd === undefined
@@ -1056,6 +1168,7 @@ export class AcpClientConnection {
     try {
       let init: acp.InitializeResponse
       try {
+        conn.assertNotAborted('initialize', signal)
         init = await conn.initialize()
         capabilities = init.agentCapabilities
       } catch (error: unknown) {
@@ -1063,14 +1176,26 @@ export class AcpClientConnection {
       }
       let session: acp.NewSessionResponse
       try {
+        conn.assertNotAborted('session/new', signal)
         // session/new 的预算并入连接层单笔 deadline（同一套 RPC 定时器，
         // 不再自卷第二套 withTimeout）；超时错误经 markProbePhase 归 session 阶段
         session = await conn.newSession({ cwd: probeCwd }, { timeoutMs: timeout })
         createdSessions.push(session.sessionId)
+        conn.assertNotAborted('model discovery', signal)
       } catch (error: unknown) {
         throw markProbePhase(error, 'session')
       }
       const initialConfigOptions = session.configOptions ?? pushedConfigOptions.get(session.sessionId)
+      const catalog = () => ({
+        sessionId: session.sessionId,
+        agentInfo: init.agentInfo,
+        agentCapabilities: init.agentCapabilities,
+        protocolVersion: init.protocolVersion,
+        authMethods: init.authMethods ?? [],
+        modes: session.modes,
+        configOptions: initialConfigOptions,
+        stderrTail: conn.stderrLines(),
+      })
       let modelConfigOptions: Record<string, readonly acp.SessionConfigOption[]> | undefined
       // A named CodeBuddy peer exposes per-model controls even on manually configured profiles.
       const probeByLaunch = probeModelConfigOptions === 'if-anonymous' && init.agentInfo == null
@@ -1086,6 +1211,14 @@ export class AcpClientConnection {
               timeoutMs: timeout,
               concurrency: probeModelConfigConcurrency,
               canCleanup: sessionCaps?.close != null || sessionCaps?.delete != null,
+              peer: init.agentInfo,
+              signal,
+              getPreferredModel,
+              onPreferredModelOptions,
+              onModelRejected,
+              publish: onModelCatalog
+                ? (controls) => onModelCatalog(structuredClone({ ...catalog(), modelConfigOptions: controls }))
+                : undefined,
             },
             (sessionId) => {
               if (!createdSessions.includes(sessionId)) createdSessions.push(sessionId)
@@ -1097,17 +1230,9 @@ export class AcpClientConnection {
       }
       const cleanup = await cleanupSessions()
       return {
-        sessionId: session.sessionId,
+        ...catalog(),
         cleanup,
-        agentInfo: init.agentInfo,
-        agentCapabilities: init.agentCapabilities,
-        // readiness：协商出的协议版本随 probe 结果上缓存（健康行展示）
-        protocolVersion: init.protocolVersion,
-        authMethods: init.authMethods ?? [],
-        modes: session.modes,
-        configOptions: initialConfigOptions,
         ...(modelConfigOptions === undefined ? {} : { modelConfigOptions }),
-        stderrTail: conn.stderrLines(),
       }
     } finally {
       await cleanupSessions()
@@ -1164,6 +1289,8 @@ export class AcpClientConnection {
           `Unsupported ACP protocol version ${response.protocolVersion}. This client supports ${acp.PROTOCOL_VERSION}.`,
         )
       this.negotiated = response
+      if (response.agentInfo?.name === '@agentclientprotocol/codex-acp' && response.agentCapabilities?.quota != null)
+        this.quotaWindows = new PromptQuotaWindows()
       return response
     } catch (error: unknown) {
       const classified = await this.classify(error, 'initialize')
@@ -1174,91 +1301,63 @@ export class AcpClientConnection {
     }
   }
 
-  private buildClientApp(): acp.ClientApp {
-    const app = acp.client()
-    if (
-      this.enableClaudeDraftSubagents &&
-      !prependDraftSubagentHandler(app, (notification) => {
-        this.deliverSessionNotification(notification)
-      })
-    ) {
-      this.onCapabilityDegraded?.(
-        'Claude draft subagent notifications are unavailable with this ACP SDK; continuing with standard ACP capabilities',
-      )
-    }
+  private registerClientHandlers(app: acp.ClientApp): acp.ClientApp {
     app.onNotification('session/update', ({ params }) => this.deliverSessionNotification(params))
+    app.onNotification('quota/status_update', ({ params }) => this.quotaWindows?.replace(params))
+    // Codex can send both the standard and legacy notification on an account change.
+    const invalidateQuota = () => this.quotaWindows?.invalidate()
+    app.onNotification('auth/status_update', invalidateQuota)
+    app.onNotification('_auth/status_update', () => undefined, invalidateQuota)
     return (
       app
         .onRequest('session/request_permission', ({ params }) => {
-          // Permission is a turn-scoped capability, not a connection-scoped UI
-          // channel. Fail closed for initialize/idle requests and for a session
-          // id that this connection does not own.
-          if (
-            !this.hostOperationsAllowed() ||
-            !this.activeSessionIds.has(params.sessionId) ||
-            !this.activePromptSessionIds.has(params.sessionId)
-          ) {
-            return { outcome: { outcome: 'cancelled' } }
-          }
+          const cancelled: acp.RequestPermissionResponse = { outcome: { outcome: 'cancelled' } }
           const handler = this.onPermissionRequest
-          if (handler === undefined) {
-            // 审批桥接入前 fail closed（对齐 sdk-contract 先例）
-            return { outcome: { outcome: 'cancelled' } }
-          }
-          return this.observePermissionCheck(params.sessionId, () => handler(params))
+          if (handler === undefined) return cancelled
+          return this.observePermissionCheck(params.sessionId, () => handler(params), cancelled)
         })
         // Elicitation is handled only when the full host broker + Remote + UI seam
         // is present; otherwise the standard decline response remains fail-closed.
         .onRequest('elicitation/create', ({ params }) => {
-          // ACP v1 requests are session-scoped when a sessionId is present. Do
-          // not let a peer use this connection's broker to cross that boundary;
-          // request-scoped variants (requestId only) remain eligible for the
-          // currently bound connection.
           const sessionId = 'sessionId' in params && typeof params.sessionId === 'string' ? params.sessionId : undefined
-          if (!this.hostOperationsAllowed() || (sessionId !== undefined && !this.activeSessionIds.has(sessionId)))
-            return { action: 'decline' }
           const handler = this.onElicitationRequest
           if (handler === undefined) return { action: 'decline' }
-          return this.observePermissionCheck(sessionId, () => handler(params))
+          return this.observePermissionCheck(sessionId, () => handler(params), { action: 'decline' })
         })
         .onRequest('fs/read_text_file', ({ params }) => {
           const handler = this.fileSystemHandlers?.readTextFile
           if (!this.hostOperationsAllowed() || handler === undefined)
             throw new Error('ACP fs/read_text_file is not available')
-          const staging = this.stagingSessionIds.has(params.sessionId)
+          const owner = this.promptOwner(params.sessionId)
           if (
-            (!this.activeSessionIds.has(params.sessionId) && !staging) ||
-            (this.terminalPromptSessionIds.has(params.sessionId) && !staging)
+            !this.stagingSessionIds.has(params.sessionId) &&
+            !this.setupReadSessionIds.has(params.sessionId) &&
+            !owner
           )
             throw new Error(
               `ACP fs/read_text_file rejected: session ${params.sessionId} has no active prompt generation`,
             )
-          return this.trackPromptHostOperation(params.sessionId, () => handler(params))
+          // Snapshot at admission, before the next notification can end the edit.
+          const internal = internalFileRead(owner, params)
+          return this.trackPromptHostOperation(params.sessionId, () =>
+            internal ? handler(params, 'internal') : handler(params),
+          )
         })
         .onRequest('fs/write_text_file', ({ params }) => {
           const handler = this.fileSystemHandlers?.writeTextFile
           if (!this.hostOperationsAllowed() || handler === undefined)
             throw new Error('ACP fs/write_text_file is not available')
-          const staging = this.stagingSessionIds.has(params.sessionId)
-          if (
-            (!this.activeSessionIds.has(params.sessionId) && !staging) ||
-            (this.terminalPromptSessionIds.has(params.sessionId) && !staging)
-          )
+          if (!this.promptOwner(params.sessionId))
             throw new Error(
               `ACP fs/write_text_file rejected: session ${params.sessionId} has no active prompt generation`,
             )
-          if (staging) throw new Error('ACP fs/write_text_file rejected during session restore')
           return this.trackPromptHostOperation(params.sessionId, () => handler(params))
         })
         .onRequest('terminal/create', ({ params }) => {
           const handler = this.terminalHandlers?.createTerminal
           if (!this.hostOperationsAllowed() || handler === undefined)
             throw new Error('ACP terminal/create is not available')
-          if (
-            this.stagingSessionIds.has(params.sessionId) ||
-            !this.activeSessionIds.has(params.sessionId) ||
-            this.terminalPromptSessionIds.has(params.sessionId)
-          )
+          if (!this.promptOwner(params.sessionId))
             throw new Error(`ACP terminal/create rejected: session ${params.sessionId} has no active generation`)
           return this.trackPromptHostOperation(params.sessionId, () => handler(params))
         })
@@ -1302,6 +1401,19 @@ export class AcpClientConnection {
   }
 
   private deliverSessionNotification(notification: AcpSessionNotification): void {
+    const update = notification.update
+    if (
+      this.fileSystemHandlers &&
+      (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+    ) {
+      const tools = this.promptOwner(notification.sessionId)?.fileTools
+      const { toolCallId, status, kind } = update
+      if (tools && typeof toolCallId === 'string' && toolCallId) {
+        if (status === 'completed' || status === 'failed') tools.delete(toolCallId)
+        else if (kind === 'edit' || kind === 'move' || kind === 'delete') tools.set(toolCallId, 'edit')
+        else if (kind === 'read' && !tools.has(toolCallId)) tools.set(toolCallId, 'read')
+      }
+    }
     for (const listener of this.updateListeners) {
       try {
         listener(notification)
@@ -1436,7 +1548,7 @@ export class AcpClientConnection {
   }
 
   private assertOpen(operation: string): void {
-    if (this.process.isClosed) {
+    if (this.isClosed) {
       throw new Error(`AcpClientConnection.${operation}: connection is closed`)
     }
   }
@@ -1474,24 +1586,26 @@ export class AcpClientConnection {
       )
     }
     if (error instanceof acp.RequestError) {
-      if (isAuthenticationRejection(error)) {
+      const reason = classifyRequestError(error, this.negotiated?.agentInfo?.name)
+      if (reason === 'auth_required') {
+        this.quotaWindows?.invalidate()
         return new AcpClientError(
           'auth_required',
           `ACP agent "${this.command}" requires authentication (${operation}); sign in with the agent's own tooling or explicitly configure its required credentials in the ACP profile Connection settings. Parent KEY/TOKEN/SECRET/PASSWORD variables are not inherited`,
           { cause: error },
         )
       }
-      if (isResourceExhaustion(error)) {
+      if (reason === 'resource-exhausted') {
         return new AcpClientError(
           'resource-exhausted',
-          `ACP agent "${this.command}" reported resource exhaustion during ${operation}: ${publicAcpErrorMessage(error.message).slice(0, 768)} (JSON-RPC code ${String(error.code)})`,
-          { cause: error },
+          `ACP agent "${this.command}" rejected ${operation}: ${requestFailureMessage(error, 'ACP_RESOURCE_EXHAUSTED', false, { peer: this.negotiated?.agentInfo?.name }).slice(0, 768)} (JSON-RPC code ${String(error.code)})`,
+          { cause: error, quotaWindow: operation === 'session/prompt' ? this.quotaWindows?.match(error) : undefined },
         )
       }
       return new AcpClientError(
         'protocol-error',
         `ACP agent "${this.command}" rejected ${operation}${isRetryableAcpSessionLock(error) ? ': session_locked' : ''} (JSON-RPC code ${String(error.code)})`,
-        { cause: error },
+        { cause: error, providerCode: reason },
       )
     }
     if (closed) {

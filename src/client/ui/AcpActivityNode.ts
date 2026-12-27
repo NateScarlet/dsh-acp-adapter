@@ -5,7 +5,7 @@ import { windowsPathForComparison } from '../../contract/windows-path.ts'
 import { isAbsoluteWorkspacePath, pathPartsOf } from '@deepseek-ai/dsh-util-workspace-path'
 import { maxProgramCalls } from '../../contract/program-calls.ts'
 import { isToolFileLabel } from '../../contract/tool-files.ts'
-import { activityDiffsOf } from '../../contract/activity-diffs.ts'
+import { activityDiffsOf, completeDiffText } from '../../contract/activity-diffs.ts'
 import { activityHostTerminalOutcome } from '../../contract/terminal-outcome.ts'
 import { activityHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
 import {
@@ -23,6 +23,7 @@ import type { ToolCallBlock, ChatNodeViewProps, ChatConversationViewNode } from 
 import {
   Button,
   DiffBlock,
+  FileTypeIcon,
   DisclosureRow,
   JsonTree,
   StateDot,
@@ -52,7 +53,7 @@ export { reviewActivityElement } from './ReviewReplyActivityNode.ts'
 import css from './AcpActivityNode.module.css'
 import { nativeOwner, NativeTerminalOutputNotice, type NativeToolOwner } from './native-tool-renderer.ts'
 import type { AcpLocaleKey } from './locales.ts'
-import { activityToolOutput, joinActivityToolOutput } from './activity-tool-output.ts'
+import { activityToolOutput, type ActivityToolOutputItem } from './activity-tool-output.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
@@ -72,7 +73,7 @@ export type ActivityNodeProps = {
   readonly journalHub: AcpActivityJournalHub
   readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
   readonly jsonStringWrapping?: AcpJsonStringWrapping
-  readonly renderTool?: (row: AcpActivityView) => ReactNode
+  readonly renderTool?: (row: AcpActivityView, useDisclosure: ChatNodeViewProps['useDisclosure']) => ReactNode
 } & Pick<ChatNodeViewProps, 'openFile' | 'useDisclosure'>
 
 /**
@@ -227,6 +228,18 @@ function terminalDetail(row: AcpActivityView, value: unknown): TerminalDetail | 
   }
 }
 
+// The native generic error row takes its headline from the first line. Only
+// summarize a known failed process. Output text cannot establish an exit status.
+function failedCommandSummary(output: string, code: number, t?: ActivityNodeProps['t']): string {
+  const exit = t?.('activity.terminal.exitCode', { code }) ?? `exit code: ${code}`
+  const lines = output
+    .slice(0, 32768)
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .split(/\r?\n/)
+  const failed = lines.find((line) => /^\s*(?:[✖×✗❌]|not ok |FAIL(?:ED)?\b|AssertionError\b|Error:)/i.test(line))
+  return failed ? `[${exit}] ${failed.trim().slice(0, 240)}` : `[${exit}]`
+}
+
 function dotState(status: AcpActivityView['status']): StateDotState {
   if (status === 'running') return 'ongoing'
   if (status === 'completed') return 'done'
@@ -236,7 +249,34 @@ function dotState(status: AcpActivityView['status']): StateDotState {
 
 /** Legacy audit rows may be incomplete; never compare their truncated file sides. */
 function activityDiffs(row: AcpActivityView, detail: unknown): DiffHunk[] {
-  if (row.display !== undefined) return [...(row.display.diffs ?? [])]
+  if (row.display !== undefined) {
+    const { diffs, hostFileTool } = row.display
+    if (!diffs?.length) return []
+    // Older journals sometimes derived a creation solely from input.content.
+    const first = diffs[0]!
+    if (
+      !hostFileTool &&
+      diffs.length === 1 &&
+      first.oldText === null &&
+      record(detail) &&
+      detail.toolKind === 'edit' &&
+      record(detail.rawInput) &&
+      (detail.rawInput.path ?? detail.rawInput.file_path) === first.path &&
+      detail.rawInput.content === first.newText &&
+      !(Array.isArray(detail.content) && detail.content.some((item) => record(item) && item.type === 'diff'))
+    )
+      return []
+    if (
+      diffs.some(
+        (d) =>
+          !completeDiffText(d.path) ||
+          !completeDiffText(d.newText) ||
+          (d.oldText !== null && !completeDiffText(d.oldText)),
+      )
+    )
+      return []
+    return [...diffs]
+  }
   if (/\[truncated\]|\[nested value omitted\]|\[redacted\]/.test(row.rawDetail ?? '')) return []
   return activityDiffsOf(detail)
 }
@@ -344,6 +384,7 @@ export function completedProjectedChild(row: AcpActivityView):
 }
 
 export type ActivityPresentationRow = AcpActivityView & {
+  readonly reviewLimits?: { readonly reviews: readonly AcpActivityView[]; readonly retryAt: string | undefined }
   readonly projectedChild?: { readonly parentSessionId: string; readonly childSessionId: string }
 }
 
@@ -439,7 +480,7 @@ export function visibleActivityRows(
     const root = roots.get(key)
     if (root) children.set(root, projection)
   }
-  return rows
+  const visible = rows
     .filter((row) => {
       // Devin can publish an id-only child lifecycle row before the actual
       // delegation evidence arrives. It has no user-visible operation or data;
@@ -460,6 +501,36 @@ export function visibleActivityRows(
       const projectedChild = projection === undefined ? undefined : completedProjectedChild(projection)
       return projectedChild === undefined ? row : { ...row, projectedChild }
     })
+  return foldLimitReviews(visible)
+}
+
+// Only group the review records themselves. Failed file/command rows in
+// between keep their original order, details and independent disclosures.
+function foldLimitReviews(rows: readonly ActivityPresentationRow[]): readonly ActivityPresentationRow[] {
+  const groups = new Map<string, Map<string, AcpActivityView>>()
+  for (const row of rows) {
+    const limit = row.display?.codexReviewLimit
+    if (!limit || row.kind !== 'tool' || row.status !== 'failed' || row.detailDeferred || row.projectedChild) continue
+    const id = toolCallIdOfRoot(row)
+    if (!id?.startsWith('guardian_assessment:')) continue
+    const key = rootKey(row, JSON.stringify([row.contentIndex, limit.group]))
+    const group = groups.get(key) ?? new Map<string, AcpActivityView>()
+    group.set(id, row)
+    groups.set(key, group)
+  }
+  if (!groups.size) return rows
+  const summaries = new Map<AcpActivityView, ActivityPresentationRow>()
+  const folded = new Set<AcpActivityView>()
+  for (const group of groups.values()) {
+    if (group.size < 2) continue
+    const reviews = [...group.values()]
+    const first = reviews[0]!
+    const time = first.display?.codexReviewLimit?.retryAt
+    const retryAt = reviews.every((review) => review.display?.codexReviewLimit?.retryAt === time) ? time : undefined
+    summaries.set(first, { ...first, reviewLimits: { reviews, retryAt } })
+    for (const review of reviews.slice(1)) folded.add(review)
+  }
+  return rows.filter((row) => !folded.has(row)).map((row) => summaries.get(row) ?? row)
 }
 
 function json(value: unknown): string {
@@ -615,6 +686,27 @@ export function activityRowElement({
   )
 }
 
+function ReviewAttempt({
+  row,
+  t,
+  index,
+  jsonStringWrapping,
+}: {
+  row: AcpActivityView
+  t: ActivityNodeProps['t']
+  index: number
+  jsonStringWrapping: AcpJsonStringWrapping | undefined
+}) {
+  const [open, setOpen] = useState(false)
+  return activityRowElement({
+    row: { ...row, presentation: t('activity.reviewAttempt', { number: index + 1 }) },
+    t,
+    open,
+    onToggle: () => setOpen(!open),
+    ...(jsonStringWrapping && { jsonStringWrapping }),
+  })
+}
+
 export function ActivityRow(props: {
   readonly row: ActivityPresentationRow
   readonly journalHub?: AcpActivityJournalHub
@@ -622,10 +714,28 @@ export function ActivityRow(props: {
   readonly openFile: ActivityNodeProps['openFile']
   readonly onOpenProjectedChild?: (parentSessionId: string, childSessionId: string) => void
   readonly jsonStringWrapping?: AcpJsonStringWrapping
-  readonly renderTool?: (row: AcpActivityView) => ReactNode
+  readonly renderTool?: (row: AcpActivityView, useDisclosure: ChatNodeViewProps['useDisclosure']) => ReactNode
   readonly useDisclosure: ChatNodeViewProps['useDisclosure']
 }): ReactNode {
-  const { expanded: open, setExpanded: setOpen, toggle } = props.useDisclosure()
+  const { expanded, toggle } = props.useDisclosure()
+  const [nativeOpenCount, setNativeOpenCount] = useState(0)
+  const open = expanded || nativeOpenCount > 0
+  const useNativeDisclosure = props.useDisclosure
+  const deferred = props.row.detailDeferred === true
+  // Each native tool, program and subcall keeps its own disclosure. Request the
+  // deferred record only after the Host has actually opened one of them.
+  const useObservedDisclosure = useCallback(
+    function useObservedDisclosure() {
+      const state = useNativeDisclosure()
+      useEffect(() => {
+        if (!deferred || !state.expanded) return
+        setNativeOpenCount((count) => count + 1)
+        return () => setNativeOpenCount((count) => count - 1)
+      }, [state.expanded, deferred])
+      return state
+    },
+    [useNativeDisclosure, deferred],
+  )
   const [loaded, setLoaded] = useState<AcpActivityView | undefined>(undefined)
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -699,15 +809,18 @@ export function ActivityRow(props: {
     if (usesNativeActivityToolProjection(row))
       return h(
         'div',
-        { onClickCapture: () => setOpen(true) },
-        props.renderTool?.({
-          ...row,
-          rawDetail: JSON.stringify({
-            ...deferredFilePreview(row, props.t),
-            rawOutput: props.t(failed ? 'activity.detailLoadFailed' : 'activity.detailLoading'),
-          }),
-        }),
-        failed
+        null,
+        props.renderTool?.(
+          {
+            ...row,
+            rawDetail: JSON.stringify({
+              ...deferredFilePreview(row, props.t),
+              rawOutput: props.t(failed ? 'activity.detailLoadFailed' : 'activity.detailLoading'),
+            }),
+          },
+          useObservedDisclosure,
+        ),
+        open && failed
           ? h(
               Button,
               {
@@ -736,6 +849,48 @@ export function ActivityRow(props: {
     )
   }
   const full = current ?? row
+  const limit = full.display?.codexReviewLimit
+  if (limit && full.kind === 'tool' && full.status === 'failed' && !child) {
+    const { reviews, retryAt } = row.reviewLimits ?? { reviews: [full], retryAt: limit.retryAt }
+    return h(
+      'div',
+      { className: css.reviewLimit, 'data-acp-review-limit': true },
+      h(
+        DisclosureRow,
+        {
+          title:
+            reviews.length === 1
+              ? props.t('activity.reviewSingle')
+              : props.t('activity.reviewLimit', { count: reviews.length }),
+          icon: h(StateDot, { state: dotState('failed') }),
+          open,
+          expandable: true,
+          expandOnRowClick: true,
+          onToggle: toggle,
+        },
+        open
+          ? h(
+              'div',
+              { className: css.body },
+              ...reviews.map((review, index) =>
+                h(ReviewAttempt, {
+                  key: review.activityId,
+                  row: review,
+                  index,
+                  t: props.t,
+                  jsonStringWrapping: props.jsonStringWrapping,
+                }),
+              ),
+            )
+          : null,
+      ),
+      h(
+        'div',
+        { className: css.reviewHint, role: 'status' },
+        retryAt ? props.t('activity.reviewRetry', { time: retryAt }) : props.t('activity.reviewCheck'),
+      ),
+    )
+  }
   if (full.kind === 'review-decline' || full.kind === 'review-decision')
     return reviewActivityElement(full, props.t, open, toggle)
   if (full.kind === 'plan') {
@@ -757,7 +912,7 @@ export function ActivityRow(props: {
     return h(
       'div',
       null,
-      props.renderTool?.(full),
+      props.renderTool?.(full, useObservedDisclosure),
       openChild === undefined
         ? null
         : h(
@@ -786,7 +941,10 @@ export function AcpActivityNode(
   const source = location.kind === 'step' ? location.step.data.source('acp-activity') : UNSETTLED_SOURCE
   const settled = useSyncExternalStore(source.subscribe, source.getSnapshot)
   if (props.node.data.settled !== true && settled !== undefined) return null
-  return h(AcpActivityContent, { ...props, renderTool: (row) => renderNativeActivityTool(props, row, props.t) })
+  return h(AcpActivityContent, {
+    ...props,
+    renderTool: (row, useDisclosure) => renderNativeActivityTool({ ...props, useDisclosure }, row, props.t),
+  })
 }
 
 /** Additive ACP activity renderer. Agent-provided presentation is never translated. */
@@ -1006,7 +1164,7 @@ export function nativeActivityToolBlock(
       ...(terminal?.exitCode === undefined && terminal?.signal === undefined ? {} : { description: presentation }),
     }
   } else if (diffs.length > 0) {
-    name = diffs.every((diff) => diff.oldText === null) ? 'write' : 'edit'
+    name = row.display?.hostFileTool ?? (diffs.every((diff) => diff.oldText === null) ? 'write' : 'edit')
     const first = diffs[0]!
     input = {
       ...(record(input) ? input : {}),
@@ -1016,6 +1174,16 @@ export function nativeActivityToolBlock(
         : { old_string: first.oldText ?? '', new_string: first.newText }),
     }
     meta = { diffs }
+  } else if (
+    row.status === 'completed' &&
+    name === 'write' &&
+    record(input) &&
+    typeof input.file_path === 'string' &&
+    typeof input.content === 'string'
+  ) {
+    // DSH renders a settled write without hunks as a whole-file creation.
+    // Keep its arguments and result in the generic view when the prior file is unknown.
+    name = 'ACP · write'
   } else if (
     detail.toolKind === 'read' &&
     typeof file === 'string' &&
@@ -1072,20 +1240,43 @@ export function nativeActivityToolBlock(
   const hostProcessFailed =
     hostOutcome !== undefined &&
     (hostOutcome.signal !== null || (hostOutcome.exitCode !== null && hostOutcome.exitCode !== 0))
-  let output =
+  const display =
     translateOutput === undefined
-      ? contentText(detail.rawOutput ?? detail.content)
+      ? undefined
       : activityToolOutput(
           shell ? (terminal?.output ?? detail.rawOutput) : detail.rawOutput,
           toolDisplayContent(detail, row.status === 'failed' || row.status === 'cancelled'),
           translateOutput,
           shell ? terminal : undefined,
-        ).text
-  if ((name === 'bash' || name === 'pwsh') && terminal !== undefined) {
+        )
+  let output = display?.text ?? contentText(detail.rawOutput ?? detail.content)
+  if (shell && terminal !== undefined) {
     if (translateOutput === undefined) output = terminal.output ?? output
     if (terminal.signal !== undefined) output += `\n[killed by signal: ${terminal.signal}]`
-    else if (terminal.exitCode !== undefined) output += `\n[exit code: ${terminal.exitCode}]`
+    else if (terminal.exitCode != null) {
+      if (
+        terminal.exitCode !== 0 &&
+        output &&
+        (row.status === 'failed' || (hostProcessFailed && row.status !== 'cancelled'))
+      ) {
+        output = failedCommandSummary(output, terminal.exitCode, translateOutput) + '\n' + output
+      } else output += `\n[exit code: ${terminal.exitCode}]`
+    }
   }
+  // DSH infers exit 0 from a described shell result when a later note
+  // obscures its final status line. Its Bash row cannot expand split results.
+  // Keep the complete input and output in the generic tool view instead.
+  if (
+    shell &&
+    terminal?.signal === undefined &&
+    terminal?.exitCode === undefined &&
+    record(input) &&
+    input.description !== undefined &&
+    input.run_in_background !== true &&
+    display &&
+    display.items.length > 1
+  )
+    name = `ACP · ${name}`
   return {
     kind: 'tool-result',
     callId,
@@ -1145,24 +1336,22 @@ function NativeActivityTool({
   const supplement = useMemo(() => {
     // Only a successful adapter-projected root diff suppresses generic output.
     // Read has no invented lines metadata; Bash renders the mapped output text.
-    // Match the normalized arguments consumed by the pinned native Diff card.
+    // RC.4 still renders applied hunks when the intended arguments are invalid.
     if (
       !('kind' in block) ||
       block.isError ||
       (block.name !== 'write' && block.name !== 'edit') ||
       !record(block.meta) ||
       !Array.isArray(block.meta.diffs) ||
-      block.meta.diffs.length === 0 ||
-      (block.args.text('file_path') ?? '').trim() === '' ||
-      (block.name === 'edit' && block.args.has('replace_all') && typeof block.args.value('replace_all') !== 'boolean')
+      block.meta.diffs.length === 0
     )
-      return ''
-    if (!record(detail)) return ''
+      return []
+    if (!record(detail)) return []
     const output = activityToolOutput(detail.rawOutput, detail.content, t)
     const hasDisplayCaption = textContent(detail.content).some((text) => text.trim() !== '')
     return output.hasUnrepresentedSupplement || hasDisplayCaption
-      ? joinActivityToolOutput(output.items.filter((item) => item.kind !== 'diff'))
-      : ''
+      ? output.items.filter((item) => item.kind !== 'diff' && item.text !== '')
+      : []
   }, [block, detail, t])
   const deferredWait = useMemo(() => {
     return (
@@ -1209,6 +1398,35 @@ function NativeActivityTool({
 /** One disclosure invocation owns both the native row and its extra content.
  * Calling the bound hook twice creates independent states. This is confined to
  * an ACP root with no subcalls; ordinary native trees retain their own hooks. */
+// DSH owns the diff. Keep captions and references in the same disclosure,
+// without turning an Agent-supplied path into a delivered file or an action.
+function toolSupplement(items: readonly ActivityToolOutputItem[]) {
+  return h(
+    'div',
+    { className: css.toolSupplement, 'data-acp-tool-supplement': true },
+    ...items.map(({ kind, text, reference }, index) => {
+      if (!reference) return h('div', { key: index, className: css.caption }, text)
+      const { name, mime, uri, hint } = reference
+      const icon =
+        kind === 'image'
+          ? h(FileTypeIcon, { kind: 'image', size: 16 })
+          : h(FileTypeIcon, { path: name ?? '', size: 16 })
+      return h(
+        'div',
+        { key: index, className: css.reference, 'data-acp-reference': kind },
+        h('span', { className: css.referenceIcon, 'aria-hidden': true }, icon),
+        h(
+          'div',
+          null,
+          name && h('bdi', { className: css.referenceTitle }, name),
+          h('div', null, hint, mime && ' · ', mime && h('bdi', null, mime)),
+          uri && h('bdi', { className: css.referenceUri }, uri),
+        ),
+      )
+    }),
+  )
+}
+
 function NativeToolWithSupplement({
   owner,
   props,
@@ -1217,7 +1435,7 @@ function NativeToolWithSupplement({
 }: {
   owner: Omit<ChatNodeViewProps, 't'> & PropsRenderFactories
   props: NativeToolOwner
-  supplement: string
+  supplement: readonly ActivityToolOutputItem[]
   control?: { title: string; status: string; explanation: string } | undefined
 }): ReactNode {
   const disclosure = owner.useDisclosure()
@@ -1225,7 +1443,7 @@ function NativeToolWithSupplement({
   return h(
     'div',
     {
-      className: `${css.nativeToolOwner}${supplement === '' ? '' : ` ${css.hasSupplement}`}`,
+      className: `${css.nativeToolOwner}${supplement.length === 0 ? '' : ` ${css.hasSupplement}`}`,
       'data-acp-tool-supplement-owner': true,
     },
     control === undefined
@@ -1256,8 +1474,6 @@ function NativeToolWithSupplement({
             h('p', { className: css.externalText }, control.explanation),
           ),
         ),
-    disclosure.expanded && supplement !== ''
-      ? h('pre', { className: `${css.raw} ${css.toolSupplement}`, 'data-acp-tool-supplement': true }, supplement)
-      : null,
+    disclosure.expanded && supplement.length > 0 ? toolSupplement(supplement) : null,
   )
 }

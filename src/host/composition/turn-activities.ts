@@ -1,4 +1,5 @@
 import { identifiedPlanActivity } from './identified-plans.ts'
+import { codexGuardianDenial } from '../../agents/codex.ts'
 import { codeBuddyBashFailed, isCodeBuddyConnection } from '../../agents/codebuddy.ts'
 import {
   EXTERNAL_DELEGATION_PENDING_LIMIT,
@@ -10,7 +11,9 @@ import { ACP_ACTIVITY_RAW_MAX, type AcpSidecar } from '../../persistence/sidecar
 import type { AcpSessionNotification } from '../../protocol/v1/types.ts'
 import type { AcpPromptOptions } from '../../runtime/session/session-runtime.ts'
 import { hostProgramCalls } from '../tools/program-call-receipts.ts'
+import { hostFileDiff, type HostFileDiff } from '../tools/file-diff-receipts.ts'
 import type { AcpProgramCalls } from '../../contract/program-calls.ts'
+import { activityHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
 import { acpModelConfigOption } from '../../contract/model-selection.ts'
 import type { ManagedModelTurnObservation } from './managed-model-feedback.ts'
 import type { HostTerminalOutcomes } from './terminal-outcomes.ts'
@@ -29,6 +32,7 @@ import type { ReplySegments } from './reply-segments.ts'
 import type * as acp from '@agentclientprotocol/sdk'
 
 type Observation = { anchor: string; seq: number }
+export type ApprovalFailure = { kind: 'denied' } | { kind: 'usageLimit'; retryAt: string | undefined }
 
 interface TurnActivityHost {
   sessionId: string
@@ -184,18 +188,35 @@ export function turnActivities(host: TurnActivityHost) {
     }
   }
   const toolStartObservations = new Map<string, { anchor: string; seq: number }>()
+  const limitGroups = new Map<string, number>()
+  const reviewDenial = (anchor: string, call: AcpToolCallSnapshot | undefined) => {
+    const threadId = runtime.acpSessionId
+    if (
+      !call ||
+      !threadId ||
+      profileKind !== 'codex' ||
+      runtime.agentInfo?.name !== '@agentclientprotocol/codex-acp' ||
+      toolStartObservations.get(call.callId)?.anchor !== anchor
+    )
+      return
+    return codexGuardianDenial(threadId, call)
+  }
   const toolContentBoundaries = new Map<string, boolean>()
   const onUpdate = (notification: AcpSessionNotification): void => {
     const update = notification.update
+    if (runtime.acpSessionId !== undefined && notification.sessionId !== runtime.acpSessionId) {
+      // Child output belongs to a previously announced native child. Its
+      // session-scoped tool ids, usage and settings never update the parent.
+      if (profileKind === 'claude' && update.sessionUpdate === 'agent_message_chunk')
+        delegationNormalizer.acceptNotification(notification, Date.now())
+      return
+    }
     if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'config_option_update')
       managedTurn?.observe(notification, acpModelConfigOption(runtime.configOptions)?.currentValue)
     const observedAt = Date.now()
     const delegation = delegationNormalizer.acceptNotification(notification, observedAt)
     if (delegation !== undefined) externalDelegations.push(delegation)
     const completedFact = delegation === undefined ? undefined : factFromObservation(delegation, observedAt)
-    // Native child notifications are evidence for the projected child,
-    // never assistant/tool output of the root DSH turn.
-    if (runtime.acpSessionId !== undefined && notification.sessionId !== runtime.acpSessionId) return
     if (update.sessionUpdate === 'plan_update' || update.sessionUpdate === 'plan_removed') {
       scheduleContent(() => {
         const { anchor, offset } = host.owner()
@@ -242,6 +263,7 @@ export function turnActivities(host: TurnActivityHost) {
     let toolCall: AcpToolCallSnapshot | undefined
     if (isToolUpdate) {
       const program = (update as typeof update & { [hostProgramCalls]?: AcpProgramCalls | null })[hostProgramCalls]
+      const file = (update as typeof update & { [hostFileDiff]?: HostFileDiff | null })[hostFileDiff]
       const patch: AcpToolCallPatch = {
         callId: toolId,
         ...(update.title === undefined ? {} : { title: update.title }),
@@ -258,6 +280,7 @@ export function turnActivities(host: TurnActivityHost) {
         ...(update.rawInput === undefined ? {} : { rawInput: update.rawInput }),
         ...(update.rawOutput === undefined ? {} : { rawOutput: update.rawOutput }),
         ...(program !== undefined || update.rawOutput !== undefined ? { hostProgramCalls: program ?? null } : {}),
+        ...(file !== undefined || update.rawOutput !== undefined ? { hostFileDiff: file ?? null } : {}),
         ...(update.locations === undefined ? {} : { locations: update.locations }),
         ...(update.content === undefined ? {} : { content: update.content }),
       }
@@ -339,8 +362,21 @@ export function turnActivities(host: TurnActivityHost) {
     scheduleContent(() => {
       const plan = normalized.find((activity) => activity.kind === 'plan')?.display?.plan
       if (plan !== undefined) session?.publishPlan?.(plan)
-      for (const activity of normalized) {
-        if (activity.kind === 'tool' && toolCall !== undefined) toolActivityBases.set(toolId, activity)
+      for (let activity of normalized) {
+        if (activity.kind === 'tool' && toolCall !== undefined) {
+          // Use only the authenticated peer's paired review records. A live hint
+          // cannot settle a turn, send a second prompt or grant any permission.
+          const failure = activity.status === 'failed' && reviewDenial(responseObservation.anchor, toolCall)
+          if (failure && failure.limit) {
+            const group = limitGroups.get(failure.turnId) ?? limitGroups.size + 1
+            limitGroups.set(failure.turnId, group)
+            activity = {
+              ...activity,
+              display: { ...activity.display, codexReviewLimit: { group, retryAt: failure.retryAt } },
+            }
+          }
+          toolActivityBases.set(toolId, activity)
+        }
         const parentOwner = isToolUpdate ? activityOwners.get(`tool:${toolId}`) : undefined
         if (!activityOwners.has(activity.activityId) && parentOwner !== undefined)
           activityOwners.set(activity.activityId, parentOwner)
@@ -400,15 +436,57 @@ export function turnActivities(host: TurnActivityHost) {
       })
     })
   }
+  function failedTools() {
+    return [...currentActivities.values()].filter((activity) => {
+      if (activity.kind !== 'tool' || activity.status !== 'failed') return false
+      const anchor = activityOwners.get(activity.activityId)?.anchor
+      if (anchor === undefined || activity.rawDetail === undefined) return true
+      try {
+        // A Host-proven deferred wait is a control reply, not a tool failure.
+        return (
+          activityHostToolControlOutcome(JSON.parse(activity.rawDetail), {
+            ownerDshSessionId: sessionId,
+            promptAnchorMessageId: anchor,
+            activityId: `${anchor}:${activity.activityId}`,
+            status: activity.status,
+          }) === undefined
+        )
+      } catch {
+        return true
+      }
+    })
+  }
   return {
     onUpdate,
     reviewReply,
+    failedTools,
+    approvalFailure(anchor: string, failures?: readonly NormalizedActivity[]): ApprovalFailure | undefined {
+      // The activity map already coalesces duplicate patches by call ID.
+      const deniedTurns = new Map<string, { count: number; limit: boolean; retryAt: string | undefined }>()
+      for (const { activityId } of failures ?? failedTools()) {
+        if (!activityId.startsWith('tool:') || activityOwners.get(activityId)?.anchor !== anchor) continue
+        const id = activityId.slice('tool:'.length)
+        const denial = reviewDenial(anchor, toolCallReducer.get(id))
+        if (!denial) continue
+        const previous = deniedTurns.get(denial.turnId)
+        deniedTurns.set(denial.turnId, {
+          count: (previous?.count ?? 0) + 1,
+          limit: denial.limit && (previous?.limit ?? true),
+          retryAt: !previous || previous.retryAt === denial.retryAt ? denial.retryAt : undefined,
+        })
+      }
+      // Only attribute a cause when independent reviews in one turn agree.
+      for (const turn of deniedTurns.values()) {
+        if (turn.count < 2) continue
+        if (deniedTurns.size === 1 && turn.limit) return { kind: 'usageLimit', retryAt: turn.retryAt }
+        return { kind: 'denied' }
+      }
+    },
     scheduleActivity,
     stopWatchingTerminalOutcomes,
     finishExternalDelegations,
     settleRunningActivities,
     externalDelegations,
-    current: () => currentActivities.values(),
     hasVisiblePlan: (anchor: string) => [...visiblePlanAnchors.values()].includes(anchor),
     ownerOf: (id: string) => activityOwners.get(id)?.anchor,
     toolStart: (id: string) => toolStartObservations.get(id),

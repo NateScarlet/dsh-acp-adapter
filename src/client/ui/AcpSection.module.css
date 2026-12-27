@@ -65,6 +65,9 @@
   overflow-wrap: anywhere;
 }
 .reviewModelValue {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -93,19 +96,34 @@
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);
 }
+.modelSettingsLink {
+  align-self: flex-start;
+  justify-self: start;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.modelSettingsLink,
 .guideLink {
   color: var(--dsw-alias-link);
   text-decoration: underline;
 }
 .addActions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: 8px;
   min-width: 0;
 }
 .addMenu {
-  flex: 1 1 0;
+  width: 100%;
   min-width: min(180px, 100%);
+  box-sizing: border-box;
 }
 /* The native search rule sets a 216px minimum after its anchor-width rule.
    Size the actual portaled card, keeping DSH placement and viewport margins. */
@@ -119,30 +137,34 @@
 }
 .catalogEntry {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
 }
 .catalogName {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .catalogVersion {
-  flex: none;
+  max-width: 43%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
 }
 .addButton {
   box-sizing: border-box;
   display: inline-flex;
-  flex: 1 1 0;
+  width: 100%;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: min(180px, 100%);
+  min-width: 0;
   height: 40px;
   padding: 0 12px;
   border: 1px dashed var(--dsw-alias-border-l3);
@@ -199,9 +221,6 @@
   opacity: 0.5;
   cursor: default;
 }
-.reviewModelMenu[data-match-anchor-width] {
-  max-width: min(anchor-size(width), calc(100vw - 24px));
-}
 .chevron {
   display: inline-flex;
   transition: transform var(--ds-transition-duration-fast) var(--ds-ease-in-out);
@@ -223,7 +242,7 @@
 }
 .rowCard {
   min-width: 0;
-  padding-block: 10px;
+  padding-block: 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -305,14 +324,28 @@
   }
 }
 .rowIdentity {
-  margin-inline-end: auto;
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: minmax(0, clamp(186px, 27cqi, 270px)) minmax(0, 1fr);
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 12px;
+  flex: 1 1 320px;
   min-width: 0;
 }
+.connectionStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+.connectionStatus > span {
+  flex: none;
+}
 .rowName {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
   overflow-wrap: anywhere;
   font-size: 14px;
@@ -356,7 +389,7 @@
 }
 .editorHeader {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
 .editorTitle {
@@ -364,10 +397,35 @@
   line-height: 22px;
   font-weight: 500;
 }
+.effortRule {
+  display: grid;
+  gap: 8px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  min-width: 0;
+}
+.effortRule > button {
+  justify-self: end;
+}
+.effortActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.effortActions > .advancedToggle {
+  align-self: center;
+  color: var(--dsw-alias-link);
+}
 .field {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.field,
+.error[tabindex] {
+  scroll-margin-block: 16px;
 }
 .preferenceDetails {
   font-size: 13px;
@@ -399,7 +457,9 @@
   flex-wrap: wrap;
   row-gap: 4px;
 }
-.preferenceRow > select {
+.preferenceRow > select,
+.field > select {
+  min-width: 0;
   max-width: 100%;
   min-height: 30px;
   box-sizing: border-box;
@@ -453,7 +513,8 @@
 .input:has(input:disabled) {
   opacity: 0.6;
 }
-.input.inputInvalid {
+.input.inputInvalid,
+.field > select.inputInvalid {
   border-color: var(--dsw-alias-state-error-primary);
 }
 .textarea {
@@ -489,7 +550,8 @@
   }
   .input input,
   .textarea,
-  .preferenceRow > select {
+  .preferenceRow > select,
+  .field > select {
     font-size: 16px;
   }
 }
@@ -546,6 +608,7 @@
 }
 .settingGroup > summary:focus-visible,
 .preferenceDetails summary:focus-visible,
+.modelSettingsLink:focus-visible,
 .guideLink:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
@@ -593,13 +656,19 @@
 .rowCard + .rowCard {
   border-block-start: 0.5px solid var(--dsw-alias-border-l2);
 }
-@container acp-panel (max-width:460px) {
+@container acp-panel (max-width: 670px) {
   .rowIdentity {
+    grid-template-columns: minmax(0, 1fr) auto;
     flex-basis: 100%;
+  }
+  .connectionStatus {
+    font-size: 12px;
   }
   .rowActions {
     margin-inline-start: auto;
   }
+}
+@container acp-panel (max-width: 460px) {
   .settingGroup > summary {
     font-size: 13px;
   }

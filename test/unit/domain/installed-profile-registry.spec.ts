@@ -367,6 +367,26 @@ describe('runtime 身份与配置兼容', () => {
     }
   })
 
+  it('keeps optional reasoning defaults in Loader settings without changing probe identity', () => {
+    const preferences = { defaultReasoningEffort: 'medium', modelDefaultReasoningEfforts: { 'org/model': 'low' } }
+    const saved = Config({ agents: { foo: { ...fooAgent, ...preferences } } }).agents.get().foo!
+    expect(saved).toEqual({ ...fooAgent, ...preferences })
+    expect(acpProbeConfigKey(saved)).toBe(acpProbeConfigKey(fooAgent))
+    expect(Config({ agents: { foo: fooAgent } }).agents.get().foo).toEqual(fooAgent)
+    const invalid = [null, 42, '', ' ', 'x'.repeat(513), 'two\nlines']
+    for (const defaultReasoningEffort of invalid)
+      expect(() => Config({ agents: { foo: { ...fooAgent, defaultReasoningEffort } } })).toThrow(TypeError)
+    for (const modelDefaultReasoningEfforts of [
+      [],
+      null,
+      { '': 'low' },
+      { ['__proto__']: 'low' },
+      Object.create({ inherited: 'low' }),
+      ...invalid.map((value) => ({ model: value })),
+    ])
+      expect(() => Config({ agents: { foo: { ...fooAgent, modelDefaultReasoningEfforts } } })).toThrow(TypeError)
+  })
+
   it('runtime 参与 probe 缓存键（runtime 绑定变化必须重探）', () => {
     const profile = { ...devinAgent, runtime: 'devin' as const }
     const key = acpProbeConfigKey(profile)
@@ -768,6 +788,21 @@ describe('installInstalledProfileRegistry：注册/替换调用序列', () => {
     expect(llm.calls).toEqual(['registerAdapter:acp-devin', 'adapter.replace:acp-devin'])
   })
 
+  it('refreshes only the affected model catalog after changing reasoning defaults', async () => {
+    const { ctx, llm, settings } = fakeHarness()
+    settings.seed({ agents: { foo: fooAgent, devin: devinAgent } })
+    await installInstalledProfileRegistry(ctx, settings.config)
+    llm.calls.length = 0
+    const set = (preferences: Partial<AcpAgentConfig>) =>
+      settings.mutate([{ op: 'set', path: ['agents', 'foo'], value: { ...fooAgent, ...preferences } }])
+    await set({ defaultReasoningEffort: 'low' })
+    await set({ modelDefaultReasoningEfforts: { a: 'high', b: 'low' } })
+    await set({ modelDefaultReasoningEfforts: { b: 'low', a: 'high' }, loginHint: 'login' })
+    await set({})
+    expect(llm.calls).toEqual(Array(3).fill('adapter.replace:acp-foo'))
+    expect(llm.adapters).toHaveLength(2)
+  })
+
   it('launch identity 变化刷新注册，loginHint 单独变化不刷新', async () => {
     const { ctx, llm, settings } = fakeHarness()
     await installInstalledProfileRegistry(ctx, settings.config)
@@ -930,6 +965,29 @@ it('validates and preserves delegation and exact-workspace options on the instal
   for (const patch of [{ nativeFileWorkspaces: ['.'] }, { nativeFileTools: ['delete'] }, { delegatedMode: 1 }])
     expect(() => Config({ agents: { oc: { ...profile, ...patch } } })).toThrow()
   expect(() => Config({ ...raw, delegationInteraction: 'allow' })).toThrow()
+})
+
+it('accepts quota refresh only for explicit custom Codex and Devin profiles with eligible login sources', () => {
+  const base = { name: 'Work', command: 'team-agent', runtime: 'codex', args: [], env: {} }
+  const settings = (patch: object) => Config({ agents: { codex: { ...base, ...patch } } }).agents.get().codex!
+  expect(settings({}).autoRefreshAccount).toBeUndefined()
+  expect(settings({ autoRefreshAccount: false }).autoRefreshAccount).toBeUndefined()
+  expect(() => settings({ autoRefreshAccount: 'true' })).toThrow('autoRefreshAccount')
+  const enabled = (patch: object) => settings({ autoRefreshAccount: true, ...patch })
+  expect(enabled({}).autoRefreshAccount).toBe(true)
+  expect(enabled({ runtime: 'devin', args: ['acp'] }).autoRefreshAccount).toBe(true)
+  expect(acpProbeConfigKey(enabled({}))).toBe(acpProbeConfigKey(settings({})))
+  for (const patch of [
+    { runtime: undefined },
+    { runtime: 'claude' },
+    { command: 'codex-acp' },
+    { command: 'node' },
+    { args: ['--other'] },
+    { env: { CODEX_HOME: './relative' } },
+    { env: { WRAPPER_ACCOUNT: 'other' } },
+    { runtime: 'devin', args: ['acp'], env: { HOME: '/tmp/other' } },
+  ])
+    expect(enabled(patch).autoRefreshAccount).toBeUndefined()
 })
 
 it('stores exact project tool grants only for direct OpenCode profiles', () => {

@@ -4,6 +4,228 @@
 
 This log also covers release candidates. Check [GitHub Releases](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/releases) for published installation commands, dates and package checksums.
 
+## 0.4.0-rc.1.2
+
+### 中文
+
+- 继续适配 DSH 0.4.0-rc.1。窄窗口也能看清长期授权按钮上的完整说明，展开请求详情时左右留白一致。
+- 在另一窗口处理审批后，批量确认窗口会在按钮旁说明不能继续的原因。取消后，焦点回到剩余请求或原会话输入框，后到的请求不会打断草稿编辑。
+- 在另一窗口更新交接草稿后，旧的放弃确认会自动关闭。历史会话中，切回原模型的按钮能完整显示长名称。
+- 断线排障会根据当前会话说明如何继续。保存 Agent 设置失败时，页面会定位到出错字段或 OpenCode 启动器与项目权限的冲突说明。
+
+### English
+
+- Continue to support DSH 0.4.0-rc.1. Narrow windows now show the full scope of ongoing permissions and keep even margins around expanded request details.
+- When another window handles a request, the batch dialog explains why confirmation is unavailable next to the buttons. Cancelling returns focus to a remaining request or the original composer. Later requests leave the draft in focus.
+- Editing a handoff draft elsewhere closes the outdated discard prompt. The button for switching back to the original model in an older session now fits long model names.
+- Diagnostics explain how to continue after a disconnect. If Agent settings fail validation, the form brings the invalid field or the conflict between the OpenCode launcher and project permissions into view.
+
+## 0.4.0-rc.1.1
+
+### 中文
+
+- 适配 DSH 0.4.0-rc.1。首次从 0.3 升级前请备份工作区、配置和会话。
+- 会话设置排队期间撤销权限、取消请求或重新打开会话时，阻止失效的请求修改设置。取消尚未执行的模型切换会保留上次确认的选择。
+- 窄窗口下同时显示模式与速度，保留高风险模式的警告图标。额度面板支持键盘切换，刷新失败后避免立即重复查询。
+- 修正 Claude Agent 的模型专属周额度和 Antigravity 的五小时额度显示。
+- 在排障面板中组合多个关键词查找记录。切换分类时保留搜索词，时间显示跟随 DSH 语言。
+
+### English
+
+- Target DSH 0.4.0-rc.1. Back up workspaces, settings and sessions before upgrading from 0.3.
+- Discard queued settings changes if permission is revoked, the request is cancelled or the session is replaced. Cancelling a queued model switch preserves the last confirmed selection.
+- Show mode and speed together in narrow panes and keep the warning icon for high-risk modes. Navigate the quota panel by keyboard and avoid immediate duplicate lookups after a refresh fails.
+- Show the applicable weekly limit for Claude Agent models and recognize Antigravity’s five-hour window.
+- Combine keywords in diagnostics, keep the search when switching filters and display timestamps in the DSH language.
+
+## 0.4.0-alpha.3.1
+
+### 中文
+
+- 适配 DSH 0.4.0-alpha.3。会话交接、任务和重新发送沿用宿主新的消息来源声明方式。
+- 恢复会话后，修改已有文件前先重读。多个 Agent 编辑同一文件时，插件会拦截过期写入，编辑工具的内部预读不会解除冲突。大文件可按顺序分段读取。
+- 意外退出后，若上次操作的结果未知，打开会话即可核对并重新连接。重连不会重复提交上次请求。
+- 审批卡区分单次与持续授权，目标变化时取消旧请求。Codex 审查会复核账号与工作区，审查额度不足时单独提示。
+- 移除 Agent 后保留会话和文字草稿。编辑环境变量时只显示变量名。Devin 的大型模型列表可先选择，再加载所选模型的设置。
+- 窄窗口和分屏时，Agent 图标会随 DSH 模型选择器的折叠状态移动。
+
+### English
+
+- Target DSH 0.4.0-alpha.3 and use its updated message source declarations for handoffs, tasks and resends.
+- Restored sessions must reread existing files before editing them. When Agents share a file, an editor’s internal preview cannot clear a stale write. Large files can be read in consecutive pages.
+- Reopen an interrupted session to check whether the last operation took effect. Reconnecting does not resend the request.
+- Approval cards distinguish one-time and persistent access. A changed target cancels the old request. Codex reviews recheck account and workspace identity and report reviewer quota limits separately.
+- Removing an Agent preserves the conversation and its text draft. Environment settings show saved variable names only. Large Devin catalogs let you select a model while its settings load.
+- In narrow windows and split panes, the Agent icon follows the native model selector’s compact state.
+
+## 0.4.0-alpha.2.1
+
+### 中文
+
+- 适配 DSH `0.4.0-alpha.2`。修复默认开启团队时从回复分叉失败的问题。首轮委派需要继承历史时，提前提示可用的替代方式。
+- 仅在收到宿主永久删除确认后清理相应的本机 ACP 记录。归档保留历史，删除后重试不再重新创建交接目标。
+- 交接草稿不保存原对话读取授权。发送前提示单独的 DSH 搜索权限，读取时复核执行主机、目录、接收方和历史范围。
+- 切换 Agent 时为加载中的菜单预留位置，减少额度条在鼠标下移动的情况。工具活动尚未出现时不再多留一行间距。
+- 键盘展开长差异时按需载入完整内容。审查模型缺失时，可从插件详情进入 DSH 模型设置。
+- 扩展诊断信息的凭据识别范围，保护分多次输出或被截断的私钥内容。
+
+### English
+
+- Target DSH `0.4.0-alpha.2`. Reply forks work with Team enabled by default. Delegation explains alternatives early when the first turn already carries history.
+- Clear local ACP records after DSH confirms permanent deletion. Archiving preserves history. Retrying a handoff cannot recreate a deleted destination.
+- Drafts no longer retain consent to share chat history. Handoffs explain separate DSH search permissions. Each read checks the execution host, directory, recipient and history boundary.
+- Reserve space for the Agent menu while it loads so the quota indicator is less likely to move out from under the pointer. Empty tool rows no longer add space in chat.
+- Opening a long diff with the keyboard loads the full content on demand. Plugin details can open DSH model settings when a review model is missing.
+- Diagnostics mask more credential formats, including private key material split across output frames or truncated in a log.
+
+## 0.4.0-alpha.1.2
+
+### 中文
+
+- Antigravity 延迟加载的 DSH 工具会显示实际操作。两个文件路径冲突时保留原值供人工确认。未生效的允许规则不再显示为已批准。感谢 @zhuli720 的贡献（#189）。
+- Codex 选择题可以直接选择或自填。想同时发送选项和理由时，点「选择并补充说明」。修复推荐选项重名及备注错配问题。感谢 @ligengxs 的贡献（#187）。
+- Codex 自动审批明确报告额度用完时，立即显示提示，重复失败可展开逐次查看。主请求的错误和重试时间单独显示。补充 OpenCode 额度以及 Claude 输出长度和组织权限提示。
+
+### English
+
+- Antigravity approvals show the underlying DSH operation for deferred calls. Conflicting file paths remain visible for manual review. A withheld grant no longer reads as an approval. Thanks to @zhuli720 (#189).
+- Answer a Codex question by choosing an option or typing a custom response. Use **Choose and add a note** to send both a selection and its explanation. Fixed ambiguous recommended labels and mismatched notes. Thanks to @ligengxs (#187).
+- Codex auto-review limits appear during the turn. Expand repeated failures individually. The final request retains its own cause and retry time. Improved OpenCode quota errors and Claude output and organization restrictions.
+
+## 0.4.0-alpha.1.1
+
+### 中文
+
+- 对应 DSH `0.4.0-alpha.1`。支持多目录工作区，交接和历史共享会重新核对会话归属、目录与执行主机权限。
+- 切换 Agent 时可先看清空白会话与交接的区别。交接默认只分享确认过的文档和补充要求，历史查阅需主动勾选。新增保存进度、双窗口冲突提示和放弃确认。
+- 命令和模型搜索沿用 DSH 匹配规则。修复过期技能内容重复投递、Claude 委派重复显示和部分未知结束状态误报成功的问题。停止后不再接受新的终端和写入请求。
+- 适配即时消息的话题会话。断线后可从原话题继续，其他话题的消息不会触发恢复。
+- 交接任务开始前会再次核对两端的执行主机权限。查看或修改嵌套团队成员的模型和模式时，会重新检查整条成员路径的权限。
+- 适配双栏插件管理与模型目录。DSH 辅助任务选到 ACP 时会提示改用独立的原生模型，避免混入当前对话。
+
+### English
+
+- Targets DSH `0.4.0-alpha.1`. Handoff and shared history recheck membership, directories and execution permissions in multi-directory workspaces.
+- The switch dialog explains blank sessions and handoffs. Sharing history now requires an explicit choice. Drafts show save progress, warn about concurrent edits and confirm before discarding.
+- Command and reviewer searches use DSH matching. Fixed stale skill input, duplicate Claude delegation rows and unknown stop reasons appearing as success. Stopping a turn blocks new terminal and write requests.
+- Supports DSH thread chats. After a disconnect, a new message in the original IM thread can resume the session. Messages in other threads cannot trigger recovery.
+- Rechecks both execution hosts before a queued handoff starts. Access to nested team members is revalidated along the full path when viewing or changing models and modes.
+- Supports two-pane plugin management and the native model catalog. Auxiliary tasks routed to ACP explain how to choose a native model without reusing the active conversation.
+
+## 0.3.0-rc.5.2
+
+### 中文
+
+- 继续适配 DSH `0.3.0-rc.5`。可为 AI 审批选择 DSH 文本模型，或使用本机 Devin、OpenCode、Claude Agent、Codex 和 CodeBuddy 中符合隔离条件的模型。同一 Agent 也可在独立会话中审查。
+- Claude Agent 的部分文件读取和前台 Bash 命令可单独启用 AI 审批。旧配置保持关闭。明确要求人工确认的请求交给用户，AI 只能选择单次操作。
+- 账户查询使用配置的启动器，区分不同登录和启动配置。自定义启动器默认手动查询。符合条件的 Devin、Codex 可单独允许自动刷新。感谢 PR #179 的贡献。
+
+### English
+
+- Targets DSH `0.3.0-rc.5`. Choose a DSH text model or an eligible local Devin, OpenCode, Claude Agent, Codex or CodeBuddy model for AI approval. The working Agent can also review through a separate session.
+- Opt in to AI review for eligible Claude Agent file reads and foreground Bash commands. Existing settings keep this off. Explicit confirmation stays manual and automated answers apply only once.
+- Account queries follow configured launchers and keep logins and launch settings separate. Custom launchers default to manual queries. Eligible Devin and Codex profiles can opt into automatic refresh. Thanks to the contributor of PR #179.
+
+## 0.3.0-rc.5.1
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.5`。仍在使用 DSH `0.3.0-rc.4` 的用户请保留适配器 `0.3.0-rc.4.6`。
+- Agent 通过 MCP 调用 DSH 的 PowerShell 工具时可以省略命令说明。申请更高的沙箱权限仍需提供理由，并遵守原有审批策略。
+- Bash 或 PowerShell 命令超时转入后台后，即使 Agent 另附下一步提示，也能展开查看命令输出和提示，避免把仍在运行的命令显示为已成功退出。
+
+### English
+
+- Requires DSH `0.3.0-rc.5`. Keep adapter `0.3.0-rc.4.6` if you are still on DSH `0.3.0-rc.4`.
+- Agents can omit the command description when calling the DSH PowerShell tool over MCP. Requests for broader sandbox access still require a justification and follow the existing approval policy.
+- When a Bash or PowerShell command moves to the background after a timeout, you can expand the tool to see its output and any follow-up guidance without a misleading successful exit status.
+
+## 0.3.0-rc.4.6
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.4`。为自定义启动器明确选择运行时后，打开「套餐与额度」即可查询。如果插件只能根据旧配置推断运行时，会先请你确认启动器。感谢 ligengxs 贡献 [#174](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/174)。
+- 额度条优先显示已用完的适用时段。面板标明重置时区，支持手动刷新。Codex 返回足够信息时，会话直接说明用完的是 5 小时还是每周额度，以及何时重置。[#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- 六款已验证的 Agent 会根据可用信息区分额度不足、请求过快、登录失效等原因。仅知道操作未获自动批准时，提示查看失败步骤。错误提示会过滤凭据和本地路径。
+- 补丁请求扩大沙箱权限时，审批卡片会在信息可核实时列出权限、文件和理由。这类请求需要人工确认。[#175](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/175)
+
+### English
+
+- For DSH `0.3.0-rc.4`. Open the plan and quota panel to check a custom launcher with an explicitly selected runtime. If the runtime is inferred from a legacy profile, confirm the launcher first. Thanks to ligengxs for [#174](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/174).
+- The quota bar prioritizes exhausted limits that apply to the current model. The panel shows reset time zones and lets you refresh usage. When Codex supplies enough detail, the conversation identifies the five-hour or weekly limit and its reset time. [#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- Across all six verified Agents, error messages distinguish exhausted quotas, temporary rate limits and expired sessions when supported by the response. If only automatic approval denials are known, the message points to the failed steps. Credentials and local paths are filtered from error details.
+- When a patch requests broader sandbox access, the approval card lists the requested permissions, files and reason when those details can be verified. These requests require manual approval. [#175](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/175)
+
+## 0.3.0-rc.4.5
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.4`。改名的 Codex 启动器也能手动查询套餐与额度。请显式选择 Codex 运行时，留空参数，并确认启动器支持 `cli app-server`。感谢 ligengxs 贡献 [#162](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/162)。
+- 切回窗口或其他会话自动刷新时，当前面板中的手动查询结果不再意外消失。仅支持手动查询的配置会显示刷新入口和查询时间。关闭面板后不复用这些结果。
+- 显式选择 CodeBuddy 运行时并使用 `cbc --acp` 时，可查看适用地区的套餐链接。
+- 如果 Codex Guardian 在同一轮多次拒绝操作，随后本轮结束且没有正文或具体错误，界面会说明拒绝情况。[#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- Antigravity 的工具列表诊断新增预加载前的字节数和已发送的提示数量，便于排查按需加载。预加载上限仍为 32 KiB。[#166](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/166)
+
+### English
+
+- For DSH `0.3.0-rc.4`. Check plan and quota manually with a renamed Codex launcher. Select the Codex runtime explicitly, leave the argument list empty and use a launcher that forwards `cli app-server`. Thanks to ligengxs for [#162](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/pull/162).
+- Manual results stay visible in the open panel when you return to the window or another session refreshes. Profiles that require a manual check show a refresh button and a timestamp. Closing the panel clears those results.
+- Open the regional plan page when using `cbc --acp` with the CodeBuddy runtime selected explicitly.
+- If Codex Guardian denies multiple actions in the same turn and the turn ends without a reply or a specific error, the message now explains the denials. [#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- Antigravity tool diagnostics now report the catalog size before preload hints and the number of hints sent. The 32 KiB threshold stays in place. [#166](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/166)
+
+## 0.3.0-rc.4.4
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.4`。检查连接后，可以在 **管理 → 编辑 → 默认思考档位** 选择通用档位，或为模型单独设置。会话中的手动选择优先，保存偏好无需重新连接。[#164](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/164)
+- 审批 DSH 补丁时可先看文件操作和移动路径，再展开核对原文。身份冲突或补丁信息不完整时保留人工确认，外部策略仍可检查完整参数。[#167](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/167)
+- 识别 Antigravity 直连工具并提示预加载小型工具目录。授权撤销后，等待中的确认不能继续生效。[#166](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/166)
+- 区分额度用尽、限流、模型不可用和服务故障，保留可用的重试时间并过滤敏感信息。连接检查也会提示具体原因。[#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- 减少启动时对已删除会话的重复查询，关闭插件时可中断历史读取。审计记录损坏时，后续可读记录仍可分页查看。[#163](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/163)
+- 从内置备用目录移除已撤回的 Agoragentic 安装与启动项。[#161](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/161)
+
+### English
+
+- Requires DSH `0.3.0-rc.4`. After a connection check, choose a default for an Agent or individual models under **Manage → Edit → Default reasoning effort**. Explicit choices in a conversation take priority. Saving preferences preserves the connection. [#164](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/164)
+- Review files and move destinations before expanding the full DSH patch. Conflicting tool identities or incomplete patches require human review. External policies can still inspect the complete arguments. [#167](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/167)
+- Recognize Antigravity direct calls and request eager loading for small tool catalogs. Withdrawing access invalidates pending approvals. [#166](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/166)
+- Distinguish quota, rate limit, model availability and service errors. Preserve retry times when provided, filter sensitive details and show specific connection check failures. [#165](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/165)
+- Avoid redundant checks for deleted sessions at startup and cancel history reads on shutdown. A malformed audit record no longer hides later pages. [#163](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/163)
+- Remove the withdrawn Agoragentic installation and launch entries from the bundled fallback catalog. [#161](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/issues/161)
+
+## 0.3.0-rc.4.3
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.4`。更新 Devin、Codex、Gemini CLI、Qwen Code 等 14 个 Agent 条目的图标，统一中英文安装指南的浅色截图。
+- 新增[图标来源清单](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.3.0-rc.4.3/assets/agent-icons/sources.json)。更新 ACP 目录时检查图标变化，供维护者复核。插件仍使用随包安装的图标。
+
+### English
+
+- Requires DSH `0.3.0-rc.4`. Updated icons for 14 Agent entries, including Devin, Codex, Gemini CLI and Qwen Code. The Chinese and English guides now use light screenshots throughout.
+- Added an [icon source list](https://github.com/zaimokuza-yoshiteru/dsh-acp-adapter/blob/v0.3.0-rc.4.3/assets/agent-icons/sources.json). Registry updates flag icon changes for review. The plugin still loads all artwork locally.
+
+## 0.3.0-rc.4.2
+
+### 中文
+
+- 适用于 DSH `0.3.0-rc.4`。模型名前的图标标识提供该模型的 Agent，方便区分来自不同 Agent 的同名模型。图标随插件离线安装。无法确认配置身份时显示通用终端图标。
+- 调整输入框下方的模式、额度和模型控件。窄屏收起模型名时，Agent 图标移到左侧设置入口。打开菜单仍能查看完整选项。修复了部分权限配置缺少绕过审批警示图标的问题，审批权限不变。
+- 在 Agent 命令面板按 End 滚到底后再搜索，结果列表会从顶部显示，焦点保留在搜索框。
+- 更新插件图标和详情页。Agent 名称、连接状态和管理操作分列对齐，添加菜单与按钮同宽，版本号靠右显示。
+- 工作详情用 DSH 的差异视图展示经核对的编辑和写入结果。仅有工具参数时不再推测新建文件。混合输出分项显示，资源引用与可打开的交付文件分开呈现。
+- 中英文指南加入会话和 Agent 配置截图，说明如何在 DSH 插件详情页升级 RC、检查工具结果和预览交付的表格。
+
+### English
+
+- Requires DSH `0.3.0-rc.4`. Icons beside model names identify the Agent providing each model, so you can tell identical model names apart. Icons ship with the plugin. A terminal icon appears when the profile identity cannot be verified.
+- Aligned mode, quota and model controls in the composer. When DSH hides the model name in a narrow window, the Agent icon moves to the settings button on the left. Open the menu for all options. Restored the warning icon for permission settings that report approval bypass. Permissions are unchanged.
+- After you scroll to the end of the Agent command list and search, results start at the top and focus stays in the search field.
+- Updated the plugin icon and details page. Agent names, connection status and actions line up across rows. The Add Agent menu matches the button width and shows versions on the right.
+- Work details show confirmed edits and writes in the DSH diff viewer. Tool arguments alone no longer imply a new file. Mixed outputs list resource references separately from files delivered for preview.
+- Illustrated Chinese and English guides cover RC updates from plugin details, inspecting results and previewing delivered spreadsheets.
+
 ## 0.3.0-rc.4.1
 
 ### 中文

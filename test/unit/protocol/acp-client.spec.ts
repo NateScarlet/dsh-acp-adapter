@@ -17,7 +17,12 @@ import type { AcpConnectionOptions, AcpSessionNotification } from '../../../src/
 import type { AcpConnectionSpec } from '../../../src/runtime/process/types.ts'
 import type { SubprocessSeam } from '../../../src/runtime/process/subprocess.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
+import { createAcpFileSystemHandlers } from '../../../src/runtime/client-capabilities/filesystem.ts'
 import { createAcpTerminalHandlers } from '../../../src/runtime/client-capabilities/terminal.ts'
+
+// Keep the actual SDK transport and validators. A writable wrapper lets one
+// test simulate the loss of a private, optional client extension.
+vi.mock(import('@agentclientprotocol/sdk/unstable'), async (load) => ({ ...(await load()) }))
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
 const MOCK_AGENT_PATH = path.join(TEST_DIR, '..', '..', 'mock-agent', 'mock-agent.ts')
@@ -273,7 +278,39 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     const command = JSON.stringify(process.execPath)
     const normalScript = JSON.stringify("process.stdout.write('normal-out');process.stderr.write('normal-err')")
     const longScript = JSON.stringify('setInterval(() => {}, 1000)')
-    const script = `let b='';let sid='terminal-session';let normalId='';let killedId='';const send=(m)=>process.stdout.write(JSON.stringify(m)+'\\n');process.stdin.on('data',d=>{b+=d;let i;while((i=b.indexOf('\\n'))>=0){const l=b.slice(0,i);b=b.slice(i+1);if(!l.trim())continue;const m=JSON.parse(l);if(m.method==='initialize'){process.stderr.write(JSON.stringify(m.params.clientCapabilities)+'\\n');send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentInfo:{name:'terminal-agent',version:'1'},agentCapabilities:{}}})}else if(m.method==='session/new'){send({jsonrpc:'2.0',id:m.id,result:{sessionId:sid}});setTimeout(()=>send({jsonrpc:'2.0',id:10,method:'terminal/create',params:{sessionId:sid,command:${command},args:['-e',${normalScript}],outputByteLimit:128}}),5)}else if(m.id===10&&!m.error){normalId=m.result.terminalId;send({jsonrpc:'2.0',id:11,method:'terminal/output',params:{sessionId:'wrong-session',terminalId:normalId}})}else if(m.id===11){if(!m.error)throw new Error('terminal ownership request unexpectedly succeeded');process.stderr.write('terminal-ownership-rejected\\n');send({jsonrpc:'2.0',id:12,method:'terminal/output',params:{sessionId:sid,terminalId:normalId}})}else if(m.id===12){send({jsonrpc:'2.0',id:13,method:'terminal/wait_for_exit',params:{sessionId:sid,terminalId:normalId}})}else if(m.id===13){send({jsonrpc:'2.0',id:14,method:'terminal/release',params:{sessionId:sid,terminalId:normalId}})}else if(m.id===14){send({jsonrpc:'2.0',id:15,method:'terminal/create',params:{sessionId:sid,command:${command},args:['-e',${longScript}],outputByteLimit:128}})}else if(m.id===15&&!m.error){killedId=m.result.terminalId;send({jsonrpc:'2.0',id:16,method:'terminal/kill',params:{sessionId:sid,terminalId:killedId}})}else if(m.id===16){send({jsonrpc:'2.0',id:17,method:'terminal/wait_for_exit',params:{sessionId:sid,terminalId:killedId}})}else if(m.id===17){send({jsonrpc:'2.0',id:18,method:'terminal/output',params:{sessionId:sid,terminalId:killedId}})}else if(m.id===18){send({jsonrpc:'2.0',id:19,method:'terminal/release',params:{sessionId:sid,terminalId:killedId}})}else if(m.id===19){process.stderr.write('terminal-cycle-complete\\n')}}});setInterval(()=>{},1<<30);`
+    const script = String.raw`
+      const sessionId = 'terminal-session'
+      let normalId, killedId, promptId
+      const send = body => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\n')
+      const ask = (id, method, params) => send({ id, method: 'terminal/' + method, params: { sessionId, ...params } })
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params, error, result } = JSON.parse(line)
+        if (method === 'initialize') {
+          process.stderr.write(JSON.stringify(params.clientCapabilities) + '\n')
+          send({ id, result: { protocolVersion: 1, agentInfo: { name: 'terminal-agent', version: '1' } } })
+        } else if (method === 'session/new') send({ id, result: { sessionId } })
+        else if (method === 'session/prompt') {
+          promptId = id
+          ask(10, 'create', { command: ${command}, args: ['-e', ${normalScript}], outputByteLimit: 128 })
+        } else if (id === 11) {
+          if (!error) throw new Error('terminal ownership request unexpectedly succeeded')
+          process.stderr.write('terminal-ownership-rejected\n')
+          ask(12, 'output', { terminalId: normalId })
+        } else if (error) throw new Error('unexpected terminal failure: ' + id)
+        else if (id === 10) {
+          normalId = result.terminalId
+          ask(11, 'output', { sessionId: 'wrong-session', terminalId: normalId })
+        } else if (id === 12) ask(13, 'wait_for_exit', { terminalId: normalId })
+        else if (id === 13) ask(14, 'release', { terminalId: normalId })
+        else if (id === 14) ask(15, 'create', { command: ${command}, args: ['-e', ${longScript}], outputByteLimit: 128 })
+        else if (id === 15) {
+          killedId = result.terminalId
+          ask(16, 'kill', { terminalId: killedId })
+        } else if (id === 16) ask(17, 'wait_for_exit', { terminalId: killedId })
+        else if (id === 17) ask(18, 'output', { terminalId: killedId })
+        else if (id === 18) ask(19, 'release', { terminalId: killedId })
+        else if (id === 19) send({ id: promptId, result: { stopReason: 'end_turn' } })
+      })`
     const terminals = createAcpTerminalHandlers({
       subprocess,
       profileId: 'terminal-profile',
@@ -283,11 +320,102 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     })
     const conn = connectInline(script, { terminalHandlers: terminals })
     await conn.initialize()
-    await conn.newSession()
+    const { sessionId } = await conn.newSession()
+    await expect(conn.prompt(sessionId, PROMPT_BLOCKS)).resolves.toMatchObject({ stopReason: 'end_turn' })
     await waitFor(() => conn.stderrLines().some((line) => line.includes('"terminal":true')))
     await waitFor(() => conn.stderrLines().some((line) => line.includes('terminal-ownership-rejected')))
-    await waitFor(() => conn.stderrLines().some((line) => line.includes('terminal-cycle-complete')))
     expect(conn.stderrLines().join('\n')).toContain('"terminal":true')
+    await conn.close()
+  }, 10_000)
+
+  it('does not treat the edit tool’s internal ACP read as a new model observation', async () => {
+    // Same sequence as Devin: a visible read, then another whole-file read
+    // and replacement inside edit. Exercise the actual SDK notification order.
+    const file = path.join(logDir, 'concurrent.txt')
+    fs.writeFileSync(file, 'base')
+    const script = String.raw`
+      const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
+      let id = 1000, turn, sessionId, steps
+      function advance() {
+        while (steps.length) {
+          const step = steps.shift()
+          if (step.method) return send({ id: ++id, method: step.method, params: { sessionId, ...step.params } })
+          send({ method: 'session/update', params: { sessionId: step.other ?? sessionId, update: step } })
+        }
+        send({ id: turn, result: { stopReason: 'end_turn' } })
+      }
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1 } })
+        else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 's' } })
+        else if (msg.method === 'session/prompt') {
+          turn = msg.id
+          sessionId = msg.params.sessionId
+          steps = JSON.parse(msg.params.prompt[0].text)
+          advance()
+        } else if (msg.id === id) advance()
+      })`
+    const outcomes: string[] = []
+    const conn = connectInline(script, {
+      fileSystemHandlers: createAcpFileSystemHandlers({
+        profileId: 'generic',
+        audit: (event) => {
+          outcomes.push(event.operation + ':' + event.outcome)
+        },
+      }),
+    })
+    await conn.initialize()
+    const { sessionId } = await conn.newSession()
+    const turn = (...steps: unknown[]) => conn.prompt(sessionId, [{ type: 'text', text: JSON.stringify(steps) }])
+    const start = (toolCallId: string, kind: string) => ({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: 'tool',
+      kind,
+    })
+    const update = (toolCallId: string, status: string) => ({ sessionUpdate: 'tool_call_update', toolCallId, status })
+    const read = { method: 'fs/read_text_file', params: { path: file } }
+    const write = (content: string) => ({ method: 'fs/write_text_file', params: { path: file, content } })
+    await turn(start('r', 'read'), read, update('r', 'completed'))
+    fs.writeFileSync(file, 'user')
+    await turn(start('a', 'edit'), update('a', 'in_progress'), read, write('lost'), update('a', 'failed'))
+    expect(outcomes).toEqual(['read:ok', 'read:ok', 'write:concurrent-change'])
+    expect(fs.readFileSync(file, 'utf8')).toBe('user')
+
+    // An overlapping call ending, a foreign session, or ambiguous metadata
+    // must not make the last active edit's preparation count as a reread.
+    await turn(
+      start('a', 'edit'),
+      start('b', 'move'),
+      update('a', 'completed'),
+      { ...update('b', 'completed'), other: 'elsewhere' },
+      start('r', 'read'),
+      { ...read, params: { path: file, _meta: { toolCallId: 'r', tool_call_id: 'b' } } },
+      write('stale'),
+      update('b', 'failed'),
+      read,
+      update('r', 'completed'),
+      start('retry', 'edit'),
+      read,
+      write('user + merged'),
+    )
+    expect(outcomes.slice(-5)).toEqual(['read:ok', 'write:concurrent-change', 'read:ok', 'read:ok', 'write:ok'])
+    expect(fs.readFileSync(file, 'utf8')).toBe('user + merged')
+    fs.writeFileSync(file, 'external')
+    // Missing terminal updates expire with their prompt owner. An explicit
+    // reference to a live read also works alongside a different active edit.
+    await turn(read, write('new turn'))
+    expect(fs.readFileSync(file, 'utf8')).toBe('new turn')
+    fs.writeFileSync(file, 'other')
+    await turn(
+      start('other-edit', 'delete'),
+      start('independent', 'read'),
+      { ...read, params: { path: file, _meta: { toolCallId: 'independent' } } },
+      update('independent', 'completed'),
+      update('other-edit', 'completed'),
+      write('other + merged'),
+    )
+    expect(fs.readFileSync(file, 'utf8')).toBe('other + merged')
     await conn.close()
   }, 10_000)
 
@@ -316,6 +444,155 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     await conn.close()
     fs.rmSync(file, { force: true })
   }, 10_000)
+
+  it('admits mutations only in a live turn, including after fork and while cancellation awaits a reply', async () => {
+    const script = String.raw`
+      const send = body => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\n')
+      const reply = (id, result) => send({ id, result })
+      let sessionId, promptId, done, replies
+      function probe(finish) {
+        done = finish
+        replies = []
+        send({ id: 101, method: 'fs/write_text_file', params: { sessionId, path: '/unused', content: 'test' } })
+        send({ id: 102, method: 'terminal/create', params: { sessionId, command: 'unused', args: [] } })
+        send({ id: 103, method: 'session/request_permission', params: {
+          sessionId, toolCall: { toolCallId: 'test' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }]
+        } })
+        send({ id: 104, method: 'elicitation/create', params: {
+          sessionId, mode: 'form', message: 'Name?', requestedSchema: { type: 'object', properties: {} }
+        } })
+        send({ id: 105, method: 'fs/read_text_file', params: { sessionId, path: '/unused' } })
+        send({ id: 106, method: 'elicitation/create', params: {
+          requestId: promptId ?? 0, mode: 'form', message: 'Input?', requestedSchema: { type: 'object', properties: {} }
+        } })
+      }
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params, result, error } = JSON.parse(line)
+        if (method === 'initialize') reply(id, {
+          protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, fork: {}, close: {}, delete: {} } }
+        })
+        if (method === 'session/new' || method === 'session/fork') {
+          sessionId = method === 'session/new' ? 'parent' : 'child'
+          reply(id, { sessionId })
+        }
+        if (method === 'session/list') probe(() => reply(id, { sessions: [] }))
+        if (method === 'session/close' || method === 'session/delete') {
+          sessionId = params.sessionId
+          probe(() => reply(id, {}))
+        }
+        if (method === 'session/prompt') {
+          promptId = id
+          if (params.prompt[0].text === 'hold') process.stderr.write('holding\n')
+          else probe(() => reply(id, { stopReason: 'end_turn' }))
+        }
+        if (method === 'session/cancel') probe(() => reply(promptId, { stopReason: 'cancelled' }))
+        if (!method) {
+          replies.push(id + '=' + (error ? 'error' : result.outcome?.outcome ?? result.action ?? 'ok'))
+          if (replies.length === 6) {
+            process.stderr.write(sessionId + ' ' + replies.sort().join(' ') + '\n')
+            done()
+          }
+        }
+      })`
+    const handled: string[] = []
+    const conn = connectInline(script, {
+      fileSystemHandlers: {
+        readTextFile: () => ({ content: '' }),
+        writeTextFile: () => {
+          handled.push('write')
+          return {}
+        },
+      },
+      terminalHandlers: {
+        createTerminal: async () => {
+          handled.push('create')
+          return { terminalId: 'test' }
+        },
+        terminalOutput: async () => ({ output: '', truncated: false }),
+        waitForExit: async () => ({}),
+        killTerminal: async () => ({}),
+        releaseTerminal: async () => ({}),
+        dispose: async () => undefined,
+      },
+      onPermissionRequest: () => {
+        handled.push('permission')
+        return { outcome: { outcome: 'selected', optionId: 'yes' } }
+      },
+      onElicitationRequest: (params) => {
+        handled.push('sessionId' in params ? 'form' : 'request')
+        return { action: 'accept', content: {} }
+      },
+    })
+    await conn.initialize()
+    const parent = await conn.newSession()
+    await conn.listSessions()
+    const { sessionId } = await conn.forkSession(parent.sessionId)
+    await conn.listSessions()
+    const prompting = conn.prompt(sessionId, [{ type: 'text', text: 'hold' }])
+    await waitFor(() => conn.stderrLines().includes('holding'))
+    await conn.cancel(sessionId)
+    await expect(prompting).resolves.toMatchObject({ stopReason: 'cancelled' })
+    await conn.prompt(sessionId, PROMPT_BLOCKS)
+    await conn.listSessions()
+    await conn.closeSession(parent.sessionId)
+    await conn.deleteSession(sessionId)
+    await waitFor(() => conn.stderrLines().filter((line) => line.includes('101=')).length === 7)
+    const idle = '101=error 102=error 103=cancelled 104=decline'
+    const setup = idle + ' 105=ok 106=decline'
+    const denied = idle + ' 105=error 106=decline'
+    expect(conn.stderrLines().filter((line) => line.includes('101='))).toEqual([
+      'parent ' + setup,
+      'child ' + setup,
+      'child ' + denied,
+      'child 101=ok 102=ok 103=selected 104=accept 105=ok 106=accept',
+      'child ' + denied,
+      'parent ' + denied,
+      'child ' + denied,
+    ])
+    expect(handled.sort()).toEqual(['create', 'form', 'permission', 'request', 'write'])
+  })
+
+  it('discards a pending approval that arrives during a new turn of the same session', async () => {
+    const script = String.raw`
+      const send = body => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\n')
+      let first = true, nextId
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, result } = JSON.parse(line)
+        if (method === 'initialize') send({ id, result: { protocolVersion: 1 } })
+        if (method === 'session/new') send({ id, result: { sessionId: 'one' } })
+        if (method === 'session/prompt') {
+          if (first) {
+            first = false
+            send({ id: 94, method: 'session/request_permission', params: {
+              sessionId: 'one', toolCall: { toolCallId: 'old' }, options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }]
+            } })
+            send({ id, result: { stopReason: 'end_turn' } })
+          } else {
+            nextId = id
+            process.stderr.write('next\n')
+          }
+        }
+        if (!method && id === 94) {
+          process.stderr.write('previous=' + result.outcome.outcome + '\n')
+          send({ id: nextId, result: { stopReason: 'end_turn' } })
+        }
+      })`
+    const approval = Promise.withResolvers<acp.RequestPermissionResponse>()
+    const handler = vi.fn(() => approval.promise)
+    const conn = connectInline(script, { onPermissionRequest: handler })
+    await conn.initialize()
+    const { sessionId } = await conn.newSession()
+    await conn.prompt(sessionId, PROMPT_BLOCKS)
+    expect(handler).toHaveBeenCalledOnce()
+    const next = conn.prompt(sessionId, PROMPT_BLOCKS)
+    await waitFor(() => conn.stderrLines().includes('next'))
+    const stage = conn.diagnosticWaitStage(sessionId)
+    approval.resolve({ outcome: { outcome: 'selected', optionId: 'yes' } })
+    await next
+    await waitFor(() => conn.stderrLines().some((line) => line.startsWith('previous=')))
+    expect(conn.stderrLines()).toContain('previous=cancelled')
+    expect(stage).toBe('agent')
+  })
 
   it('closes Host-operation admission at terminal response, allows restore reads, and keeps existing terminal cleanup usable', async () => {
     const file = path.join(logDir, 'cancel-generation.txt')
@@ -392,6 +669,44 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     fs.rmSync(file, { force: true })
   }, 10_000)
 
+  it('retires a closing connection immediately and still reaps the child if capability cleanup fails', async () => {
+    const warn = vi.fn()
+    const dispose = vi.fn().mockImplementationOnce(() => {
+      throw new Error('sensitive file name')
+    })
+    const terminalCleanup = Promise.withResolvers<void>()
+    const { conn } = connectMock('happy', {
+      conn: {
+        onProcessWarn: warn,
+        fileSystemHandlers: { readTextFile: () => ({ content: '' }), writeTextFile: () => ({}), dispose },
+        terminalHandlers: {
+          createTerminal: async () => ({ terminalId: 'test' }),
+          terminalOutput: async () => ({ output: '', truncated: false }),
+          waitForExit: async () => ({}),
+          killTerminal: async () => ({}),
+          releaseTerminal: async () => ({}),
+          dispose: () => terminalCleanup.promise,
+        },
+      },
+    })
+    await conn.initialize()
+    try {
+      const closing = conn.close()
+      expect(conn.close()).toBe(closing)
+      expect(conn.isClosed).toBe(true)
+      expect(conn.isTransportAvailable).toBe(false)
+      await expect(conn.newSession()).rejects.toThrow('connection is closed')
+      terminalCleanup.reject(new Error('sensitive terminal output'))
+      await closing
+      await expectStopped(conn)
+      expect(dispose).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('sensitive')
+    } finally {
+      terminalCleanup.resolve()
+    }
+  })
+
   it('reconnect creates a fresh FS lifecycle lease after the previous connection closes', async () => {
     const file = path.join(logDir, 'fs-reconnect.txt')
     fs.writeFileSync(file, 'reconnected')
@@ -454,6 +769,27 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     expect(session.sessionId).toBe('mock-session-1')
     expect(session.modes?.availableModes.map((m) => m.id)).toEqual(['accept-edits', 'smart', 'ask', 'plan', 'bypass'])
     expect(session.configOptions?.map((o) => o.id)).toEqual(['mode', 'model'])
+  })
+
+  it('rejects missing, malformed or reused session identities before granting setup reads', async () => {
+    const script = String.raw`
+      const ids = [undefined, 7, ' ', 'valid', 'valid']
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line)
+        const result = method === 'initialize'
+          ? { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } }
+          : method === 'session/new' ? { sessionId: ids.shift() }
+          : method === 'session/fork' ? { sessionId: params.sessionId }
+          : { stopReason: 'end_turn' }
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')
+      })`
+    const conn = connectInline(script)
+    await conn.initialize()
+    for (let i = 0; i < 3; i++) await expect(conn.newSession()).rejects.toMatchObject({ kind: 'protocol-error' })
+    const { sessionId } = await conn.newSession()
+    await expect(conn.newSession()).rejects.toMatchObject({ kind: 'protocol-error' })
+    await expect(conn.forkSession('historical')).rejects.toMatchObject({ kind: 'protocol-error' })
+    await expect(conn.prompt(sessionId, PROMPT_BLOCKS)).resolves.toMatchObject({ stopReason: 'end_turn' })
   })
 
   it('forwards caller-supplied MCP definitions to session setup without invoking authenticate', async () => {
@@ -524,6 +860,31 @@ describe('握手（happy / minimal-caps / no-config-options）', () => {
     expect(log).toContain('initialize identifiedPlans=' + String(enabled))
     expect(log).toContain('initialize nativeSubagentSessions=false')
   })
+
+  it('omits the Claude subagent capability when only the public SDK router is available', async () => {
+    const app = acp.client()
+    const publicOnly = new Proxy(app, {
+      get(target, key) {
+        if (key === 'builder') return undefined
+        const value = Reflect.get(target, key)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const client = vi.spyOn(acp, 'client').mockReturnValueOnce(publicOnly)
+    const degraded = vi.fn()
+    try {
+      const { conn, logPath } = connectMock('happy', {
+        conn: { enableClaudeDraftSubagents: true, onCapabilityDegraded: degraded },
+      })
+      await conn.initialize()
+      const { sessionId } = await conn.newSession()
+      await expect(conn.prompt(sessionId, PROMPT_BLOCKS)).resolves.toMatchObject({ stopReason: 'end_turn' })
+      expect(degraded).toHaveBeenCalledOnce()
+      expect(fs.readFileSync(logPath, 'utf8')).toContain('initialize nativeSubagentSessions=false')
+    } finally {
+      client.mockRestore()
+    }
+  })
 })
 
 describe('prompt 流与 typed 方法', () => {
@@ -546,6 +907,19 @@ describe('prompt 流与 typed 方法', () => {
     actual = 'a'
     await conn.prompt(sessionId, PROMPT_BLOCKS, undefined, { beforeDispatch: check })
     expect(fs.readFileSync(logPath, 'utf8').match(/--> session\/prompt /g)).toHaveLength(1)
+  })
+
+  it('rejects a malformed stop reason on the wire', async () => {
+    const conn = connectInline(String.raw`
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line)
+        const result = method === 'initialize' ? { protocolVersion: 1 }
+          : method === 'session/new' ? { sessionId: 's' } : { stopReason: { invalid: true } }
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')
+      })`)
+    await conn.initialize()
+    const { sessionId } = await conn.newSession()
+    await expect(conn.prompt(sessionId, PROMPT_BLOCKS)).rejects.toMatchObject({ kind: 'protocol-error' })
   })
 
   it('happy：prompt 经 onUpdate 回调流出完整 turn 序列，stopReason=end_turn', async () => {
@@ -746,6 +1120,109 @@ describe('prompt 流与 typed 方法', () => {
     expect(conn.stderrLines().join('\n')).toContain('other-active-session-permission=cancelled')
     expect(handler).not.toHaveBeenCalled()
   }, 10_000)
+})
+
+describe('Codex quota windows', () => {
+  const codex = '@agentclientprotocol/codex-acp'
+  const weekly = { meterId: 'primary', status: 'exceeded', window: 'P7D', resetsAt: '2030-01-09T02:00:00.000Z' }
+  const short = {
+    ...weekly,
+    meterId: 'secondary',
+    window: 'PT5H',
+    resetsAt: '2030-01-04T10:42:00.000Z',
+    usedPercent: 106,
+  }
+  const pool = { poolId: 'plan', state: 'exhausted', meters: [weekly, short] }
+  const snapshot = (...pools: acp.QuotaPool[]) => ({ method: 'quota/status_update', params: { pools } })
+  const data = { poolId: pool.poolId, meterId: weekly.meterId, resetsAt: weekly.resetsAt }
+
+  async function connect(name = codex, quota = true) {
+    const init = {
+      protocolVersion: 1,
+      agentInfo: { name, version: '2.16.1' },
+      agentCapabilities: quota ? { quota: {} } : {},
+    }
+    const conn = connectInline(`
+      const send = frame => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }))
+      require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+        const { id, method, params } = JSON.parse(line)
+        if (method === 'initialize') return send({ id, result: ${JSON.stringify(init)} })
+        if (method !== 'session/prompt') throw Error('unexpected RPC ' + method)
+        const { updates, error } = JSON.parse(params.prompt[0].text)
+        updates.forEach(send)
+        send({ id, error })
+      })
+    `)
+    await conn.initialize()
+    return (updates: unknown[], details: unknown = data, code = -32003, session = 'session') => {
+      const text = JSON.stringify({ updates, error: { code, message: 'Usage limit reached.', data: details } })
+      return expectReject(conn.prompt(session, [{ type: 'text', text }])) as Promise<AcpClientError>
+    }
+  }
+
+  it('matches opaque IDs and the reset, even for reversed windows or a model-specific replacement', async () => {
+    const reject = await connect()
+    const current = snapshot({ ...pool, label: 'private label' })
+    const err = await reject([current])
+    expect(err).toMatchObject({ code: 'ACP_RESOURCE_EXHAUSTED', quotaWindow: 'P7D' })
+    expect(JSON.stringify(err)).not.toContain('private label')
+    const model = { ...pool, poolId: 'model', meters: [short] }
+    const modelError = { poolId: model.poolId, meterId: short.meterId, resetsAt: short.resetsAt }
+    expect((await reject([current, snapshot(pool, model)], modelError)).quotaWindow).toBe('PT5H')
+    expect((await reject([])).quotaWindow).toBeUndefined()
+  })
+
+  it('ignores missing, stale, duplicate or conflicting facts without changing error classification', async () => {
+    const reject = await connect()
+    const current = snapshot(pool)
+    for (const update of [
+      snapshot(),
+      snapshot(pool, pool),
+      snapshot({ ...pool, meters: [weekly, weekly] }),
+      snapshot({ ...pool, state: 'available' }),
+      snapshot({ ...pool, meters: [{ ...weekly, window: 'P1M' }] }),
+      snapshot({ ...pool, meters: [{ ...weekly, status: 'ok' }] }),
+      snapshot({ ...pool, meters: [{ ...weekly, resetsAt: null }] }),
+    ]) {
+      expect((await reject([current, update])).quotaWindow).toBeUndefined()
+    }
+    for (const details of [
+      { ...data, poolId: 'other' },
+      { ...data, meterId: short.meterId },
+      { ...data, resetsAt: null },
+    ])
+      expect((await reject([current], details)).quotaWindow).toBeUndefined()
+    for (const resetsAt of [null, '2030-02-31T00:00:00.000Z']) {
+      const update = snapshot({ ...pool, meters: [{ ...weekly, resetsAt }] })
+      expect((await reject([update], { ...data, resetsAt })).quotaWindow).toBeUndefined()
+    }
+    const wrapped = await reject([current], { ...data, codexErrorInfo: 'usageLimitExceeded' }, -32603)
+    expect(wrapped.code).toBe('ACP_RESOURCE_EXHAUSTED')
+    expect(wrapped.quotaWindow).toBeUndefined()
+    const auth = await reject([current], { ...data, quotaWindow: 'P7D' }, -32000)
+    expect(auth.code).toBe('ACP_AUTH_REQUIRED')
+    expect(auth.quotaWindow).toBeUndefined()
+  })
+
+  it('discards evidence on account changes and overlapping prompts, then recovers on a fresh turn', async () => {
+    const reject = await connect()
+    const current = snapshot(pool)
+    for (const method of ['auth/status_update', '_auth/status_update']) {
+      const err = await reject([current, { method, params: { state: 'unknown' } }, current])
+      expect(err.quotaWindow).toBeUndefined()
+    }
+    const failures = await Promise.all([reject([current]), reject([current], data, -32003, 'other')])
+    expect(failures.map((e) => e.quotaWindow)).toEqual([undefined, undefined])
+    expect((await reject([current])).quotaWindow).toBe('P7D')
+  })
+
+  it('requires both the Codex peer and the quota capability, even with a forged window in error data', async () => {
+    for (const reject of [await connect('other'), await connect(codex, false)]) {
+      const err = await reject([snapshot(pool)], { ...data, category: 'quota', quotaWindow: 'P7D' })
+      expect(err.code).toBe('ACP_RESOURCE_EXHAUSTED')
+      expect(err.quotaWindow).toBeUndefined()
+    }
+  })
 })
 
 describe('错误分类', () => {
@@ -958,7 +1435,18 @@ describe('错误分类', () => {
     expect(conn.isTransportAvailable).toBe(true)
   })
 
-  it('resource exhaustion requires Devin code plus the structured vendor errorKind and preserves a redacted reason', async () => {
+  it.each([
+    [{ codexErrorInfo: 'usageLimitExceeded' }, 'ACP_RESOURCE_EXHAUSTED'],
+    [{ httpStatusCode: 429 }, 'ACP_RATE_LIMITED'],
+    [{ message: 'OAuth token expired' }, 'ACP_AUTH_REQUIRED'],
+  ] as const)('preserves the classification of a wrapped provider rejection %j', async (data, code) => {
+    const conn = connectPromptError({ code: -32603, message: 'Internal error', data })
+    await conn.initialize()
+    await expect(conn.prompt('session-1', PROMPT_BLOCKS)).rejects.toMatchObject({ code, cause: { code: -32603 } })
+    expect(conn.isTransportAvailable).toBe(true)
+  })
+
+  it('Devin resource exhaustion requires its code plus the structured vendor errorKind and preserves a redacted reason', async () => {
     for (const retryable of [true, false]) {
       const conn = connectPromptError({
         code: -32011,

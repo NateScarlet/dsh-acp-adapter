@@ -39,12 +39,16 @@ export type LiveDiagnosticEvent =
       readonly toolCount: number
       /** UTF-8 JSON bytes of the returned tools array, including names, descriptions and complete input schemas. */
       readonly catalogBytes: number
+      /** Antigravity only. UTF-8 JSON bytes of the live definitions before adding eager hints. */
+      readonly schemaBytes?: number
+      /** Hints sent to Antigravity. The peer decides whether to load those tools. */
+      readonly eagerHintCount?: number
     }
   | {
       readonly type: 'approval-review/request-attempt' | 'approval-review/usage'
       readonly sessionId: string
       readonly requestId: string
-      readonly reviewer: 'devin' | 'opencode'
+      readonly reviewer: import('./review-source.ts').ReviewSource
       /** Absent unless the reviewer reports usage attributable to this inference request. */
       readonly inputTokens?: number
       readonly outputTokens?: number

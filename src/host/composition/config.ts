@@ -1,4 +1,5 @@
 /** Validated Agent configuration shared by Loader and the ACP settings editor. */
+import { createHmac, randomBytes } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
 import {
@@ -10,7 +11,12 @@ import {
 import type { AcpAgentConfig, AcpAgentId, AcpConfiguredRuntime } from '../../domain/session/agent-config.ts'
 import { DEFAULT_DEVIN_REVIEW_MODEL, isDevinReviewModel } from '../../contract/devin-review.ts'
 import { validExecutableCommand } from '../../contract/agent-config.ts'
-import { ACP_CONFIG_IDENTIFIER_MAX } from '../../contract/config-options.ts'
+import { accountUsageLinks, accountUsageProvider, supportsCustomAccountRefresh } from '../../contract/account-usage.ts'
+import {
+  ACP_CONFIG_IDENTIFIER_MAX,
+  isReasoningModelId,
+  isReasoningPreferenceId,
+} from '../../contract/config-options.ts'
 import {
   isNativeFileWorkspace,
   isDelegationInteraction,
@@ -19,6 +25,7 @@ import {
 } from '../../contract/delegation.ts'
 
 import type { ApprovalReviewSelection, ReviewHighRiskAction } from '../../contract/approval-review.ts'
+import { isReviewModelId, nativeReviewProvider } from '../../contract/review-source.ts'
 import { isOpenCodeReviewModel } from '../../contract/opencode-review.ts'
 import { isOpenCodeProjectTool, supportsOpenCodeProjectTools } from '../../contract/opencode-project-tools.ts'
 
@@ -81,6 +88,18 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
   if (!isPlainObject(env) || !Object.values(env).every((value) => typeof value === 'string')) {
     throw new TypeError(`dsh-acp settings: agents.${id}.env must be a map of string values`)
   }
+  const defaultReasoningEffort = raw['defaultReasoningEffort']
+  if (defaultReasoningEffort !== undefined && !isReasoningPreferenceId(defaultReasoningEffort))
+    throw new TypeError(`dsh-acp settings: agents.${id}.defaultReasoningEffort must be an effort ID`)
+  const defaults = raw['modelDefaultReasoningEfforts']
+  if (
+    defaults !== undefined &&
+    (!isPlainObject(defaults) ||
+      !Object.entries(defaults).every(
+        ([model, effort]) => isReasoningModelId(model) && isReasoningPreferenceId(effort),
+      ))
+  )
+    throw new TypeError(`dsh-acp settings: agents.${id}.modelDefaultReasoningEfforts must map model IDs to effort IDs`)
   const openCodeReviewModel = raw['openCodeReviewModel']
   if (openCodeReviewModel !== undefined && openCodeReviewModel !== '' && !isOpenCodeReviewModel(openCodeReviewModel))
     throw new TypeError('dsh-acp settings: invalid OpenCode reviewer model ID')
@@ -119,6 +138,9 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
       `dsh-acp settings: agents.${id}.runtime must be one of ${ACP_AGENT_IDS.map((value) => JSON.stringify(value)).join(', ')} (it binds the profile to a specialized runtime)`,
     )
   }
+  const autoRefreshAccount = raw['autoRefreshAccount']
+  if (autoRefreshAccount !== undefined && typeof autoRefreshAccount !== 'boolean')
+    throw new TypeError(`dsh-acp settings: agents.${id}.autoRefreshAccount must be a boolean`)
   const openCodeProjectTools = raw['openCodeProjectTools']
   if (openCodeProjectTools !== undefined) {
     if (!Array.isArray(openCodeProjectTools) || !openCodeProjectTools.every(isOpenCodeProjectTool))
@@ -135,12 +157,15 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
     )
       throw new TypeError('dsh-acp settings: project tool permissions require a direct opencode acp launcher')
   }
-  return {
+  const config: AcpAgentConfig = {
     name,
     command,
     ...(openCodeProjectTools?.length && {
       openCodeProjectTools: openCodeProjectTools.map(({ directory, tool }) => ({ directory, tool })),
     }),
+    ...(defaultReasoningEffort !== undefined && { defaultReasoningEffort }),
+    ...(defaults &&
+      Object.keys(defaults).length && { modelDefaultReasoningEfforts: { ...defaults } as Record<string, string> }),
     ...(delegatedMode !== undefined && { delegatedMode }),
     ...(nativeFileWorkspaces !== undefined && { nativeFileWorkspaces: [...new Set<string>(nativeFileWorkspaces)] }),
     ...(nativeFileTools !== undefined && {
@@ -153,6 +178,8 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
     ...(runtime === undefined ? {} : { runtime: runtime as AcpConfiguredRuntime }),
     ...(catalogId === undefined ? {} : { catalogId }),
   }
+  if (autoRefreshAccount === true && supportsCustomAccountRefresh(id, config)) config.autoRefreshAccount = true
+  return config
 }
 
 /**
@@ -220,13 +247,19 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON(): 
       if (
         !isPlainObject(selection) ||
         typeof selection.profileId !== 'string' ||
-        !ACP_AGENT_ID_PATTERN.test(selection.profileId) ||
+        (!ACP_AGENT_ID_PATTERN.test(selection.profileId) && !nativeReviewProvider(selection.profileId)) ||
         typeof selection.identity !== 'string' ||
         !/^[a-f0-9]{16}$/.test(selection.identity) ||
-        (!isDevinReviewModel(selection.model) && !isOpenCodeReviewModel(selection.model))
+        (selection.includeClaude !== undefined && typeof selection.includeClaude !== 'boolean') ||
+        !isReviewModelId(selection.model)
       )
         throw new TypeError('dsh-acp settings: invalid review model selection')
-      reviewSelection = { profileId: selection.profileId, model: selection.model, identity: selection.identity }
+      reviewSelection = {
+        profileId: selection.profileId,
+        model: selection.model,
+        identity: selection.identity,
+        ...(selection.includeClaude === true && { includeClaude: true }),
+      }
     }
     const rawAgents = value['agents'] ?? {}
     if (!isPlainObject(rawAgents)) throw new TypeError('dsh-acp settings: "agents" must be a map of agent id → config')
@@ -253,9 +286,14 @@ const AgentSchema = z.object({
   name: z.string().required(),
   command: z.string().required(),
   args: z.array(z.string()).default([]),
-  env: z.dict(z.string()).default({}),
+  // Both the boot/live module graph and settings.describe walk this role. Arbitrary
+  // variable names (including paths, JSON and proxy URLs) can carry credentials.
+  env: z.dict(z.string().role('secret')).default({}),
   loginHint: z.string(),
+  autoRefreshAccount: z.boolean(),
   catalogId: z.string(),
+  defaultReasoningEffort: z.string(),
+  modelDefaultReasoningEfforts: z.union([z.dict(z.string())]),
   openCodeReviewModel: z.string(),
   openCodeProjectTools: z.union([z.array(z.object({ directory: z.string().required(), tool: z.string().required() }))]),
   delegatedMode: z.string(),
@@ -275,6 +313,7 @@ const ReviewSelectionSchema = z.union([
     profileId: z.string().required(),
     model: z.string().required(),
     identity: z.string().required(),
+    includeClaude: z.boolean(),
   }),
 ])
 const SettingsSchema = z.object({
@@ -291,6 +330,13 @@ const SettingsSchema = z.object({
 })
 /** Native volatile fields; Loader validates before publishing an atomic live update. */
 const NativeConfig = z.object({
+  accountPolicies: z
+    .union([
+      z.dict(
+        z.object({ query: z.boolean(), refresh: z.boolean(), sites: z.array(z.string()), envRevision: z.string() }),
+      ),
+    ])
+    .volatile(),
   delegationInteraction: DelegationInteractionSchema.volatile(),
   followParentMode: z.boolean().volatile(),
   agents: AgentsSchema.default({}).volatile(),
@@ -302,6 +348,30 @@ const NativeConfig = z.object({
   highRiskAction: HighRiskActionSchema.volatile(),
   devinReviewModel: z.string().default(DEFAULT_DEVIN_REVIEW_MODEL).volatile(),
 })
+// Compare hidden values within one Host lifetime and profile only. A plain
+// digest would let a reader guess short values offline. Keep the key in memory.
+const environmentKey = randomBytes(32)
+
+// A redacted environment is indistinguishable from an empty one to the Client.
+// Publish only the decisions needed to avoid offering an ineligible account query
+// or a public CodeBuddy portal for a managed deployment. Never trust a stored hint.
+function liveSettings(value: unknown) {
+  const settings = acpSettingsSchema(value)
+  const accountPolicies: Record<string, { query: boolean; refresh: boolean; sites: string[]; envRevision: string }> = {}
+  for (const [id, agent] of Object.entries(settings.agents)) {
+    if (!Object.keys(agent.env).length) continue
+    accountPolicies[id] = {
+      envRevision: createHmac('sha256', environmentKey)
+        .update(JSON.stringify([id, agent.env]))
+        .digest('base64url'),
+      query: !!accountUsageProvider(id, agent),
+      refresh: supportsCustomAccountRefresh(id, agent),
+      sites: accountUsageLinks(id, agent).map(({ site }) => site),
+    }
+  }
+  return { ...settings, ...(Object.keys(accountPolicies).length && { accountPolicies }) }
+}
+
 // Business validation belongs to Loader, not to a serialized browser callback.
 // Keep the native schema/prototype intact so forms can rehydrate its plain JSON.
 export const Config = new Proxy(NativeConfig, {
@@ -310,12 +380,12 @@ export const Config = new Proxy(NativeConfig, {
     return {
       ...target['~standard'],
       validate(value: unknown) {
-        return target['~standard'].validate(acpSettingsSchema(value))
+        return target['~standard'].validate(liveSettings(value))
       },
     }
   },
   apply(target, thisArg, args: Parameters<typeof NativeConfig>) {
-    const validated = acpSettingsSchema(args[0])
+    const validated = liveSettings(args[0])
     return Reflect.apply(target, thisArg, [validated, args[1]])
   },
 }) as unknown as z<unknown, Config>

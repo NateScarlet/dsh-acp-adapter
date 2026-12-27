@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { RUN_CODE_NAME, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { isSkillLoader } from '../../domain/session/host-system-prompt.ts'
 import { hasLocalToolHost } from '../handoff/execution-host.ts'
 import { currentTool } from './current-tool.ts'
 import { nativeFileRoutes, type ReadNativeFileTools } from './native-file-routing.ts'
@@ -8,12 +9,15 @@ import type { ReadStepToolAdmission } from './step-tool-admissions.ts'
 import { createTeamToolContext } from '../teams/tool-context.ts'
 
 export function bridgeInstructions(names: ReadonlyMap<string, ToolSchema>): string {
-  const skillRoute = names.has('skill')
+  const skillRoute = isSkillLoader(names.get('skill'))
     ? 'Load DSH catalog skills with the listed "skill" tool.'
     : names.has(RUN_CODE_NAME)
       ? `Use a DSH skill only if declared in the host SDK, through "${RUN_CODE_NAME}" as documented.`
       : 'If asked for a DSH skill, explain that this connection has no skill loader.'
-  return `Use this server's listed names and schemas for DSH tools and skills. DSH sandbox and approval rules apply here; Agent-native tools keep their own rules. Never invoke DSH skills through native skill tools or copy them into native skill directories. ${skillRoute}`
+  const readHint = names.has('read')
+    ? ' For DSH read, omit offset and limit for the first page. The default limit is also the maximum. Read the current file before replacing it and merge any changes.'
+    : ''
+  return `Use this server's listed names and schemas for DSH tools and skills. DSH sandbox and approval rules apply here; Agent-native tools keep their own rules. Never invoke DSH skills through native skill tools or copy them into native skill directories. ${skillRoute}${readHint}`
 }
 
 function schemaValueKey(schemas: readonly ToolSchema[]): string {

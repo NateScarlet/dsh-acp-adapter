@@ -6,7 +6,11 @@ import { expect, it, vi } from 'vitest'
 import { connectFreshWorkspace, writeComposerDraft } from '#host-support'
 import type { AcpRemoteService } from '../../src/remote/service.ts'
 import { launchBrowser, newEnglishPage, type TestBrowser } from './browser.ts'
-import { prepareLiveDevinEnvironment, verifyDesktopDevinTestModel } from './live-devin-environment.ts'
+import {
+  devinCatalogCommand,
+  prepareLiveDevinEnvironment,
+  verifyDesktopDevinTestModel,
+} from './live-devin-environment.ts'
 import { openAcpPluginDetail } from './plugin-panel.helpers.ts'
 import { required } from './required.ts'
 import { launchAdapterWorld } from './scaffold.ts'
@@ -54,7 +58,7 @@ for (const { agent, id, label, model: presetModel } of cases) {
         await page.goto(host.authenticatedUrl)
         const detail = await openAcpPluginDetail(page)
         await detail.getByRole('button', { name: 'Add Agent', exact: true }).click()
-        await page.getByRole('menuitem', { name: new RegExp(`^${label}(?: ·|$)`) }).click()
+        await page.getByRole('menuitem', { name: new RegExp(`^${label}(?: |$)`) }).click()
         await capture('add')
         await detail.getByRole('button', { name: 'Save', exact: true }).click()
         const row = detail.locator(`[data-dsh-acp-agent="${id}"]`)
@@ -65,9 +69,7 @@ for (const { agent, id, label, model: presetModel } of cases) {
         const models = await host.ctx.llm.listModels(provider)
         if (agent === 'devin') {
           const remote = host.ctx.get('dshAcp') as AcpRemoteService
-          const { command } = required(
-            (await remote.health({ agentId: id })).providers.find((entry) => entry.id === id),
-          )
+          const command = await devinCatalogCommand(remote, id)
           await verifyDesktopDevinTestModel(host, models, model, {
             command,
             env: required(environment).env,

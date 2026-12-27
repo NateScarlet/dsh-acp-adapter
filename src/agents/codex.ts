@@ -13,6 +13,77 @@ export function codexMessageForkMeta(messageId: string): Record<string, unknown>
   return { jetbrains: { air: { fork: { version: 1, messageId } } } }
 }
 
+// Recognize the retry suffix of Codex usage notices. Never display an
+// approval rationale, link, or arbitrary substring as part of a retry time.
+export function codexRetryClock(message: string): string | undefined {
+  if (message.length > 8192) return
+  // The CLI changed the usage URL and uses a 12-hour clock for same-day
+  // resets. Final JSON-RPC diagnostics may already have their links redacted.
+  const retry = message
+    .replace(/https:\/\/chatgpt\.com\/explore\/\w+(?=\),)/i, '[URL]')
+    .replace(/https:\/\/chatgpt\.com\/(?:codex\/)?settings\/usage(?= to purchase)/i, '[URL]')
+    .replace(
+      /^(?:(?:Upgrade to [\w +.-]{1,48} \(\[URL\]\), )?visit \[URL\] to purchase more credits|Upgrade to Plus to continue using Codex \(\[URL\]\),|To get more access now, send a request to your admin) or /i,
+      '',
+    )
+  const value = /^try again at ([\w:, ]{4,48})\.?$/i.exec(retry)?.[1]
+  if (!value) return
+  if (/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(value)) return value
+  // A text-only clock has no offset. Keep the date and AM/PM exactly as given.
+  const month =
+    '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+  const day = month + ' (?:[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?, 20\\d\\d'
+  const clock = '(?:0?[1-9]|1[0-2]):[0-5]\\d [AP]M'
+  if (new RegExp('^(?:' + day + ' ' + clock + '|' + clock + '(?: on ' + day + ')?)$', 'i').test(value)) return value
+}
+
+const usageNotice = /^You['’]ve hit your usage limit\.(?: |$)/
+
+// codex-acp 2.7 can replace the error message with additionalDetails.
+// Retain a clock only from the complete notice and only as corroboration.
+export function codexUsageRetryClock(text: string): string | undefined {
+  if (text.length <= 8192 && usageNotice.test(text))
+    return codexRetryClock(text.replace(usageNotice, '').replace(/\n{1,2}$/, ''))
+}
+
+/** A denial alone says nothing about quota. Only the reviewer's own failure
+ * envelope can supply a display hint, never an error code or a retry decision. */
+export function codexGuardianDenial(
+  threadId: string,
+  call: { callId: string; kind?: string | null; rawInput?: unknown; rawOutput?: unknown },
+) {
+  if (call.kind !== 'think' || !call.callId.startsWith('guardian_assessment:')) return
+  const start = plainToolRecord(call.rawInput)
+  const end = plainToolRecord(call.rawOutput)
+  const review = plainToolRecord(end?.review)
+  if (
+    !start ||
+    !end ||
+    start.threadId !== threadId ||
+    end.threadId !== threadId ||
+    typeof end.reviewId !== 'string' ||
+    !end.reviewId ||
+    start.reviewId !== end.reviewId ||
+    call.callId !== `guardian_assessment:${end.reviewId}` ||
+    typeof end.turnId !== 'string' ||
+    !end.turnId ||
+    start.turnId !== end.turnId ||
+    plainToolRecord(start.review)?.status !== 'inProgress' ||
+    review?.status !== 'denied'
+  )
+    return
+  const prefix = 'Automatic approval review failed: '
+  const reason = review.rationale
+  const limit =
+    review.riskLevel == null &&
+    review.userAuthorization == null &&
+    typeof reason === 'string' &&
+    reason.length <= 8192 &&
+    reason.startsWith(prefix) &&
+    usageNotice.test(reason.slice(prefix.length))
+  return { turnId: end.turnId, limit, retryAt: limit ? codexUsageRetryClock(reason.slice(prefix.length)) : undefined }
+}
+
 /** Codex exposes model-dependent reasoning choices; discovery remains serial. */
 export const codexModelProbeOptions = {
   probeModelConfigOptions: true,
@@ -61,16 +132,90 @@ export function codexElicitationTool(
   return tool
 }
 
+/** Codex marks the owning question explicitly. Its wire field name can change on id collisions. */
+export function codexQuestionNotes(peer: string | undefined, request: CreateElicitationRequest) {
+  if (
+    peer !== '@agentclientprotocol/codex-acp' ||
+    request.mode !== 'form' ||
+    request._meta?.codex_approval_kind !== undefined
+  )
+    return
+  const delivery = plainToolRecord(request._meta?.codex)
+  if (!delivery) return
+  const timeout = delivery.autoResolutionMs
+  const asyncDelivery = delivery.delivery === 'async' && !Object.hasOwn(delivery, 'autoResolutionMs')
+  const blocking =
+    !Object.hasOwn(delivery, 'delivery') &&
+    (timeout === null || (typeof timeout === 'number' && Number.isSafeInteger(timeout) && timeout >= 0))
+  if (!asyncDelivery && !blocking) return
+  const schema = plainToolRecord(request.requestedSchema)
+  const fields = plainToolRecord(schema?.properties)
+  if (!fields) return
+  const notes = new Map<string, { name: string; other: string; hideOther: boolean; copyOtherToNote: boolean }>()
+  const seen = new Set<string>()
+  for (const [name, raw] of Object.entries(fields)) {
+    const note = plainToolRecord(raw)
+    const meta = plainToolRecord(plainToolRecord(note?._meta)?.codex)
+    if (meta?.role !== 'user_note') continue
+    const id = meta.questionId
+    if (typeof id !== 'string' || !id || !Object.hasOwn(fields, id)) continue
+    // An ambiguous pair must not hide either note or affect other questions.
+    if (seen.has(id)) {
+      notes.delete(id)
+      continue
+    }
+    seen.add(id)
+    if (
+      meta.isSecret !== false ||
+      note?.type !== 'string' ||
+      Object.keys(note).some((key) => !['type', 'title', '_meta'].includes(key)) ||
+      (Array.isArray(schema?.required) && schema.required.includes(name))
+    )
+      continue
+    const choice = plainToolRecord(fields[id])
+    const question = plainToolRecord(plainToolRecord(choice?._meta)?.codex)
+    if (
+      question?.isOther !== true ||
+      question.role !== undefined ||
+      question.isSecret !== false ||
+      choice?.type !== 'string' ||
+      !Array.isArray(choice.oneOf)
+    )
+      continue
+    // Codex reuses a real option with this label instead of appending its placeholder.
+    const other = choice.oneOf.map(plainToolRecord).find((option) => option?.const === 'None of the above')
+    if (!other || typeof other.const !== 'string' || other.title !== other.const) continue
+    const hideOther =
+      other === choice.oneOf.at(-1) && other.description === 'Provide a different answer in the note field.'
+    if (hideOther && choice.oneOf.length < 2) continue
+    // The async reply formatter drops the reserved label but retains user_note text.
+    notes.set(id, { name, other: other.const, hideOther, copyOtherToNote: !hideOther && asyncDelivery })
+  }
+  return notes.size ? notes : undefined
+}
+
+/** A captured bridge approval must describe the live operation, even when
+ * extended metadata or wording requires a person instead of a policy. */
+export function codexElicitationMatchesCall(params: CreateElicitationRequest, call: ToolCallUpdate): boolean {
+  if (call.status === 'completed' || call.status === 'failed') return false
+  const meta = params._meta
+  if (meta?.codex_approval_kind !== 'mcp_tool_call' || call._meta?.is_mcp_tool_call !== true) return false
+  const input = plainToolRecord(call.rawInput)
+  return (
+    input !== undefined && (!Object.hasOwn(meta, 'tool_params') || isDeepStrictEqual(meta.tool_params, input.arguments))
+  )
+}
+
 /** Additional approval context, e.g. a connector or mandated reviewer, stays with the native form. */
 export function codexElicitationPolicyAvailable(
   peer: string | undefined,
   params: CreateElicitationRequest,
   call: ToolCallUpdate,
 ): boolean {
-  if (peer !== '@agentclientprotocol/codex-acp' || call.status === 'completed' || call.status === 'failed') return false
+  if (peer !== '@agentclientprotocol/codex-acp' || !codexElicitationMatchesCall(params, call)) return false
   if (!call._meta || Object.keys(call._meta).some((key) => key !== 'is_mcp_tool_call')) return false
   const meta = params._meta
-  if (!meta || meta.codex_approval_kind !== 'mcp_tool_call') return false
+  if (!meta) return false
   const recognized = [
     'codex_approval_kind',
     'persist',
@@ -79,13 +224,7 @@ export function codexElicitationPolicyAvailable(
     'tool_params',
     'tool_params_display',
   ]
-  if (Object.keys(meta).some((key) => !recognized.includes(key))) return false
-  const input = plainToolRecord(call.rawInput)
-  return (
-    input !== undefined &&
-    call._meta.is_mcp_tool_call === true &&
-    (!Object.hasOwn(meta, 'tool_params') || isDeepStrictEqual(meta.tool_params, input.arguments))
-  )
+  return Object.keys(meta).every((key) => recognized.includes(key))
 }
 
 export function codexConflictsWithTool(call: ToolCallUpdate, serverName: string, tool: string): boolean {

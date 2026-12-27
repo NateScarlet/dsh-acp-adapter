@@ -4,9 +4,11 @@
  * 表单值会依据协商得到的基础 schema 校验，提交值不会持久化。SDK 目前仍将
  * 这部分协议标记为不稳定，因此未知或格式错误的变体会被拒绝，不做猜测性兼容。
  */
-import type { AcpQuestionItem } from '../../contract/permission-question.ts'
+import { randomUUID } from 'node:crypto'
+import { permissionQuestionTranslation, type AcpQuestionItem } from '../../contract/permission-question.ts'
 import type * as acp from '@agentclientprotocol/sdk'
 import { permissionCopy } from './permission-copy.ts'
+import { elicitationOperation } from './permissions.ts'
 import type { AcpExternalPolicyOutcome } from '../../contract/permission-policy.ts'
 import type { AcpPermissionPresentation } from './events.ts'
 
@@ -169,19 +171,23 @@ function validDefault(
   return false
 }
 
-function fieldViewOf(name: string, item: unknown, required: boolean): AcpElicitationFieldView | undefined {
-  if (!plain(item) || typeof item.type !== 'string') return undefined
-  // ACP v1 form elicitation is intentionally non-sensitive. Credential-shaped
-  // fields must use URL elicitation; never render a password control or accept
-  // a value merely because a caller bypassed the UI.
-  if (
+// This bridge accepts only non-sensitive form answers. Apply the same rule
+// to ordinary forms, paired notes and responses validated after a native ask.
+function sensitiveField(name: string, item: Record<string, unknown>): boolean {
+  const codex = plain(item._meta) ? item._meta.codex : undefined
+  return (
     SENSITIVE_FIELD.test(name) ||
     (typeof item.title === 'string' && SENSITIVE_FIELD.test(item.title)) ||
     (typeof item.description === 'string' && SENSITIVE_FIELD.test(item.description)) ||
     item.sensitive === true ||
-    item.secret === true
+    item.secret === true ||
+    item.isSecret === true ||
+    (plain(codex) && codex.isSecret === true)
   )
-    return undefined
+}
+
+function fieldViewOf(name: string, item: unknown, required: boolean): AcpElicitationFieldView | undefined {
+  if (!plain(item) || typeof item.type !== 'string' || sensitiveField(name, item)) return undefined
   if (item.title !== undefined && item.title !== null && typeof item.title !== 'string') return undefined
   if (item.description !== undefined && item.description !== null && typeof item.description !== 'string')
     return undefined
@@ -296,11 +302,7 @@ function validateValues(
     const schema = properties[item.name] as Record<string, unknown> | undefined
     if (
       schema === undefined ||
-      SENSITIVE_FIELD.test(item.name) ||
-      (typeof schema.title === 'string' && SENSITIVE_FIELD.test(schema.title)) ||
-      (typeof schema.description === 'string' && SENSITIVE_FIELD.test(schema.description)) ||
-      schema.sensitive === true ||
-      schema.secret === true ||
+      sensitiveField(item.name, schema) ||
       Object.prototype.hasOwnProperty.call(out, item.name)
     )
       return undefined
@@ -410,12 +412,15 @@ export interface AcpNativeElicitationDeps {
   readonly userQuestions?: AcpNativeUserQuestionService
   /** The correlated tool uses a separate optional string for each select’s custom answer. */
   readonly pairedQuestion?: 'claude' | 'opencode'
+  readonly customFields?:
+    ReadonlyMap<string, { name: string; other?: string; hideOther?: boolean; copyOtherToNote?: boolean }> | undefined
   /** Available only for verified external permission forms, never arbitrary questions. */
   readonly permissionQuestions?: AcpPermissionQuestionService
   readonly getAgent: () => unknown
   readonly locale?: string
   /** Supplied only by the live host bridge after exact request/call correlation. */
   readonly hostToolName?: string
+  readonly hostToolCall?: acp.ToolCallUpdate
   /** Available only for the verified Codex MCP carrier, against the captured DSH lease. */
   readonly humanQuestionAllowed?: () => boolean
   readonly evaluateOnce?: (agent: unknown) => Promise<AcpExternalPolicyOutcome>
@@ -431,10 +436,82 @@ function displayOptions(options: NonNullable<AcpElicitationFieldView['options']>
   let labels = titles.map((title, index) =>
     titles.indexOf(title) === titles.lastIndexOf(title) ? title : `${title} (${options[index]!.value})`,
   )
-  // A supplied title can itself collide with a disambiguated title. Number the
-  // entire set in that rare case rather than guessing which value was chosen.
-  if (new Set(labels).size !== labels.length) labels = labels.map((label, index) => `${index + 1}. ${label}`)
+  // Mirror DSH submittedLabel. Different localized recommendation suffixes
+  // can collapse to one answer, unless a literal label already owns it.
+  const literal = new Set(labels)
+  const submitted = labels.map((label) => {
+    const short = label.replace(recommendationSuffix, '')
+    return literal.has(short) ? label : short
+  })
+  if (new Set(submitted).size !== labels.length) labels = labels.map((label, index) => `${index + 1}. ${label}`)
   return options.map((option, index) => ({ ...option, label: labels[index]! }))
+}
+
+const recommendationSuffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
+
+type NativeAnswers = Awaited<ReturnType<AcpNativeUserQuestionService['ask']>>
+
+/** The native single-select composer replaces its selection when the user types.
+ * Only ask for a separate choice and note if the user explicitly requests both.
+ * The action label is local to this presentation, never an ACP value.
+ */
+async function askWithOptionalNotes(
+  questions: readonly AcpQuestionItem[],
+  notes: NonNullable<AcpNativeElicitationDeps['customFields']>,
+  required: ReadonlySet<string>,
+  zh: boolean,
+  ask: (questions: readonly AcpQuestionItem[]) => Promise<NativeAnswers>,
+  current: () => boolean,
+): Promise<NativeAnswers | undefined> {
+  const actions = new Map<string, string>()
+  const first = questions.map((question) => {
+    if (!notes.has(question.id) || !question.options) return question
+    const base = zh ? '选择并补充说明' : 'Choose and add a note'
+    const description = zh ? '下一步选择一个选项，再填写说明。' : 'Next, pick an option and enter a note.'
+    const labels = new Set(question.options.map((option) => option.label.replace(recommendationSuffix, '')))
+    let label = base
+    for (let i = 2; labels.has(label); i++) label = `${base} (${i})`
+    actions.set(question.id, label)
+    return { ...question, options: [...question.options, { label, description }] }
+  })
+  const collect = async (batch: readonly AcpQuestionItem[]) => {
+    const { answers } = await ask(batch)
+    if (!current()) return
+    const byId = new Map(answers.map((item) => [item.id, item]))
+    if (byId.size !== answers.length || byId.size !== batch.length || batch.some((q) => !byId.has(q.id))) return
+    return byId
+  }
+  const answers = await collect(first)
+  if (!answers) return
+  const followUp: AcpQuestionItem[] = []
+  for (const question of questions) {
+    const label = actions.get(question.id)
+    const reply = answers.get(question.id)!
+    if (required.has(question.id) && !reply.selected.length && !reply.custom?.trim()) return
+    if (!label || !reply.selected.includes(label)) continue
+    if (reply.selected.length !== 1 || reply.custom?.trim()) return
+    followUp.push(question, {
+      id: notes.get(question.id)!.name,
+      question: zh ? '补充说明' : 'Add a note',
+      header: zh ? '可选' : 'Optional',
+      detail: question.question,
+    })
+  }
+  if (followUp.length) {
+    if (!current()) return
+    const extra = await collect(followUp)
+    if (!extra) return
+    for (const [id, { name }] of notes) {
+      const choice = extra.get(id)
+      if (!choice) continue
+      const note = extra.get(name)!
+      if (note.selected.length || (!choice.selected.length && !choice.custom?.trim() && note.custom?.trim())) return
+      // DSH still allows a typed alternative on the second choice card.
+      const custom = [choice.custom, note.custom].filter((text) => text?.trim()).join('\n\n')
+      answers.set(id, { ...choice, ...(custom && { custom }) })
+    }
+  }
+  return { answers: [...answers.values()] }
 }
 
 /**
@@ -455,10 +532,17 @@ export function createAcpNativeElicitationHandler(
     const zh = deps.locale?.toLowerCase().startsWith('zh') === true
     const scopeTitles: Record<string, string> = zh ? codexScopeTitles.zh : codexScopeTitles.en
     const claude = deps.pairedQuestion === 'claude'
-    const presented = deps.pairedQuestion
-      ? schema.fields.filter((field) => !field.name.endsWith('_custom'))
-      : schema.fields
+    const customFields: AcpNativeElicitationDeps['customFields'] = deps.pairedQuestion
+      ? new Map(
+          schema.fields
+            .filter((field) => field.name.endsWith('_custom'))
+            .map(({ name }) => [name.slice(0, -'_custom'.length), { name }]),
+        )
+      : deps.customFields
+    const hidden = new Set(Array.from(customFields?.values() ?? [], ({ name }) => name))
+    const presented = schema.fields.filter((field) => !hidden.has(field.name))
     const fields = presented.map((field) => {
+      const customField = customFields?.get(field.name)
       const scope =
         params._meta?.codex_approval_kind === 'mcp_tool_call' &&
         field.name === 'persist' &&
@@ -466,7 +550,9 @@ export function createAcpNativeElicitationHandler(
         (field.options?.length ?? 0) > 0 &&
         field.options!.every((option) => Object.hasOwn(scopeTitles, option.value))
       const options = displayOptions(
-        field.options?.map((option) => (scope ? { ...option, title: scopeTitles[option.value]! } : option)) ??
+        field.options
+          ?.filter((option) => !customField?.hideOther || option.value !== customField.other)
+          .map((option) => (scope ? { ...option, title: scopeTitles[option.value]! } : option)) ??
           (field.type === 'boolean'
             ? [
                 { value: 'true', title: zh ? '是' : 'Yes' },
@@ -476,6 +562,7 @@ export function createAcpNativeElicitationHandler(
       )
       return {
         ...field,
+        customField,
         scope,
         question: scope
           ? zh
@@ -485,27 +572,52 @@ export function createAcpNativeElicitationHandler(
         options,
       }
     })
+    // "persist" is a wire field shared by all Codex requests. Never let it
+    // identify a saved selection across operations or simultaneous children.
+    const knownScope =
+      deps.hostToolName !== undefined &&
+      schema.fields.length === 1 &&
+      fields[0]?.scope &&
+      fields[0].options.some((option) => option.value !== 'once')
+    const permissionId = knownScope && deps.permissionQuestions ? `acp-permission:${randomUUID()}` : undefined
+    const operation = (chinese: boolean) =>
+      deps.hostToolName &&
+      deps.hostToolCall &&
+      deps.hostToolCall.toolCallId === (params as { toolCallId?: unknown }).toolCallId
+        ? elicitationOperation(deps.hostToolName, deps.hostToolCall, permissionCopy(chinese ? 'zh' : 'en'))
+        : undefined
+    const toolQuestion = (chinese: boolean) =>
+      chinese
+        ? `允许 Agent 调用 DSH 工具“${deps.hostToolName}”吗？`
+        : `Allow the Agent to use the DSH tool "${deps.hostToolName}"?`
+    const renderScope = (chinese: boolean) => {
+      const heading = toolQuestion(chinese)
+      const evidence = operation(chinese)
+      const titles: Record<string, string> = chinese ? codexScopeTitles.zh : codexScopeTitles.en
+      return {
+        header: chinese ? '授权范围' : 'Approval scope',
+        question: evidence ? `${heading}\n${evidence.facts}` : heading,
+        options: fields[0]!.options.map(({ value }) => ({ label: titles[value]! })),
+      }
+    }
     const questions = fields.map((field, index) => {
       // Only a verified, exact Codex bridge message is replaced. Other agents'
       // explanations remain intact, including any additional approval context.
-      const introduction =
-        deps.hostToolName === undefined
-          ? message
-          : zh
-            ? `允许 Agent 调用 DSH 工具“${deps.hostToolName}”吗？`
-            : `Allow the Agent to use the DSH tool "${deps.hostToolName}"?`
+      const scopeText = permissionId ? renderScope(zh) : undefined
+      const introduction = deps.hostToolName === undefined ? message : (scopeText?.question ?? toolQuestion(zh))
       // Older Claude bridges give typed text precedence over all checked items.
       const customHint =
         claude && field.type === 'array'
-          ? schema.fields.find((item) => item.name === `${field.name}_custom`)?.description
+          ? schema.fields.find((item) => item.name === field.customField?.name)?.description
           : undefined
-      const questionText = field.question.trim()
+      const questionText = permissionId ? introduction : field.question.trim()
       const detailParts: string[] = []
       const seenDetails = new Set<string>()
       for (const part of [
         index === 0 && !(claude && introduction === 'Please answer the following questions.')
           ? introduction
           : undefined,
+        !permissionId && index === 0 ? operation(zh)?.detail : undefined,
         field.description,
         customHint === 'Type your own answer instead of choosing an option above (optional).'
           ? zh
@@ -521,8 +633,17 @@ export function createAcpNativeElicitationHandler(
       }
       const detail = detailParts.join('\n\n')
       return {
-        id: field.name,
-        question: field.question,
+        id: permissionId ?? field.name,
+        question: permissionId ? introduction : field.question,
+        ...(scopeText && {
+          header: scopeText.header,
+          acpTranslation: permissionQuestionTranslation(zh ? 'en' : 'zh', scopeText, renderScope(!zh)),
+        }),
+        ...(knownScope && {
+          acpScopes: field.options.map((option) =>
+            option.value === 'once' ? 'allow_once' : option.value === 'session' ? 'allow_session' : 'allow_always',
+          ),
+        }),
         ...(detail.length === 0 ? {} : { detail }),
         // DSH questions cannot be declared optional; say that Skip is a valid answer.
         ...(field.required || field.scope || claude ? {} : { header: zh ? '可选' : 'Optional' }),
@@ -572,11 +693,22 @@ export function createAcpNativeElicitationHandler(
         // Keep the established singleton once carrier and its batch action.
         !(scope.options.length === 1 && scope.options[0]?.value === 'once')
       const presenter = permissionScope ? (deps.permissionQuestions ?? deps.userQuestions) : deps.userQuestions
-      const answer = await presenter.ask({ questions, agent, ...(signal === undefined ? {} : { signal }) })
-      if (!current()) return { action: 'cancel' }
+      const ask = (batch: readonly AcpQuestionItem[]) =>
+        presenter.ask({ questions: batch, agent, ...(signal === undefined ? {} : { signal }) })
+      const answer = deps.customFields
+        ? await askWithOptionalNotes(
+            questions,
+            deps.customFields,
+            new Set(fields.filter((field) => field.required).map((field) => field.name)),
+            zh,
+            ask,
+            () => current() && deps.humanQuestionAllowed?.() !== false,
+          )
+        : await ask(questions)
+      if (!answer || !current()) return { action: 'cancel' }
       const values: { name: string; value: string | number | boolean | readonly string[] }[] = []
       for (const field of fields) {
-        const item = answer.answers.find((candidate) => candidate.id === field.name)
+        const item = answer.answers.find((candidate) => candidate.id === (permissionId ?? field.name))
         const custom = item?.custom?.trim() ? item.custom : undefined
         if (item === undefined || (item.selected.length === 0 && custom === undefined)) {
           // Permission scope always needs an explicit choice, even when the
@@ -586,13 +718,14 @@ export function createAcpNativeElicitationHandler(
           // Omit ordinary optional fields instead of fabricating an empty value.
           continue
         }
-        if (deps.pairedQuestion && custom !== undefined) {
-          values.push({ name: `${field.name}_custom`, value: custom })
-          if (item.selected.length === 0) continue
+        if (field.customField && custom !== undefined && item.selected.length === 0) {
+          values.push({ name: field.customField.name, value: custom })
+          if (field.customField.other !== undefined) values.push({ name: field.name, value: field.customField.other })
+          continue
         }
         // Enum answers must be explicit displayed choices; never interpret free
         // text as a permission scope or guess from a protocol identifier.
-        if (field.options.length > 0 && custom !== undefined && !deps.pairedQuestion) return { action: 'cancel' }
+        if (field.options.length > 0 && custom !== undefined && !field.customField) return { action: 'cancel' }
         if (field.type !== 'array' && item.selected.length > 1) return { action: 'cancel' }
         const selected: string[] = []
         for (const label of item.selected) {
@@ -604,12 +737,17 @@ export function createAcpNativeElicitationHandler(
           if (!match && deps.hostToolName === undefined && params._meta?.codex_approval_kind === undefined) {
             // DSH submits the shorter label for ordinary questions. Restore
             // only a unique choice and keep tool approvals exact.
-            const suffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
-            const matches = field.options.filter((option) => option.label.replace(suffix, '') === label)
+            const matches = field.options.filter((option) => option.label.replace(recommendationSuffix, '') === label)
             if (matches.length === 1) match = matches[0]
           }
           if (!match) return { action: 'cancel' }
           selected.push(match.value)
+        }
+        if (field.customField) {
+          const other =
+            field.customField.copyOtherToNote && selected[0] === field.customField.other ? selected[0] : undefined
+          const note = [other, custom].filter(Boolean).join('\n\n')
+          if (note) values.push({ name: field.customField.name, value: note })
         }
         if (field.type === 'array') values.push({ name: field.name, value: selected })
         else if (field.type === 'boolean') {

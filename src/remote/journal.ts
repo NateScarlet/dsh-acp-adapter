@@ -23,7 +23,10 @@ import type {
 
 export class SessionJournal {
   constructor(
-    private readonly resolved: Pick<ResolvedDeps, 'activityTimeline' | 'activityReadStatus' | 'auditTimeline'>,
+    private readonly resolved: Pick<
+      ResolvedDeps,
+      'activityTimeline' | 'activityReadStatus' | 'auditTimeline' | 'sessionDeletion'
+    >,
     private readonly access: RemoteAccess,
   ) {}
 
@@ -114,45 +117,55 @@ export class SessionJournal {
         hasMore,
       }
     }
-    if (snapshotHead !== null) {
-      if (request?.recent) {
-        if (!source.recentStart) throw acpRemoteFailure('config', 'Recent audit export is unavailable')
-        afterSeq = source.recentStart(sessionId, snapshotHead)
-      }
-      const page = await source.scanPage(sessionId, afterSeq, limit, snapshotHead)
-      if (
-        page.scannedThrough < afterSeq ||
-        page.scannedThrough > snapshotHead ||
-        page.unreadableRecords > page.scannedRecords ||
-        page.entries.length + page.unreadableRecords !== page.scannedRecords ||
-        page.scannedRecords > limit ||
-        (page.hasMore && page.scannedRecords === 0)
-      )
-        throw badRequest('ACP audit snapshot page is invalid')
-      return {
-        sessionId,
-        entries: page.entries,
-        ...(request?.recent ? { omittedEarlier: afterSeq > 0 } : {}),
-        snapshotHead,
-        scannedThrough: page.scannedThrough,
-        scannedRecords: page.scannedRecords,
-        unreadableRecords: page.unreadableRecords,
-        nextCursor: page.hasMore ? page.scannedThrough : null,
-        hasMore: page.hasMore,
-      }
+    if (request?.recent && snapshotHead !== null) {
+      if (!source.recentStart) throw acpRemoteFailure('config', 'Recent audit export is unavailable')
+      afterSeq = source.recentStart(sessionId, snapshotHead)
     }
-    const entries = await source.list(sessionId, afterSeq, limit, snapshotHead ?? undefined)
-    const lastSeq = entries.at(-1)?.seq ?? afterSeq
-    const hasMore = entries.length === limit && (await source.hasMore(sessionId, lastSeq, snapshotHead ?? undefined))
+    // A malformed record is still a physical row, including when it is the lookahead.
+    // Live reads share the export scanner but do not pin the head across requests.
+    const upper = snapshotHead ?? Number.MAX_SAFE_INTEGER
+    const page = await source.scanPage(sessionId, afterSeq, limit, upper)
+    if (
+      page.scannedThrough < afterSeq ||
+      page.scannedThrough > upper ||
+      page.unreadableRecords > page.scannedRecords ||
+      page.entries.length + page.unreadableRecords !== page.scannedRecords ||
+      page.scannedRecords > limit ||
+      (page.hasMore && (page.scannedRecords === 0 || page.scannedThrough === afterSeq))
+    )
+      throw badRequest('ACP audit page is invalid')
     return {
       sessionId,
-      entries,
+      entries: page.entries,
+      ...(request?.recent ? { omittedEarlier: afterSeq > 0 } : {}),
       snapshotHead,
-      scannedThrough: lastSeq,
-      scannedRecords: null,
-      unreadableRecords: 0,
-      nextCursor: hasMore ? lastSeq : null,
-      hasMore,
+      scannedThrough: page.scannedThrough,
+      scannedRecords: snapshotHead === null ? null : page.scannedRecords,
+      unreadableRecords: page.unreadableRecords,
+      nextCursor: page.hasMore ? page.scannedThrough : null,
+      hasMore: page.hasMore,
+    }
+  }
+
+  /** Current activity lives in its own journal. A migrated row may name a
+   * different original owner. Never let one session grant stand in for both. */
+  private requireOwner(sessionId: string, owner: string | undefined): void {
+    if (owner === undefined || owner === sessionId) return
+    validateSessionId(owner)
+    this.access.requireReadable(owner)
+  }
+
+  private requireRows(sessionId: string, rows: readonly AcpActivityView[], requestedOwner?: string): void {
+    this.access.requireReadable(sessionId)
+    // An empty filtered page still carries its owner's watermark.
+    this.requireOwner(sessionId, requestedOwner)
+    let checked = requestedOwner ?? sessionId
+    for (const row of rows) {
+      const owner = row.ownerDshSessionId
+      if (row.dshSessionId !== sessionId || !owner) throw badRequest('ACP activity journal identity is invalid')
+      if (owner === sessionId || owner === checked) continue
+      this.requireOwner(sessionId, owner)
+      checked = owner
     }
   }
 
@@ -169,8 +182,10 @@ export class SessionJournal {
     if (source === null) throw acpRemoteFailure('config', 'ACP activity history is unavailable on this host')
     const limit = request?.limit ?? 100
     validateActivityReadRequest(limit, request?.filter)
+    this.requireOwner(sessionId, request?.filter?.ownerDshSessionId)
     const activities = await source.snapshot(sessionId, limit, request?.filter)
     const head = await source.head(sessionId, request?.filter)
+    this.requireRows(sessionId, activities, request?.filter?.ownerDshSessionId)
     return { sessionId, activities: activities.map(activitySummary), head }
   }
 
@@ -191,6 +206,7 @@ export class SessionJournal {
     }
     const limit = request.limit ?? 100
     validateActivityReadRequest(limit, filter)
+    this.requireOwner(sessionId, filter.ownerDshSessionId)
     if (!request.ownerDshSessionId || !request.promptAnchorMessageId)
       throw badRequest('ACP activity window identity is invalid')
     const after = request.afterActivitySeq ?? 0
@@ -204,6 +220,7 @@ export class SessionJournal {
       throw badRequest('ACP activity window cursor is invalid')
     const rows = await source.currentPage(sessionId, after, limit + 1, filter, head, afterId)
     signal?.throwIfAborted()
+    this.requireRows(sessionId, rows, filter.ownerDshSessionId)
     return { sessionId, head, ...windowPage(rows, limit) }
   }
 
@@ -234,6 +251,7 @@ export class SessionJournal {
       if (!promptAnchorMessageId) throw badRequest('ACP activity window identity is invalid')
       validateActivityReadRequest(limit, { ownerDshSessionId, promptAnchorMessageId })
     }
+    this.requireOwner(sessionId, ownerDshSessionId)
     const head = await source.head(sessionId)
     const windows = []
     for (const promptAnchorMessageId of anchors) {
@@ -242,6 +260,11 @@ export class SessionJournal {
       windows.push({ promptAnchorMessageId, ...windowPage(rows, limit) })
     }
     signal?.throwIfAborted()
+    this.requireRows(
+      sessionId,
+      windows.flatMap((window) => window.activities),
+      ownerDshSessionId,
+    )
     return { sessionId, head, windows }
   }
 
@@ -263,6 +286,7 @@ export class SessionJournal {
       !request.ownerDshSessionId
     )
       throw badRequest('ACP activity detail identity is invalid')
+    this.requireOwner(sessionId, request.ownerDshSessionId)
     const [row] = await source.page(sessionId, request.revisionSeq - 1, 1)
     signal?.throwIfAborted()
     if (
@@ -274,6 +298,7 @@ export class SessionJournal {
     ) {
       throw badRequest('ACP activity detail revision is unavailable')
     }
+    this.requireRows(sessionId, [row])
     return row
   }
 
@@ -300,6 +325,7 @@ export class SessionJournal {
     const limit = request?.limit ?? 100
     if (!Number.isSafeInteger(afterRevision) || afterRevision < 0) throw badRequest('ACP activity cursor is invalid')
     validateActivityReadRequest(limit, request?.filter)
+    this.requireOwner(sessionId, request?.filter?.ownerDshSessionId)
     const requestedHead = request?.snapshotHead
     if (requestedHead !== undefined && (!Number.isSafeInteger(requestedHead) || requestedHead < 0))
       throw badRequest('ACP activity snapshot head is invalid')
@@ -331,6 +357,7 @@ export class SessionJournal {
     const head = snapshotHead ?? (await source.head(sessionId, request?.filter))
     const hasMore =
       snapshotHead === undefined ? activities.length === limit && lastRevision < head : lastRevision < snapshotHead
+    this.requireRows(sessionId, activities, request?.filter?.ownerDshSessionId)
     return {
       sessionId,
       activities: activities.map(activitySummary),
@@ -357,6 +384,7 @@ export class SessionJournal {
     signal: AbortSignal,
   ): AsyncIterable<AcpActivityJournalFrame> {
     validateSessionId(sessionId)
+    this.access.requireReadable(sessionId)
     if (this.resolved.activityReadStatus !== null) {
       let status: 'owned' | 'binding-pending' | 'denied'
       try {
@@ -376,6 +404,9 @@ export class SessionJournal {
       throw acpRemoteFailure('config', 'ACP activity live stream is unavailable on this host')
     const limit = request?.limit ?? 100
     validateActivityReadRequest(limit, request?.filter)
+    this.requireOwner(sessionId, request?.filter?.ownerDshSessionId)
+    using observer = this.resolved.sessionDeletion?.observe(sessionId)
+    if (observer) signal = AbortSignal.any([signal, observer.signal])
     const queue: AcpActivityView[] = []
     let wake: (() => void) | undefined
     let closed = false
@@ -418,12 +449,15 @@ export class SessionJournal {
         if (signal.aborted) return
       }
       activities.sort((left, right) => left.activitySeq - right.activitySeq)
+      if (signal.aborted) return
+      this.requireRows(sessionId, activities, request?.filter?.ownerDshSessionId)
       yield { type: 'opened', cursor: openingHead, activities, head: openingHead }
       while (!signal.aborted) {
-        while (queue.length > 0) {
+        while (queue.length > 0 && !signal.aborted) {
           const activity = queue.shift()!
           if (activity.revisionSeq <= lastDeliveredRevision) continue
           lastDeliveredRevision = activity.revisionSeq
+          this.requireRows(sessionId, [activity], request?.filter?.ownerDshSessionId)
           yield { type: 'entry', activity }
         }
         if (signal.aborted) break

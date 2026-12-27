@@ -3,6 +3,7 @@ import { supportsLocalApprovalReview } from '../../../src/contract/approval-revi
 // Legacy options, permission/elicitation brokers, and model-switch endpoints
 // are intentionally not part of the public Remote contract anymore.
 
+import { devinCatalogCommand } from '../../e2e/live-devin-environment.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -70,6 +71,41 @@ function service(extra: Partial<AcpRemoteServiceDeps> = {}) {
 }
 
 describe('AcpRemoteService current public surface', () => {
+  it('shares only confirmed per-model effort values with settings and drops them on a launch change', async () => {
+    const levels = (id: string) => [
+      {
+        type: 'select' as const,
+        id: 'thought_level',
+        name: 'Thinking',
+        currentValue: id,
+        options: [{ value: id, name: id }],
+      },
+    ]
+    const snapshot: AcpProbeSnapshotLike = {
+      key: PROBE.key,
+      at: 1,
+      result: {
+        kind: 'ok',
+        models: [
+          { id: ACP_CURRENT_CONFIG_MODEL_ID },
+          { id: acpDeclaredModelRoute('dsh-acp:fast') },
+          { id: 'absent' },
+          { id: 'none' },
+        ],
+        configOptions: levels('provider-only'),
+        modelConfigOptions: { 'dsh-acp:fast': levels('fast-only'), none: [] },
+      },
+    }
+    const { instance } = service({ registry: registry(undefined, { 'acp-devin': snapshot }) })
+    expect((await instance.health()).providers[0]?.reasoningGroups).toEqual([
+      { models: [{ id: 'dsh-acp:fast', name: 'dsh-acp:fast' }], efforts: [{ id: 'fast-only', name: 'fast-only' }] },
+    ])
+    const replaced = service({
+      registry: registry({ devin: { ...DEVIN, env: { HOME: 'changed' } } }, { 'acp-devin': snapshot }),
+    }).instance
+    expect((await replaced.health()).providers[0]?.reasoningGroups).toBeUndefined()
+  })
+
   it('offers only cached named models on a supported local Devin profile', async () => {
     const source = { ...DEVIN, runtime: 'devin' as const }
     const cloud = { ...source, args: ['acp', '--cloud'] }
@@ -105,7 +141,6 @@ describe('AcpRemoteService current public surface', () => {
       expect(local.devinReviewModels).toBeUndefined()
     }
     expect(rows.find((row) => row.id === 'remote')!.devinReviewModels).toBeUndefined()
-    expect(local.reviewVersionUnsupported).toBeUndefined()
     const unavailable: Array<AcpProbeSnapshotLike | undefined> = [
       undefined,
       { ...snap, key: 'another-profile' },
@@ -117,7 +152,6 @@ describe('AcpRemoteService current public surface', () => {
     for (const snapshot of unavailable) {
       const row = (await check(snapshot, true).health()).providers[0]
       expect(row?.devinReviewModels).toBeUndefined()
-      expect(row?.reviewVersionUnsupported).toBeUndefined()
     }
     for (const version of ['3000.14.30820', '3000.16.16', 'unknown', '']) {
       const samePeer = { ...snap, result: { ...snap.result, agentInfo: { ...handshake, version } } }
@@ -125,7 +159,6 @@ describe('AcpRemoteService current public surface', () => {
       expect(row?.probe.status).toBe('ok')
       expect(row?.devinReviewModels).toEqual(local.devinReviewModels)
       expect(row?.reviewIdentity).toEqual(local.reviewIdentity)
-      expect(row?.reviewVersionUnsupported).toBeUndefined()
       expect((await check(samePeer, false).health()).providers[0]?.devinReviewModels).toBeUndefined()
     }
     const empty = { ...snap, result: { ...snap.result, models: [{ id: ACP_CURRENT_CONFIG_MODEL_ID }] } }
@@ -177,8 +210,6 @@ describe('AcpRemoteService current public surface', () => {
     expect(one?.openCodeReviewModels).toEqual(
       supportsLocalApprovalReview(process.platform) ? [{ id: 'work/fast', name: 'work/fast' }] : undefined,
     )
-    expect(one?.reviewVersionUnsupported).toBeUndefined()
-    expect(two?.reviewVersionUnsupported).toBeUndefined()
     expect(two?.openCodeReviewModels).toEqual(one?.openCodeReviewModels)
     expect(one?.devinReviewModels).toBeUndefined()
     expect(JSON.stringify([one, two])).not.toContain('test-secret')
@@ -236,6 +267,55 @@ describe('AcpRemoteService current public surface', () => {
       }
     },
   )
+
+  it('discards a replaced launcher before its version fallback and keeps other rechecks', async () => {
+    const lookup = Promise.withResolvers<boolean>()
+    const started = Promise.withResolvers<void>()
+    const profiles = { devin: DEVIN, other: { ...DEVIN, command: 'other-agent' } }
+    const queryVersion = vi.fn(async () => '1.2.3')
+    const modelsChanged = vi.fn()
+    const { instance } = service({
+      registry: { ...registry(profiles, {}), modelsChanged },
+      checkExecutable: async (command) => {
+        if (command !== 'devin') return true
+        started.resolve()
+        return lookup.promise
+      },
+      queryVersion,
+    })
+    const health = instance.health({ recheck: true })
+    await started.promise
+    profiles.devin = { ...DEVIN, command: 'replacement' }
+    lookup.resolve(true)
+    const { providers } = await health
+    expect(queryVersion).toHaveBeenCalledExactlyOnceWith('other-agent', {}, expect.any(AbortSignal))
+    expect(providers).toMatchObject([{ id: 'other', version: '1.2.3' }])
+    expect(modelsChanged).toHaveBeenCalledExactlyOnceWith(['other'])
+  })
+
+  it('drops a late version if the same launcher was removed and installed again', async () => {
+    const started = Promise.withResolvers<void>()
+    const version = Promise.withResolvers<string>()
+    const modelsChanged = vi.fn()
+    let generation = 'original'
+    const { instance } = service({
+      registry: {
+        ...registry({ devin: DEVIN }, {}),
+        registeredProviderGenerations: () => ({ 'acp-devin': generation }),
+        modelsChanged,
+      },
+      queryVersion: () => {
+        started.resolve()
+        return version.promise
+      },
+    })
+    const health = instance.health({ recheck: true, agentId: 'devin' })
+    await started.promise
+    generation = 'reinstalled'
+    version.resolve('1.2.3')
+    expect((await health).providers).toEqual([])
+    expect(modelsChanged).not.toHaveBeenCalled()
+  })
 
   it('never starts a version fallback after disable during executable lookup', async () => {
     const lookup = Promise.withResolvers<boolean>()
@@ -406,6 +486,20 @@ describe('AcpRemoteService current public surface', () => {
     expect(next?.checking).toBeUndefined()
     expect(next?.state).toBe('saved-unverified')
     expect(launch).not.toHaveBeenCalled()
+  })
+
+  it('reads the saved Devin catalog command without re-probing or falling back to another profile', async () => {
+    const probe = vi.fn(async () => [])
+    const { instance } = service({
+      registry: {
+        ...registry({ alpha: DEVIN, devin: { ...DEVIN, command: 'devin-work' } }),
+        probeCacheFor: () => ({ probeSnapshot: () => undefined, invalidateProbe: vi.fn(), listModels: probe }),
+      },
+    })
+
+    await expect(devinCatalogCommand(instance, 'devin')).resolves.toBe('devin-work')
+    await expect(devinCatalogCommand(instance, 'missing')).rejects.toThrow('Missing Devin catalog profile')
+    expect(probe).not.toHaveBeenCalled()
   })
 
   it('publishes rechecked models only after the probe settles, including failures; read-only health does not refresh', async () => {
@@ -689,6 +783,7 @@ describe('AcpRemoteService current public surface', () => {
       'recoveryFollow',
       'recoverySnapshot',
       'registerNativeFork',
+      'renameAgent',
       'restoreHandoffSource',
       'retryModelSwitchInput',
       'retryOriginal',

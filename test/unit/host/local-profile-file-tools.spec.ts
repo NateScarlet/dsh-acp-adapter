@@ -9,6 +9,28 @@ import {
 import type { AcpAgentConfig } from '../../../src/contract/agent-config.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 
+it('keeps manual account support separate from native file permissions for every renamed launcher', async () => {
+  const { seam } = await sharedTestSubprocess()
+  const local = { ok: true, seam: { ...seam, localExecution: true } } as const
+  const cwd = process.cwd()
+  const profile: AcpAgentConfig = {
+    name: 'Team',
+    runtime: 'codex',
+    command: 'team-agent',
+    args: [],
+    env: { DEFAULT_AUTH_REQUEST: '', MODEL_PROVIDER: '', CODEX_CONFIG: '' },
+    nativeFileTools: ['read'],
+    nativeFileWorkspaces: [cwd],
+  }
+  expect(localProfileFileTools('work', { ...profile, command: 'codex-acp' }, local, cwd)).toEqual(['read'])
+  const { runtime: _, ...implicit } = profile
+  for (const runtime of ['codex', 'claude', 'devin', 'antigravity'] as const) {
+    const args = runtime === 'devin' || runtime === 'antigravity' ? ['acp'] : []
+    expect(localProfileFileTools('work', { ...profile, runtime, args }, local, cwd)).toBeUndefined()
+    expect(localProfileFileTools(runtime, { ...implicit, args }, local, cwd)).toBeUndefined()
+  }
+})
+
 it('requires a direct local launch and the exact selected directory, resolving project aliases', async () => {
   const root = await mkdtemp(join(tmpdir(), 'acp-native-file-profile-'))
   try {

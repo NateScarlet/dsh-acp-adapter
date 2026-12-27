@@ -58,8 +58,13 @@ export interface AcpStubAgentConfig {
    * Catalog metadata never grants runtime behavior. Unknown profiles use generic ACP.
    */
   runtime?: AcpConfiguredRuntime
+  /** Explicit opt-in for a custom launcher that always uses one local login. */
+  autoRefreshAccount?: boolean
   /** Registry identity for display metadata only; never grants runtime behavior. */
   catalogId?: string
+  /** Picker defaults use raw ACP effort and model IDs, subject to the model's advertised options. */
+  defaultReasoningEffort?: string
+  modelDefaultReasoningEfforts?: Record<string, string>
   /** Optional review model when AI approval is enabled. By default, use the confirmed session model. */
   openCodeReviewModel?: string
   /** DSH tools explicitly allowed for the listed local OpenCode projects. */
@@ -79,9 +84,7 @@ export function acpProbeConfigKey<
   C extends Pick<AcpStubAgentConfig, 'command' | 'args' | 'env'> & { readonly runtime?: AcpConfiguredRuntime },
 >(config: C): string {
   const envKeys = Object.keys(config.env).sort()
-  const envHashes = Object.entries(config.env)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, value]) => [key, shortSecretHash(value)])
+  const envHashes = envKeys.map((key) => [key, shortSecretHash(config.env[key]!)])
   return JSON.stringify({
     command: config.command,
     args: config.args,

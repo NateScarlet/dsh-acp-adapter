@@ -230,6 +230,39 @@ describe('ACP presentation normalization into native tool blocks', () => {
     },
   )
 
+  it('never lets the native write fallback infer a creation from proposed content alone', () => {
+    const args = { file_path: 'existing.txt', content: 'after' }
+    const detail = { toolKind: 'edit', toolName: 'write', rawInput: args, rawOutput: 'saved' }
+    const diff = { path: args.file_path, oldText: null, newText: args.content }
+    const display = { diffs: [diff] }
+    for (const block of [
+      normalize(detail),
+      normalize({ ...detail, rawInput: { server: 'dsh', tool: 'write', arguments: args } }),
+      normalize(detail, { display }),
+      normalize(detail, { display: { diffs: [{ ...diff, newText: '[truncated]' }] } }),
+    ]) {
+      expect(block).toMatchObject({ name: 'ACP · write', content: [{ type: 'text', text: 'saved' }] })
+      expect('meta' in block ? block.meta : undefined).toBeUndefined()
+    }
+    expect(normalize({ ...detail, content: [{ type: 'diff', ...diff }] }, { display })).toMatchObject({
+      name: 'write',
+      meta: display,
+    })
+    expect(normalize(detail, { display: { ...display, hostFileTool: 'write' } })).toMatchObject({
+      name: 'write',
+      meta: display,
+    })
+  })
+
+  it('keeps the confirmed write title when DSH returns overwrite hunks', () => {
+    const diffs = [{ path: 'file.ts', oldText: 'old', newText: 'new' }]
+    expect(normalize({}, { display: { diffs, hostFileTool: 'write' } })).toMatchObject({
+      name: 'write',
+      meta: { diffs },
+    })
+    expect(normalize({ rawOutput: { hostFileTool: 'write' } }, { display: { diffs } })).toMatchObject({ name: 'edit' })
+  })
+
   it.each(['Edit', 'Write'])(
     'keeps verified Claude %s failures as file operations with the complete real error',
     (tool) => {
@@ -353,6 +386,66 @@ describe('ACP presentation normalization into native tool blocks', () => {
     expect(block).toMatchObject({
       call: { name: 'send_message', argsRaw: '{"target":"repo-codex","message":"Review this repository"}' },
       content: [{ type: 'text', text: 'queued' }],
+    })
+  })
+
+  it.each(['pwsh', 'bash'])(
+    'keeps a %s background handoff and subsequent notes readable without inferring success',
+    (toolName) => {
+      const output = 'progress\n[still running after 1.5ms; moved to background job build-1]'
+      const note = 'DSH has queued input for your next step.'
+      const detail = {
+        toolName,
+        toolKind: 'execute',
+        rawInput: { command: 'npm test', description: 'Run tests' },
+        content: [output, note].map((text) => ({ type: 'content', content: { type: 'text', text } })),
+      }
+      const block = nativeActivityToolBlock(
+        { ...row, rawDetail: JSON.stringify(detail) },
+        undefined,
+        undefined,
+        (key) => key,
+      )
+      expect(block).toMatchObject({
+        call: { name: `ACP · ${toolName}`, argsRaw: JSON.stringify(detail.rawInput) },
+        content: [{ type: 'text', text: `${output}\n${note}` }],
+        isError: false,
+      })
+      const failed = nativeActivityToolBlock(
+        { ...row, rawDetail: JSON.stringify({ ...detail, exitCode: 2 }) },
+        undefined,
+        undefined,
+        (key) => key,
+      )
+      expect(failed).toMatchObject({
+        call: { name: toolName },
+        content: [{ type: 'text', text: `${output}\n${note}\n[exit code: 2]` }],
+      })
+    },
+  )
+
+  it.each(['bash', 'pwsh'])('does not headline a failed %s run with its first passing assertion', (toolName) => {
+    const stdout = '✔ empty cart\n✖ paid orders include zero-cent checkouts\nℹ fail 1'
+    const detail = {
+      toolName,
+      toolKind: 'execute',
+      rawInput: { command: 'node --test' },
+      rawOutput: { exitCode: 1, formatted_output: stdout },
+    }
+    expect(normalize(detail, { status: 'failed' })).toMatchObject({
+      name: toolName,
+      isError: true,
+      content: [{ type: 'text', text: '[exit code: 1] ✖ paid orders include zero-cent checkouts\n' + stdout }],
+    })
+    expect(normalize({ ...detail, rawOutput: { exitCode: 0, formatted_output: stdout } })).toMatchObject({
+      isError: false,
+      content: [{ type: 'text', text: stdout + '\n[exit code: 0]' }],
+    })
+    expect(
+      normalize({ ...detail, rawOutput: { exitCode: 7, formatted_output: 'ERR-7' } }, { status: 'failed' }),
+    ).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: '[exit code: 7]\nERR-7' }],
     })
   })
 

@@ -14,6 +14,7 @@ vi.mock('../../../src/runtime/process/executable-version.ts', () => ({ queryExec
 const identity = { user: 'fixture-user', team: 'fixture-team', plan: 'Pro' }
 const endpoint = 'https://server.codeium.com'
 const profile = { name: 'Devin', command: 'devin', args: ['acp'], env: {} }
+const resolveExecutable = async (command: string) => join(tmpdir(), command)
 const planStatus = {
   planInfo: { planName: 'Pro' },
   dailyQuotaRemainingPercent: 0,
@@ -45,6 +46,7 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'acp-devin-quota-'))
   vi.stubEnv('APPDATA', dir)
   vi.stubEnv('XDG_DATA_HOME', dir)
+  vi.stubEnv('PATH', dir)
   await mkdir(join(dir, 'devin'))
   file = join(dir, 'devin', 'credentials.toml')
   await writeFile(file, keyText)
@@ -168,24 +170,22 @@ it('distinguishes omitted buckets, hidden buckets, exact zero and large balances
   ).toBeUndefined()
 })
 
+function authProcess(output: string) {
+  return {
+    stdin: new PassThrough(),
+    stdout: new PassThrough().end(output),
+    stderr: new PassThrough().end(),
+    done: Promise.resolve({ exitCode: 0, signal: null }),
+    terminate: vi.fn(),
+    waitForExit: async () => true,
+  }
+}
+
 it('keeps a legacy passive read plan-only and lets an explicit click upgrade a pending check', async () => {
   mockHttp(status())
-  const spawn = vi.fn(() => {
-    const stdout = new PassThrough(),
-      stderr = new PassThrough()
-    stdout.end(auth())
-    stderr.end()
-    return {
-      stdin: new PassThrough(),
-      stdout,
-      stderr,
-      done: Promise.resolve({ exitCode: 0, signal: null }),
-      terminate: vi.fn(),
-      waitForExit: async () => true,
-    }
-  })
+  const spawn = vi.fn(() => authProcess(auth()))
   const reader = new AccountUsageService(
-    { ok: true, seam: { spawn, resolveExecutable: vi.fn(), localExecution: true } },
+    { ok: true, seam: { spawn, resolveExecutable, localExecution: true } },
     () =>
       new Map([
         ['devin', profile],
@@ -208,20 +208,9 @@ it('keeps a legacy passive read plan-only and lets an explicit click upgrade a p
 
 it('retains the original observation time on a temporary outage and withdraws old quota on team switch or access failure', async () => {
   let output = auth()
-  const spawn = vi.fn(() => {
-    const stdout = new PassThrough()
-    stdout.end(output)
-    return {
-      stdin: new PassThrough(),
-      stdout,
-      stderr: new PassThrough(),
-      done: Promise.resolve({ exitCode: 0, signal: null }),
-      terminate: vi.fn(),
-      waitForExit: async () => true,
-    }
-  })
+  const spawn = vi.fn(() => authProcess(output))
   const reader = new AccountUsageService(
-    { ok: true, seam: { spawn, resolveExecutable: vi.fn(), localExecution: true } },
+    { ok: true, seam: { spawn, resolveExecutable, localExecution: true } },
     () => new Map([['devin', profile]]),
   )
   const peek = () => reader.read('devin', false, true)
@@ -256,27 +245,41 @@ it('retains the original observation time on a temporary outage and withdraws ol
   }
 })
 
-it('uses the verified Devin endpoint for automatic reads and retains only a verified prior snapshot on temporary failure', async () => {
+it('allows a legacy Devin launcher to read matching quota only on a click', async () => {
+  const spawn = vi.fn(() => authProcess(auth()))
+  const reader = new AccountUsageService(
+    { ok: true, seam: { spawn, localExecution: true, resolveExecutable } },
+    () => new Map([['devin', { ...profile, command: 'team-devin', autoRefreshAccount: true }]]),
+  )
+  try {
+    mockHttp(status())
+    for (const value of [await reader.read('devin', false), await reader.read('devin', false, false, true)])
+      expect(value.windows).toEqual([])
+    expect(spawn).not.toHaveBeenCalled()
+    expect(await reader.read('devin', true)).toMatchObject({
+      plan: 'Pro',
+      windows: [{ remainingPercent: 0 }, { remainingPercent: 73.4 }],
+    })
+    expect((await reader.read('devin', false, true)).windows).toEqual([])
+    expect(send).toHaveBeenCalledOnce()
+  } finally {
+    await reader.close()
+  }
+})
+
+it.each(['devin', 'team-devin'])('verifies the login and refreshes quota via %s', async (command) => {
   const now = 1_890_000_000_000
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
   let output = auth()
-  const spawn = vi.fn(() => {
-    const stdout = new PassThrough()
-    stdout.end(output)
-    return {
-      stdin: new PassThrough(),
-      stdout,
-      stderr: new PassThrough(),
-      done: Promise.resolve({ exitCode: 0, signal: null }),
-      terminate: vi.fn(),
-      waitForExit: async () => true,
-    }
-  })
+  const spawn = vi.fn(() => authProcess(output))
   const reader = new AccountUsageService(
-    { ok: true, seam: { spawn, localExecution: true, resolveExecutable: vi.fn() } },
+    { ok: true, seam: { spawn, localExecution: true, resolveExecutable } },
     () =>
       new Map([
-        ['devin', profile],
+        [
+          'devin',
+          { ...profile, command, ...(command !== 'devin' && { runtime: 'devin' as const, autoRefreshAccount: true }) },
+        ],
         ['override', { ...profile, env: { DEVIN_API_KEY: 'test' } }],
       ]),
   )
@@ -297,6 +300,10 @@ it('uses the verified Devin endpoint for automatic reads and retains only a veri
     })
     expect(await automatic()).toEqual(first)
     expect(spawn).toHaveBeenCalledOnce()
+    const exe = join(tmpdir(), command + (process.platform === 'win32' ? '.exe' : ''))
+    expect(spawn).toHaveBeenCalledWith(
+      expect.objectContaining({ argv: [exe, 'auth', 'status', '--process-model', 'in-process'] }),
+    )
     expect(send).toHaveBeenCalledTimes(1)
     expect(send.mock.calls[0]![0]).toBe(endpoint + '/exa.seat_management_pb.SeatManagementService/GetUserStatus')
     clock.mockReturnValue(now + ACCOUNT_AUTO_REFRESH_MS)

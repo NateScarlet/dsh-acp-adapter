@@ -3,6 +3,7 @@ import {
   accountIndicator,
   accountLabels,
   accountNotice,
+  accountQueryNotice,
   accountUsageSummary,
 } from '../../../src/client/ui/AccountUsageRow.ts'
 import { en, zh } from '../../../src/client/ui/locales.ts'
@@ -80,6 +81,7 @@ it.each([
     remaining: t('accountRemaining', { amount: '50.5%' }),
   })
   expect(result.windows[2]?.reset).toContain(language === 'zh' ? '重置' : 'Resets')
+  expect(result.windows[2]?.reset).toMatch(/GMT|UTC/)
   expect(result.windows[3]?.label).toBe('gemini-weekly')
   expect(result.windows[4]?.label).toBe('Code Review · ' + t('accountHours', { hours: 5 }))
   expect(result.windows[5]?.label).toBe('Code Review · ' + t('accountWeekly'))
@@ -180,6 +182,17 @@ it.each([
   const windows = [{ key: 'primary', minutes: 300, remainingPercent: 0, resetsAt: null }]
   expect(accountNotice({ ...codex, windows }, t)).toBeNull()
   expect(accountNotice({ ...codex, windows, plan: null }, t)).toBe(copy.accountPlanNotReported)
+  const stale = { ...codex, windows, status: 'partial', stale: true, reason: 'quota-failed' } as const
+  expect(accountQueryNotice({ phase: 'idle' }, t)).toBeNull()
+  expect(accountQueryNotice({ phase: 'reading' }, t)).toBe(copy.accountReading)
+  const available = { ...codex, status: 'available', plan: null, checkedAt: null } as const
+  expect(accountQueryNotice({ phase: 'reading', view: available }, t)).toBe(copy.accountReading)
+  expect(accountQueryNotice({ phase: 'done', view: available }, t)).toBeNull()
+  expect(accountQueryNotice({ phase: 'reading', view: stale }, t)).toBe(copy.accountUpdating)
+  expect(accountQueryNotice({ phase: 'done', view: stale }, t)).toBe(copy.accountStale)
+  expect(accountQueryNotice({ phase: 'unverified' }, t)).toBe(copy.accountUnverified)
+  expect(accountQueryNotice({ phase: 'expired' }, t)).toBe(copy.accountExpired)
+  expect(accountQueryNotice({ phase: 'failed' }, t)).toBe(copy.accountUnavailable)
 })
 
 it('shows only an applicable short window and separates seat, add-on and count-only limits', () => {
@@ -192,6 +205,14 @@ it('shows only an applicable short window and separates seat, add-on and count-o
   const summary = (...windows: AcpAccountUsageView['windows']) =>
     accountIndicator({ ...base, windows }, 'normal', t, 'en')
   expect(summary(seat, extra, daily, hourly)).toMatchObject({ period: '5h', amount: '0%', value: 0 })
+  const weekly = { ...daily, minutes: 10080, remainingPercent: 0, resetsAt: 1894154400000 }
+  const available = { ...hourly, remainingPercent: 80 }
+  expect(summary(available, weekly)).toMatchObject({ period: 'Weekly', amount: '0%' })
+  expect(summary(available, { ...weekly, resetsAt: null })?.value).toBe(0)
+  expect(summary({ ...hourly, resetsAt: 1893753720000 }, weekly)?.period).toBe('Weekly')
+  expect(summary(available, { ...extra, remainingPercent: 0 })?.value).toBe(80)
+  expect(summary(weekly, { ...seat, remainingPercent: 0 })?.period).toBe('Seat')
+  expect(summary(available, { ...weekly, remainingPercent: null, remainingCount: 0 })?.amount).toBe('0')
   expect(summary({ ...seat, remainingPercent: 0 }, daily)).toMatchObject({ period: 'Seat', amount: '0%' })
   expect(summary(seat, extra)).toMatchObject({ period: 'Seat', amount: '81%' })
   expect(summary(extra, { ...seat, key: 'individualLimit:1', bucketName: 'Review' })).toBeUndefined()
@@ -211,4 +232,56 @@ it('shows only an applicable short window and separates seat, add-on and count-o
   expect(accountNotice({ ...base, status: 'partial', stale: true, reason: 'quota-failed', windows: [hourly] }, t)).toBe(
     en.accountStale,
   )
+})
+
+it.each([
+  ['en', en],
+  ['zh', zh],
+] as const)('selects the shortest applicable Antigravity period without CLI durations in %s', (language, copy) => {
+  const t: AcpTranslate = (key, params) => copy[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name]))
+  const snapshot: AcpAccountUsageView = {
+    provider: 'antigravity',
+    status: 'ready',
+    checkedAt: Date.now(),
+    plan: null,
+    credits: null,
+    windows: [
+      { key: 'gemini-weekly', minutes: null, remainingPercent: 37, resetsAt: null },
+      { key: '3p-weekly', minutes: null, remainingPercent: 0, resetsAt: null },
+      { key: 'gemini-5h', minutes: null, remainingPercent: 80, resetsAt: null },
+    ],
+  }
+  expect(accountIndicator(snapshot, 'gemini-3', t, language)).toMatchObject({
+    period: t('accountShortHours', { hours: 5 }),
+    amount: '80%',
+  })
+  expect(accountIndicator(snapshot, 'claude-opus-4-6', t, language)).toMatchObject({
+    period: t('accountWeekly'),
+    amount: '0%',
+  })
+})
+
+it('shows an exhausted Claude family quota only on matching models', () => {
+  const t: AcpTranslate = (key, params) => en[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name]))
+  const snapshot: AcpAccountUsageView = {
+    provider: 'claude',
+    status: 'ready',
+    checkedAt: Date.now(),
+    plan: 'Team',
+    credits: null,
+    windows: [
+      { key: 'primary', minutes: 300, remainingPercent: 90, resetsAt: null },
+      { key: 'secondary:1', bucketName: 'Opus', minutes: 10080, remainingPercent: 0, resetsAt: null },
+      { key: 'secondary:2', bucketName: 'Sonnet', minutes: 10080, remainingPercent: 40, resetsAt: null },
+      { key: 'secondary:3', bucketName: 'OAuth', minutes: 10080, remainingPercent: 0, resetsAt: null },
+    ],
+  }
+  for (const model of ['opus', 'claude-opus-4-6[1m]', 'claude-3-opus-20240229']) {
+    const meter = accountIndicator(snapshot, model, t, 'en')
+    expect(meter).toMatchObject({ period: 'Weekly', amount: '0%' })
+    expect(meter?.details).toContain('Opus')
+  }
+  for (const model of ['sonnet', 'opusplan', 'other/opus', 'default', undefined])
+    expect(accountIndicator(snapshot, model, t, 'en')).toMatchObject({ period: '5h', amount: '90%' })
+  expect(accountIndicator({ ...snapshot, provider: 'codex' }, 'opus', t, 'en')?.value).toBe(90)
 })

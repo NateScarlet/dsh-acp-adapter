@@ -494,7 +494,7 @@ describe('createAcpSidecar 基本读写（v2 envelope 契约）', () => {
       db.close()
     }
     store = createAcpSidecar({ root })
-    const entries = await store.listPage(id, 1, 10)
+    const { entries } = await store.listPageScan(id, 1, 10, Number.MAX_SAFE_INTEGER)
     expect(entries).toHaveLength(9)
     for (const [n, entry] of entries.entries()) {
       expect(entry.data).toMatchObject({
@@ -594,6 +594,16 @@ describe('createAcpSidecar 基本读写（v2 envelope 契约）', () => {
     await store.dispose()
     store = createAcpSidecar({ root, now: () => TIME_BASE + 1 })
     expect(await store.blockUnconfirmedAutoResume(SessionId('another'))).toBe(false)
+    const healthy = { dshSessionId: id, kind: 'healthy' as const, provider: BINDING_A.provider, updatedAt: TIME_BASE }
+    await store.writeRecoveryState(healthy)
+    expect(await store.readRecoveryState(id, 'idle')).toMatchObject({
+      kind: 'outcome-unknown',
+      cause: 'dispatch-unconfirmed',
+      disconnectedDispatchKey: 'before-approval',
+      acpSessionId: BINDING_A.agentSessionId,
+      updatedAt: TIME_BASE,
+    })
+    expect(await store.readRecoveryState(id)).toMatchObject(healthy)
     expect(await store.blockUnconfirmedAutoResume(id)).toBe(true)
     const gate = await store.readRecoveryState(id)
     expect(gate).toMatchObject({
@@ -603,6 +613,7 @@ describe('createAcpSidecar 基本读写（v2 envelope 契约）', () => {
       disconnectedDispatchKey: 'before-approval',
     })
     await store.commitOriginalReconnect(id, BINDING_A, gate, 'before-approval', 'resumed')
+    expect(await store.readRecoveryState(id, 'idle')).toMatchObject({ ...gate, lastUserAction: 'retry-original' })
     expect(await store.blockUnconfirmedAutoResume(id)).toBe(true)
     expect(await store.readRecoveryState(id)).toMatchObject({ ...gate, lastUserAction: 'retry-original' })
     expect(await store.hasUncertainDispatch(id)).toBe(true)
@@ -921,19 +932,21 @@ describe('createAcpSidecar 基本读写（v2 envelope 契约）', () => {
     expect(typeof entries[0]?.recordId).toBe('string')
   })
 
-  it('listPage 使用 session 内 seq 游标稳定分页且不串入其他会话', async () => {
+  it('按会话内序号稳定分页且不串入其他会话', async () => {
     await store.append(SessionId('sess-1'), { kind: 'binding', time: 1, data: BINDING_A })
     await store.append(SessionId('sess-2'), { kind: 'binding', time: 2, data: BINDING_A })
     await store.append(SessionId('sess-1'), { kind: 'permission', time: 3, data: permissionData('req-1') })
     await store.append(SessionId('sess-1'), { kind: 'binding', time: 4, data: BINDING_B })
 
-    const first = await store.listPage(SessionId('sess-1'), 0, 2)
-    const second = await store.listPage(SessionId('sess-1'), first.at(-1)?.seq ?? 0, 2)
-    expect(first.map((entry) => entry.seq)).toEqual([1, 2])
-    expect(second.map((entry) => entry.seq)).toEqual([3])
-    expect([...first, ...second].every((entry) => entry.dshSessionId === 'sess-1')).toBe(true)
-    expect(() => store.listPage(SessionId('sess-1'), -1, 2)).toThrow('cursor')
-    expect(() => store.listPage(SessionId('sess-1'), 0, 101)).toThrow('page size')
+    const id = SessionId('sess-1')
+    const head = await store.auditHead(id)
+    const first = await store.listPageScan(id, 0, 2, head)
+    const second = await store.listPageScan(id, first.scannedThrough, 2, head)
+    expect(first.entries.map((entry) => entry.seq)).toEqual([1, 2])
+    expect(second.entries.map((entry) => entry.seq)).toEqual([3])
+    expect([...first.entries, ...second.entries].every((entry) => entry.dshSessionId === id)).toBe(true)
+    await expect(store.listPageScan(id, -1, 2, head)).rejects.toThrow('cursor')
+    await expect(store.listPageScan(id, 0, 101, head)).rejects.toThrow('page size')
   })
 
   it('readLatestBinding 返回最新一条 binding（ok 臂：含落库 time）', async () => {
@@ -1310,7 +1323,9 @@ describe('permission decided 重连重放去重（/ dedupe_key）', () => {
       const response = await handle(request, stop.signal)
       expect(response).toEqual({ outcome: { outcome: 'cancelled' } })
       expect(warns).toContain('dsh-acp: failed to reconcile the permission withdrawal journal')
-      await expect(store.listPage(sid, 0, 10)).rejects.toThrow('ACP_PERMISSION_AUDIT_UNAVAILABLE')
+      await expect(store.listPageScan(sid, 0, 10, Number.MAX_SAFE_INTEGER)).rejects.toThrow(
+        'ACP_PERMISSION_AUDIT_UNAVAILABLE',
+      )
       expect(await store.list(SessionId('other-session'))).toEqual([])
       const pending = db.prepare('SELECT request_id, time FROM pending_permission_withdrawals').all()
       expect(pending).toHaveLength(1)
@@ -2530,11 +2545,11 @@ describe('hardening: seq reuse, batch drain fallback, activity_journal migration
     extraStores.push(second)
     const queuedAppend = store.append(sid, { kind: 'replay-assessment', data: { status: 'not-compared' } })
     const externalCommit = second.append(sid, { kind: 'binding', data: BINDING_A })
-    const headPage = second.listPage(sid, 0, 10, 1)
+    const headPage = second.listPageScan(sid, 0, 10, 1)
     const syncAppend = store.append(sid, { kind: 'permission', data: permissionData('queued-sync-order') })
     await Promise.all([queuedAppend, externalCommit, syncAppend])
-    expect((await headPage).map((entry) => [entry.seq, entry.kind])).toEqual([[1, 'binding']])
-    const continuation = await second.listPage(sid, 1, 10)
+    expect((await headPage).entries.map((entry) => [entry.seq, entry.kind])).toEqual([[1, 'binding']])
+    const { entries: continuation } = await second.listPageScan(sid, 1, 10, Number.MAX_SAFE_INTEGER)
     expect(continuation.map((entry) => [entry.seq, entry.kind])).toEqual([
       [2, 'replay-assessment'],
       [3, 'permission'],
@@ -3005,5 +3020,239 @@ describe('hardening: seq reuse, batch drain fallback, activity_journal migration
     } finally {
       inspection.close()
     }
+  })
+})
+
+describe('confirmed permanent session deletion', () => {
+  const source = SessionId('source')
+  const child = SessionId('child')
+  const destination = SessionId('destination')
+
+  it('does not create an unused sidecar and fences a late first write', async () => {
+    store.purgeDeletedSessions([])
+    store.purgeDeletedSessions([source])
+    expect(store.isSessionDeleted(source)).toBe(true)
+    expect(store.isSessionDeleted(child)).toBe(false)
+    expect(fs.existsSync(dbFile())).toBe(false)
+    await expect(store.append(source, { kind: 'binding', data: BINDING_A })).rejects.toThrow('ACP_SESSION_DELETED')
+    await store.append(child, { kind: 'binding', data: BINDING_B })
+    expect(await latestBinding(child)).toBeDefined()
+  })
+
+  it('fences the ID while another writer owns SQLite and resumes with a clean retry', async () => {
+    await store.append(source, { kind: 'permission', data: permissionData('locked') })
+    const queued = [source, child].map((id) =>
+      store.append(id, { kind: 'replay-assessment', data: { status: 'matched' } }),
+    )
+    using db = rawDb()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      expect(() => store.purgeDeletedSessions([source])).toThrow(/locked|busy/)
+      expect(store.isSessionDeleted(source)).toBe(true)
+      expect(store.isSessionDeleted(child)).toBe(false)
+      await Promise.all(queued)
+      await expect(store.list(source)).rejects.toThrow(/locked|busy/)
+      await expect(store.activitySnapshot(source, 10)).rejects.toThrow(/locked|busy/)
+      expect(db.prepare('SELECT * FROM audit').all()).toHaveLength(1)
+    } finally {
+      db.exec('ROLLBACK')
+    }
+    store.purgeDeletedSessions([source])
+    await Promise.resolve()
+    expect(db.prepare('SELECT dsh_session_id FROM audit').all()).toEqual([{ dsh_session_id: child }])
+    expect(await store.list(source)).toEqual([])
+    expect(store.isSessionDeleted(source)).toBe(true)
+  })
+
+  it('purges the whole batch or none, guarding access during failed cleanup and preserving live fork state', async () => {
+    const scope = store.initializeNativeForkScope()
+    const profile = store.syncProfileInstances(['devin']).get('devin')
+    for (const id of [source, child, destination]) await store.append(id, { kind: 'binding', data: BINDING_A })
+    const fork = { dshSessionId: child, sourceSessionId: source, atSeq: 7 }
+    await store.recordNativeFork(fork)
+    await store.recordNativeFork({ ...fork, dshSessionId: destination })
+    using db = rawDb()
+    db.exec(`
+      INSERT INTO managed_model_turns (dsh_session_id,binding_key,model,ordinal) VALUES ('source','key','model',1);
+      INSERT INTO managed_model_failure_acknowledgements VALUES ('source','key',1);
+      INSERT INTO managed_model_intents VALUES ('source','key','option','model',0,1);
+      INSERT INTO mode_intents VALUES ('source','key','mode');
+      INSERT INTO option_snapshots VALUES ('source',0,'{}');
+      INSERT INTO recovery_states VALUES ('source',0,NULL,NULL,'{}');
+      INSERT INTO dispatch_ledger (dsh_session_id,dispatch_key,provider,model,state,created_at)
+        VALUES ('source','key','provider','model','started',1);
+      INSERT INTO pending_permission_withdrawals VALUES ('source','remote','tool','request',1);
+      CREATE TRIGGER fail_delete BEFORE DELETE ON dispatch_ledger BEGIN SELECT RAISE(ABORT,'busy'); END;
+    `)
+    expect(() => store.purgeDeletedSessions([source, SessionId('../unsafe')])).toThrow()
+    expect(store.isSessionDeleted(source)).toBe(false)
+    expect(() => store.purgeDeletedSessions([source, destination])).toThrow('busy')
+    expect(store.isSessionDeleted(source)).toBe(true)
+    expect(store.isSessionDeleted(destination)).toBe(true)
+    expect(db.prepare('SELECT * FROM deleted_sessions').all()).toEqual([])
+    expect(db.prepare('SELECT * FROM bindings').all()).toHaveLength(3)
+    expect(db.prepare('SELECT * FROM audit').all()).toHaveLength(3)
+    db.exec('DROP TRIGGER fail_delete')
+    store.purgeDeletedSessions([source, destination, source])
+    store.purgeDeletedSessions([destination])
+    expect(db.prepare('SELECT * FROM deleted_sessions ORDER BY session_id').all()).toEqual([
+      { session_id: destination },
+      { session_id: source },
+    ])
+    // Check every owned table, including new session tables added by later migrations.
+    const tables = db
+      .prepare(
+        `SELECT s.name FROM sqlite_schema s, pragma_table_info(s.name) c
+      WHERE s.type = 'table' AND c.name = 'dsh_session_id'`,
+      )
+      .all()
+    for (const { name } of tables)
+      expect(db.prepare(`SELECT 1 FROM "${name}" WHERE dsh_session_id != ?`).get(child), String(name)).toBeUndefined()
+    expect(store.initializeNativeForkScope()).toBe(scope)
+    expect(store.syncProfileInstances(['devin']).get('devin')).toBe(profile)
+    expect(await latestBinding(child)).toBeDefined()
+    expect(await store.readNativeFork(child)).toEqual(fork)
+    await store.recordNativeFork(fork)
+    await expect(store.recordNativeFork({ ...fork, dshSessionId: 'late' })).rejects.toThrow('ACP_SESSION_DELETED')
+    await store.dispose()
+    store = createAcpSidecar({ root })
+    expect(store.isSessionDeleted(source)).toBe(true)
+    expect(await latestBinding(source)).toBeUndefined()
+    expect(await store.readNativeFork(child)).toEqual(fork)
+  })
+
+  it('removes conflicting legacy activity, including rows owned by a deleted session, without resurrecting after reopen', async () => {
+    const current = await seedLeftoverActivityJournal((row) => [
+      { ...legacyFixtureFromActivity(row), presentation: 'Retained legacy detail' },
+    ])
+    using db = rawDb()
+    db.exec(`CREATE TABLE member_model_selections(dsh_session_id TEXT PRIMARY KEY, binding_key TEXT, model_id TEXT);
+      INSERT INTO member_model_selections VALUES ('owner-1','binding','model')`)
+    const id = SessionId(current.dshSessionId)
+    await store.upsertActivity({ ...MIGRATION_ACTIVITY, ownerDshSessionId: child, activityId: 'keep' })
+    expect(db.prepare('SELECT 1 FROM activity_journal_legacy').get()).toBeDefined()
+    store.purgeDeletedSessions([SessionId(current.ownerDshSessionId)])
+    expect(db.prepare('SELECT 1 FROM member_model_selections').get()).toBeUndefined()
+    expect(db.prepare('SELECT 1 FROM activity_journal_legacy').get()).toBeUndefined()
+    await expect(store.upsertActivity(MIGRATION_ACTIVITY)).rejects.toThrow('ACP_SESSION_DELETED')
+    await store.dispose()
+    store = createAcpSidecar({ root })
+    expect((await store.activitySnapshot(id, 10)).map((row) => row.activityId)).toEqual(['keep'])
+    store.purgeDeletedSessions([id])
+    expect(await store.activitySnapshot(id, 10)).toEqual([])
+  })
+
+  it('rejects stale critical writes across connections and safely drains other audits and delayed withdrawals', async () => {
+    const peer = createAcpSidecar({ root })
+    extraStores.push(peer)
+    for (const id of [source, child]) await peer.append(id, { kind: 'permission', data: decidedData('one') })
+    using db = rawDb()
+    db.exec(`CREATE TRIGGER fail_withdrawal BEFORE INSERT ON pending_permission_withdrawals
+      BEGIN SELECT RAISE(ABORT, 'unavailable'); END`)
+    const data = {
+      phase: 'decision-withdrawn',
+      agentSessionId: 'agent-session-1',
+      toolCallId: 'tc-1',
+      requestId: 'one',
+      outcome: 'cancelled',
+    } as const
+    for (const id of [source, child])
+      await expect(peer.append(id, { kind: 'permission', data })).rejects.toThrow('ACP_PERMISSION_AUDIT_UNAVAILABLE')
+    db.exec('DROP TRIGGER fail_withdrawal')
+    const queued = [source, child].map((id) =>
+      peer.append(id, { kind: 'replay-assessment', data: { status: 'matched' } }),
+    )
+    store.purgeDeletedSessions([source])
+    await Promise.all(queued)
+    await peer.flush()
+    expect(peer.isSessionDeleted(source)).toBe(true)
+    await expect(peer.append(source, { kind: 'permission', data: permissionData('late') })).rejects.toThrow(
+      'ACP_SESSION_DELETED',
+    )
+    await expect(peer.append(source, { kind: 'binding', data: BINDING_A })).rejects.toThrow('ACP_SESSION_DELETED')
+    expect(await store.list(source)).toEqual([])
+    expect(db.prepare('SELECT 1 FROM pending_permission_withdrawals').get()).toBeUndefined()
+    expect(await store.list(child)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'replay-assessment' }),
+        expect.objectContaining({ kind: 'permission', data }),
+      ]),
+    )
+  })
+
+  it('erases both kinds of receipts but prevents retries from recreating deleted destinations or re-summarizing', async () => {
+    const requests = store.independentSessions!
+    const reserve = () => requests.reserve(source, 'digest', 'agent', 'model', 'private-identity')
+    const { sessionId } = reserve()
+    requests.advance(source, 'digest', 'creating', 'created', sessionId)
+    const record = {
+      id: '0eab6d52-9bd2-4054-83da-c7f5ed4cb1dd',
+      revision: 0,
+      sourceSessionId: source,
+      destinationSessionId: null,
+      requestedDestinationId: destination,
+      sourceCwd: '/private',
+      workspaceId: null,
+      target: { provider: 'a', model: 'b' },
+      sourceProvider: 'a',
+      sourceModel: 'b',
+      sourceIdentity: null,
+      targetIdentity: null,
+      throughSeq: 2,
+      phase: 'summarizing',
+      document: 'private document',
+      instruction: 'private instruction',
+      allowHistory: true,
+      locale: 'en',
+    } as const
+    const pending = store.writeHandoff(record)
+    const completed = store.writeHandoff({
+      ...record,
+      id: '1eab6d52-9bd2-4054-83da-c7f5ed4cb1dd',
+      requestedDestinationId: 'requested',
+      destinationSessionId: sessionId,
+      phase: 'completed',
+    })
+    expect(requests.list(source)).toHaveLength(1)
+    using db = rawDb()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      expect(() => store.purgeDeletedSessions([destination, SessionId(sessionId)])).toThrow(/locked|busy/)
+      expect(() => store.readHandoff(source)).toThrow(/locked|busy/)
+      expect(() => store.readHandoff(source, pending.id)).toThrow(/locked|busy/)
+    } finally {
+      db.exec('ROLLBACK')
+    }
+    store.purgeDeletedSessions([destination, SessionId(sessionId)])
+    expect(store.readHandoff(source)).toBeUndefined()
+    expect(requests.list(source)).toEqual([])
+    expect(reserve).toThrow('ACP_SESSION_DESTINATION_DELETED')
+    expect(() => store.writeHandoff({ ...pending, revision: 0, requestedDestinationId: 'new' })).toThrow(
+      'ACP_SESSION_DESTINATION_DELETED',
+    )
+    expect(() => store.writeHandoff({ ...completed, revision: 0, destinationSessionId: 'new' })).toThrow(
+      'ACP_SESSION_DESTINATION_DELETED',
+    )
+    const live = requests.reserve(source, 'other', 'agent', 'model', 'identity')
+    expect(() => requests.advance(source, 'other', 'creating', 'created', destination)).toThrow(
+      'ACP_SESSION_DESTINATION_DELETED',
+    )
+    requests.advance(source, 'other', 'creating', 'created', live.sessionId)
+    const surviving = SessionId(live.sessionId)
+    await store.append(surviving, { kind: 'binding', data: BINDING_A })
+    store.writeHandoff({
+      ...record,
+      id: '2eab6d52-9bd2-4054-83da-c7f5ed4cb1dd',
+      requestedDestinationId: surviving,
+      destinationSessionId: surviving,
+      phase: 'completed',
+    })
+    expect(db.prepare('SELECT * FROM retired_session_requests').all()).toHaveLength(3)
+    store.purgeDeletedSessions([source])
+    expect(() => requests.reserve(source, 'new', 'agent', 'model', 'identity')).toThrow('ACP_SESSION_DELETED')
+    expect(store.readHandoff(surviving)).toBeUndefined()
+    expect(await latestBinding(surviving)).toBeDefined()
+    for (const table of ['retired_session_requests', 'independent_session_requests', 'session_handoffs'])
+      expect(db.prepare(`SELECT 1 FROM ${table}`).get()).toBeUndefined()
   })
 })
