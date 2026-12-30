@@ -757,7 +757,13 @@ describe('cross-backend coordinator', () => {
           owns,
         ),
       ).toBe(false)
-    for (const preset of inPlaceModelSwitchPresets)
+    expect(
+      shouldConfirmBackendTransition(
+        { lastUsed: route, next, blank: false, preset: 'chat', canSwitchSessionModel: true },
+        owns,
+      ),
+    ).toBe(true)
+    for (const preset of [undefined, ...inPlaceModelSwitchPresets, 'custom'])
       expect(shouldConfirmBackendTransition({ lastUsed: route, next, blank: false, preset }, owns)).toBe(true)
     for (const preset of [undefined, 'custom', 'acp-adapter']) {
       for (const canSwitchSessionModel of [false, true])
